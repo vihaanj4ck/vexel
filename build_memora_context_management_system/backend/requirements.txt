@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+google-genai
+supabase
+pydantic
+tiktoken
+python-dotenv
+httpx

@@ -1,0 +1,11 @@
+
+reflex[db]==0.9.12
+google-genai
+supabase
+fastapi
+httpx
+tiktoken
+python-dotenv
+pytest
+uvicorn
+xy[reflex]==0.0.7

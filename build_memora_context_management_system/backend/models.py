@@ -1,0 +1,95 @@
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from build_memora_context_management_system.backend.security import (
+    MODEL_NAME_PATTERN,
+    UUID_PATTERN,
+)
+
+
+class ContextItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str = Field(min_length=1, max_length=12000)
+    kind: Literal["message", "constraint", "error", "file", "observation"] = (
+        "message"
+    )
+    step: int = Field(default=0, ge=0, le=100000)
+
+
+class Decision(BaseModel):
+    id: str
+    action: Literal["KEEP", "COMPRESS", "DROP"]
+    reason: str
+    score: float = Field(ge=0, le=1)
+    original_tokens: int = Field(ge=0)
+    resulting_tokens: int = Field(ge=0)
+
+
+class Optimization(BaseModel):
+    items: list[ContextItem]
+    decisions: list[Decision]
+    before_tokens: int
+    after_tokens: int
+    analyzer_calls: int = 0
+    analyzer_input_tokens: int = 0
+    analyzer_output_tokens: int = 0
+    analyzer_total_tokens: int = 0
+    analyzer_latency_ms: float = 0.0
+    analyzer_cost_usd: float | None = None
+    analyzer_usage_status: str = "not_attempted"
+    analyzer_diagnostic: dict[str, str | int | float | None] | None = None
+    roi_eligible: bool = False
+    roi_status: str = "not_evaluated"
+    status: str
+
+
+class SessionCreate(BaseModel):
+    label: str = Field(default="Untitled session", min_length=1, max_length=100)
+
+
+class ChatRequest(BaseModel):
+    # Server-generated UUID; rejected before any storage lookup if malformed.
+    session_id: str = Field(pattern=UUID_PATTERN, max_length=36)
+    items: list[ContextItem] = Field(min_length=1, max_length=80)
+    optimize: bool = True
+    use_analyzer: bool = True
+    provider: Literal["ollama", "gemini"] | None = None
+    api_key: str | None = Field(
+        default=None, min_length=8, max_length=512, exclude=True
+    )
+    comparison_enabled: bool | None = None
+    # Must also be on the server allowlist (security.check_model_allowed).
+    main_model: str | None = Field(
+        default=None, min_length=1, max_length=120, pattern=MODEL_NAME_PATTERN
+    )
+
+    @field_validator("items")
+    @classmethod
+    def unique_ids(cls, items: list[ContextItem]) -> list[ContextItem]:
+        if len({item.id for item in items}) != len(items):
+            raise ValueError("Context item IDs must be unique")
+        return items
+
+
+class DemoRequest(BaseModel):
+    task_id: str = "null-config-crash"
+    execution_mode: Literal["deterministic", "llm"] = "deterministic"
+    max_steps: int = Field(default=3, ge=1, le=10)
+    use_analyzer: bool = True
+    attempt_llm: bool = True
+    api_key: str | None = Field(
+        default=None, min_length=8, max_length=512, exclude=True
+    )
+
+
+class BenchmarkRequest(BaseModel):
+    repeats: int = Field(default=3, ge=3, le=10)
+    execution_mode: Literal["deterministic", "llm"] = "deterministic"
+    max_steps: int = Field(default=3, ge=1, le=10)
+    use_analyzer: bool = True
+    attempt_llm: bool = False
+    api_key: str | None = Field(
+        default=None, min_length=8, max_length=512, exclude=True
+    )

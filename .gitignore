@@ -1,0 +1,78 @@
+# --- Environment and secrets (keep templates) ---
+.env
+.env.*
+!.env.example
+
+plan.md
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+site-packages/
+.pytest_cache/
+pytest-tmp/
+.pytest_tmp/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# --- Node / Next.js ---
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/.vercel/
+*.tsbuildinfo
+
+# --- Logs and local test output ---
+*.log
+test-out.txt
+*.server.log
+frontend/scripts/*-report.json
+frontend/scripts/*-console.txt
+frontend/scripts/*.log
+frontend/scripts/out/
+
+# --- Local databases ---
+*.db
+
+# --- Certificates and private keys ---
+*.pem
+*.p12
+*.pfx
+
+# --- IDE and editor (machine-specific) ---
+.cursor/
+.vscode/
+.DS_Store
+Thumbs.db
+AGENTS.md
+CLAUDE.md
+# --- Generated tooling / caches ---
+graphify-out/
+reflex.lock/
+
+# --- Legacy Reflex local state (not used by FastAPI or Next.js) ---
+.web/
+.web
+.states/
+.states
+assets/xy/
+assets/external/
+
+# --- Nested Git metadata (e.g. frontend/.git if publishing a monorepo) ---
+.git/
+
+# AI coding-agent instructions
+AGENTS.md
+CLAUDE.md
+
+# Local verification reports
+frontend/scripts/*-report.txt
+frontend/scripts/verify-*.json
+frontend/scripts/verify-*.txt
+frontend/scripts/verify-*.json

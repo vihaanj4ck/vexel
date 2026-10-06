@@ -1,0 +1,418 @@
+"""Application-level security controls for the Memora API.
+
+Everything here is intentionally small and in-process. It protects a single
+instance (the current deployment model); a public deployment should ALSO put a
+reverse proxy / API gateway in front that enforces TLS, request size and rate
+limits (see DEPLOYMENT.md).
+"""
+
+import math
+import os
+import re
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import urlparse
+
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from build_memora_context_management_system.backend.config import (
+    env_bool,
+    env_int,
+    is_production,
+)
+
+# --------------------------------------------------------------------------
+# Identifier formats (validated BEFORE any storage lookup)
+# --------------------------------------------------------------------------
+
+# Session and event IDs are always server-generated lowercase UUID4 strings.
+UUID_PATTERN = (
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_UUID = re.compile(UUID_PATTERN)
+# Provider model names: no spaces, slashes beyond org/model, or control chars.
+MODEL_NAME_PATTERN = r"^[A-Za-z0-9_.:/-]+$"
+_MODEL = re.compile(MODEL_NAME_PATTERN)
+
+
+def is_valid_uuid(value: object) -> bool:
+    return isinstance(value, str) and bool(_UUID.fullmatch(value))
+
+
+# --------------------------------------------------------------------------
+# Model allowlists
+# --------------------------------------------------------------------------
+
+# Models Memora has actually exercised against Gemini.
+DEFAULT_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3-flash-preview")
+
+
+def _env_list(name: str) -> list[str]:
+    return [p.strip() for p in (os.getenv(name) or "").split(",") if p.strip()]
+
+
+def allowed_models(provider: str, operator_default: str) -> tuple[str, ...]:
+    """Models a client may request for ``provider``.
+
+    The operator's configured default is always allowed. Extra models come from
+    MEMORA_GEMINI_ALLOWED_MODELS / MEMORA_OLLAMA_ALLOWED_MODELS. Gemini falls
+    back to the tested defaults; Ollama defaults to the configured model only.
+    """
+    if provider == "gemini":
+        name = "MEMORA_GEMINI_ALLOWED_MODELS"
+        configured = _env_list(name) or list(DEFAULT_GEMINI_MODELS)
+    else:
+        name = "MEMORA_OLLAMA_ALLOWED_MODELS"
+        configured = _env_list(name)
+    for model in configured:
+        if len(model) > 120 or not _MODEL.fullmatch(model):
+            raise ValueError(f"{name} contains an invalid model name")
+        if provider == "gemini" and "flash-lite" in model.lower():
+            raise ValueError(f"{name} must not include Flash-Lite main models")
+    return tuple(dict.fromkeys([operator_default, *configured]))
+
+
+def check_model_allowed(
+    provider: str, model: str, operator_default: str
+) -> None:
+    allowed = allowed_models(provider, operator_default)
+    if model not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "model_not_allowed",
+                "message": (
+                    f"Model '{model[:120]}' is not allowed for {provider}. "
+                    f"Allowed models: {', '.join(allowed)}."
+                ),
+                "provider": provider,
+            },
+        )
+
+
+# --------------------------------------------------------------------------
+# CORS
+# --------------------------------------------------------------------------
+
+_DEV_CORS_ORIGINS = (
+    "http://localhost:3000,http://localhost:3001,http://127.0.0.1:3000,"
+    "http://127.0.0.1:3001,http://localhost:8000,http://127.0.0.1:8000"
+)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def cors_origins() -> list[str]:
+    raw = os.getenv("MEMORA_CORS_ORIGINS")
+    if is_production() and not (raw or "").strip():
+        raise ValueError(
+            "MEMORA_CORS_ORIGINS must list the exact frontend origin(s) "
+            "when MEMORA_ENV=production"
+        )
+    origins = [o.strip() for o in (raw or _DEV_CORS_ORIGINS).split(",") if o.strip()]
+    if is_production():
+        for origin in origins:
+            parsed = urlparse(origin)
+            local_http = parsed.scheme == "http" and parsed.hostname in _LOCAL_HOSTS
+            if (
+                origin == "*"
+                or parsed.scheme not in ("https", "http")
+                or (parsed.scheme == "http" and not local_http)
+                or not parsed.hostname
+                or parsed.path not in ("", "/")
+            ):
+                raise ValueError(
+                    "Production CORS origins must be exact https:// origins "
+                    "(no '*', no paths)"
+                )
+    return [o.rstrip("/") for o in origins]
+
+
+# --------------------------------------------------------------------------
+# Demo / benchmark gating and workload caps
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HeavyLimits:
+    demo_enabled: bool
+    benchmarks_enabled: bool
+    demo_max_steps: int
+    benchmark_max_repeats: int
+    benchmark_max_steps: int
+    max_concurrent: int
+
+
+def heavy_limits() -> HeavyLimits:
+    """Read at request time. Demo/benchmarks are off by default in production."""
+    prod = is_production()
+    return HeavyLimits(
+        demo_enabled=env_bool("MEMORA_ENABLE_DEMO", not prod),
+        benchmarks_enabled=env_bool("MEMORA_ENABLE_BENCHMARKS", not prod),
+        # Development keeps the models' own maxima (10); production is strict.
+        demo_max_steps=env_int("MEMORA_DEMO_MAX_STEPS", 3 if prod else 10, 1, 10),
+        benchmark_max_repeats=env_int(
+            "MEMORA_BENCHMARK_MAX_REPEATS", 3 if prod else 10, 3, 10
+        ),
+        benchmark_max_steps=env_int(
+            "MEMORA_BENCHMARK_MAX_STEPS", 3 if prod else 10, 1, 10
+        ),
+        max_concurrent=env_int("MEMORA_MAX_CONCURRENT_HEAVY_RUNS", 1, 1, 4),
+    )
+
+
+def require_enabled(enabled: bool, what: str) -> None:
+    if not enabled:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "endpoint_disabled",
+                "message": f"{what} is disabled on this deployment.",
+            },
+        )
+
+
+def require_within(value: int, cap: int, name: str) -> None:
+    if value > cap:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "limit_exceeded",
+                "message": f"{name} must be at most {cap} on this deployment.",
+            },
+        )
+
+
+# --------------------------------------------------------------------------
+# Rate limiting (per client IP, sliding window, single process)
+# --------------------------------------------------------------------------
+
+# bucket -> (env var, default "requests/seconds")
+RATE_DEFAULTS = {
+    "chat": ("MEMORA_RATE_LIMIT_CHAT", "30/60"),
+    "sessions": ("MEMORA_RATE_LIMIT_SESSIONS", "20/60"),
+    "demo": ("MEMORA_RATE_LIMIT_DEMO", "3/300"),
+    "benchmark": ("MEMORA_RATE_LIMIT_BENCHMARK", "2/600"),
+    "health": ("MEMORA_RATE_LIMIT_HEALTH", "120/60"),
+    "read": ("MEMORA_RATE_LIMIT_READ", "120/60"),
+}
+_MAX_TRACKED_KEYS = 10_000
+
+
+def parse_rate(name: str, raw: str) -> tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d{1,6})\s*/\s*(\d{1,6})\s*", raw)
+    if not match or int(match[1]) < 1 or int(match[2]) < 1:
+        raise ValueError(f"{name} must look like '30/60' (requests/seconds)")
+    return int(match[1]), int(match[2])
+
+
+def bucket_for(method: str, path: str) -> str | None:
+    if method == "OPTIONS":
+        return None
+    if path == "/v1/health":
+        return "health"
+    if path == "/v1/chat/completions":
+        return "chat"
+    if path == "/v1/sessions" and method == "POST":
+        return "sessions"
+    if path == "/v1/demo/run":
+        return "demo"
+    if path == "/v1/benchmarks/run":
+        return "benchmark"
+    if path.startswith("/v1/"):
+        return "read"
+    return None
+
+
+class RateLimiter:
+    def __init__(
+        self,
+        rules: dict[str, tuple[int, int]],
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.rules = rules
+        self.clock = clock
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_env(cls) -> "RateLimiter":
+        if not env_bool("MEMORA_RATE_LIMIT_ENABLED", True):
+            if is_production():
+                raise ValueError(
+                    "Rate limiting cannot be disabled when MEMORA_ENV=production; "
+                    "raise the MEMORA_RATE_LIMIT_* values instead"
+                )
+            return cls({})
+        return cls(
+            {
+                bucket: parse_rate(name, os.getenv(name) or default)
+                for bucket, (name, default) in RATE_DEFAULTS.items()
+            }
+        )
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+    def check(self, bucket: str, client: str) -> int | None:
+        """Record a hit. Returns None if allowed, else seconds until retry."""
+        rule = self.rules.get(bucket)
+        if rule is None:
+            return None
+        limit, window = rule
+        now = self.clock()
+        with self._lock:
+            if len(self._hits) > _MAX_TRACKED_KEYS:
+                self._prune(now)
+            hits = self._hits.setdefault((bucket, client), deque())
+            while hits and now - hits[0] >= window:
+                hits.popleft()
+            if len(hits) >= limit:
+                return max(1, math.ceil(hits[0] + window - now))
+            hits.append(now)
+            return None
+
+    def _prune(self, now: float) -> None:
+        for key in list(self._hits):
+            window = self.rules.get(key[0], (0, 0))[1]
+            hits = self._hits[key]
+            while hits and now - hits[0] >= window:
+                hits.popleft()
+            if not hits:
+                del self._hits[key]
+
+
+def _client_ip(scope: Scope) -> str:
+    # scope["client"] is the TCP peer, or the address uvicorn derived from
+    # X-Forwarded-For when --proxy-headers / --forwarded-allow-ips trusts the
+    # peer. Memora never parses X-Forwarded-For itself.
+    client = scope.get("client")
+    return client[0] if client else "unknown"
+
+
+class RateLimitMiddleware:
+    def __init__(self, app: ASGIApp, limiter: RateLimiter):
+        self.app = app
+        self.limiter = limiter
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "http":
+            bucket = bucket_for(scope["method"], scope["path"])
+            if bucket is not None:
+                retry = self.limiter.check(bucket, _client_ip(scope))
+                if retry is not None:
+                    response = JSONResponse(
+                        status_code=429,
+                        headers={"Retry-After": str(retry)},
+                        content={
+                            "error": {
+                                "code": "rate_limited",
+                                "message": (
+                                    "Too many requests. "
+                                    f"Try again in {retry} seconds."
+                                ),
+                            }
+                        },
+                    )
+                    return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+# --------------------------------------------------------------------------
+# Request body limit (does not buffer oversized bodies)
+# --------------------------------------------------------------------------
+
+
+def _too_large(limit: int) -> dict:
+    return {
+        "code": "request_too_large",
+        "message": f"Request exceeds {limit // 1024} KiB",
+    }
+
+
+class BodyLimitMiddleware:
+    """Rejects by Content-Length up front and counts streamed/chunked bytes,
+    so an oversized body is cut off after at most one chunk past the limit."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > self.max_bytes:
+            response = JSONResponse(
+                status_code=413, content={"error": _too_large(self.max_bytes)}
+            )
+            return await response(scope, receive, send)
+
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    # Handled by the app's HTTPException handler as a 413.
+                    raise HTTPException(
+                        status_code=413, detail=_too_large(self.max_bytes)
+                    )
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+# --------------------------------------------------------------------------
+# Security headers
+# --------------------------------------------------------------------------
+
+_PERMISSIONS_POLICY = (
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=(), "
+    "interest-cohort=()"
+)
+
+
+class SecurityHeadersMiddleware:
+    """Response hardening for the JSON API. Interactive docs (development only)
+    live outside /v1/ and keep their own scripts, so the strict CSP and
+    no-store caching are scoped to API paths."""
+
+    def __init__(self, app: ASGIApp, production: bool, hsts_max_age: int):
+        self.app = app
+        self.production = production
+        self.hsts_max_age = hsts_max_age
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        api_path = scope["path"].startswith("/v1/")
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("Referrer-Policy", "no-referrer")
+                headers.setdefault("Permissions-Policy", _PERMISSIONS_POLICY)
+                if api_path:
+                    headers.setdefault(
+                        "Content-Security-Policy",
+                        "default-src 'none'; frame-ancestors 'none'",
+                    )
+                    headers.setdefault("Cache-Control", "no-store")
+                if self.production and self.hsts_max_age > 0:
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        f"max-age={self.hsts_max_age}",
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)

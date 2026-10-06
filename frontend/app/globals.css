@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+:root {
+  --memora-canvas: #050b09;
+  --memora-ink: #e6f2ec;
+}
+
+@theme inline {
+  --color-background: var(--memora-canvas);
+  --color-foreground: var(--memora-ink);
+  --color-canvas: #050b09;
+  --color-surface: #0a1512;
+  --color-surface-2: #0f1d19;
+  --color-line: rgb(255 255 255 / 0.08);
+  --color-line-strong: rgb(255 255 255 / 0.14);
+  --color-ink: #e6f2ec;
+  --color-muted: #9bb0a8;
+  --color-subtle: #7d928b;
+  --color-primary: #22c55e;
+  --color-secondary: #14b8a6;
+  --color-warn: #f59e0b;
+  --color-danger: #f87171;
+  --font-sans: var(--font-ibm-plex-sans);
+  --font-mono: var(--font-jetbrains-mono);
+}
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 4rem;
+}
+
+body {
+  background-color: var(--memora-canvas);
+  color: var(--memora-ink);
+  font-family: var(--font-ibm-plex-sans), system-ui, sans-serif;
+  min-height: 100dvh;
+}
+
+.font-mono {
+  font-family: var(--font-jetbrains-mono), ui-monospace, monospace;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

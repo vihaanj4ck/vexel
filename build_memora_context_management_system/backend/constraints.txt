@@ -1,0 +1,14 @@
+# Versions the backend test suite (152 tests) passed against on Python 3.14.
+# Use for reproducible installs:
+#   pip install -r requirements.txt -c constraints.txt
+# This is a constraints file, not a full lock: transitive dependencies are not
+# hash-pinned. Bump deliberately and re-run the backend tests.
+fastapi==0.141.1
+starlette==1.6.0
+uvicorn==0.52.4
+pydantic==2.13.4
+google-genai==2.19.0
+supabase==2.31.0
+httpx==0.28.1
+tiktoken==0.14.0
+python-dotenv==1.2.3

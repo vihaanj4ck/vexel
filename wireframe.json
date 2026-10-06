@@ -1,0 +1,431 @@
+{
+  "version": 4,
+  "app_title": "Memora Plan",
+  "nav": {
+    "placement": "none",
+    "items": []
+  },
+  "pages": [
+    {
+      "id": "page-598559e4",
+      "name": "Landing",
+      "route": "/",
+      "item_ref": {
+        "index": 2,
+        "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+      },
+      "blocks": [
+        {
+          "id": "landing-nav",
+          "type": "nav",
+          "label": "Top navigation",
+          "hint": "Memora brand; Demo, Session, Benchmarks, Architecture links",
+          "x": 0,
+          "y": 0,
+          "w": 12,
+          "h": 1,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "landing-hero",
+          "type": "hero",
+          "label": "Product introduction",
+          "hint": "Intelligent Context Management for AI Agents with Run Demo, Try Real Session, View Architecture",
+          "x": 0,
+          "y": 1,
+          "w": 12,
+          "h": 4,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "landing-approach",
+          "type": "text",
+          "label": "Problem and approach",
+          "hint": "Context bloat explanation and Agent → Analyze → Optimize → Execute → Measure pipeline",
+          "x": 0,
+          "y": 5,
+          "w": 12,
+          "h": 3,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "landing-value",
+          "type": "card",
+          "label": "Why it matters",
+          "hint": "Token efficiency, cost visibility, context pressure, preserved task information",
+          "x": 0,
+          "y": 8,
+          "w": 6,
+          "h": 2,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "landing-evaluation",
+          "type": "text",
+          "label": "Evaluation methodology",
+          "hint": "Baseline vs Memora and realistic limitations",
+          "x": 6,
+          "y": 8,
+          "w": 6,
+          "h": 2,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        }
+      ],
+      "deleted_ids": []
+    },
+    {
+      "id": "page-540229a0",
+      "name": "Architecture",
+      "route": "/architecture",
+      "item_ref": {
+        "index": 2,
+        "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+      },
+      "blocks": [
+        {
+          "id": "arch-nav",
+          "type": "nav",
+          "label": "Top navigation",
+          "hint": "Shared product navigation",
+          "x": 0,
+          "y": 0,
+          "w": 12,
+          "h": 1,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "arch-overview",
+          "type": "hero",
+          "label": "Architecture overview",
+          "hint": "Agent adapter to context engine, ROI gate, analyzer, safety validator, provider and metrics",
+          "x": 0,
+          "y": 1,
+          "w": 12,
+          "h": 2,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "arch-pipeline",
+          "type": "text",
+          "label": "Pipeline diagram",
+          "hint": "Clear stages with no-optimization branch and KEEP/COMPRESS/DROP outputs",
+          "x": 0,
+          "y": 3,
+          "w": 8,
+          "h": 5,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "arch-detail",
+          "type": "text",
+          "label": "Component details",
+          "hint": "Safety, reversibility, data boundaries, and provider abstraction",
+          "x": 8,
+          "y": 3,
+          "w": 4,
+          "h": 5,
+          "item_ref": {
+            "index": 2,
+            "text": "Build the responsive Next.js landing and architecture pages with the context-management pipeline, honest product positioning, clear navigation, technical diagrams, and working links to the interactive tools."
+          },
+          "type_source": "palette"
+        }
+      ],
+      "deleted_ids": []
+    },
+    {
+      "id": "page-202ef848",
+      "name": "Controlled demo",
+      "route": "/demo",
+      "item_ref": {
+        "index": 3,
+        "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+      },
+      "blocks": [
+        {
+          "id": "demo-nav",
+          "type": "nav",
+          "label": "Top navigation",
+          "hint": "Shared product navigation",
+          "x": 0,
+          "y": 0,
+          "w": 12,
+          "h": 1,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "demo-controls",
+          "type": "hero",
+          "label": "Controlled demo controls",
+          "hint": "Run identical baseline and Memora debugging-agent task; loading and error state",
+          "x": 0,
+          "y": 1,
+          "w": 12,
+          "h": 2,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "demo-timeline",
+          "type": "list",
+          "label": "Agent timeline",
+          "hint": "Step-by-step observations and final task result",
+          "x": 0,
+          "y": 3,
+          "w": 7,
+          "h": 5,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "demo-events",
+          "type": "list",
+          "label": "Optimization decisions",
+          "hint": "KEEP, COMPRESS and DROP reversible event details",
+          "x": 7,
+          "y": 3,
+          "w": 5,
+          "h": 5,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "demo-chart",
+          "type": "chart_bar",
+          "label": "Token comparison",
+          "hint": "Visible baseline and Memora token bars from backend execution",
+          "x": 0,
+          "y": 8,
+          "w": 7,
+          "h": 3,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "demo-metrics",
+          "type": "text",
+          "label": "Measured outcome",
+          "hint": "Input/output/analyzer tokens, cost, latency, savings, compression and success",
+          "x": 7,
+          "y": 8,
+          "w": 5,
+          "h": 3,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        }
+      ],
+      "deleted_ids": []
+    },
+    {
+      "id": "page-3ddde557",
+      "name": "Real session",
+      "route": "/session",
+      "item_ref": {
+        "index": 3,
+        "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+      },
+      "blocks": [
+        {
+          "id": "session-nav",
+          "type": "nav",
+          "label": "Top navigation",
+          "hint": "Shared product navigation",
+          "x": 0,
+          "y": 0,
+          "w": 12,
+          "h": 1,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "session-form",
+          "type": "form",
+          "label": "Session setup",
+          "hint": "Task, provider, model, ephemeral API key and start controls",
+          "x": 0,
+          "y": 1,
+          "w": 5,
+          "h": 4,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "session-timeline",
+          "type": "list",
+          "label": "Session timeline",
+          "hint": "Responses, steps and current state",
+          "x": 5,
+          "y": 1,
+          "w": 7,
+          "h": 4,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "session-chart",
+          "type": "chart_bar",
+          "label": "Context size",
+          "hint": "Visible before and after token bars from the session",
+          "x": 0,
+          "y": 5,
+          "w": 6,
+          "h": 3,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "session-events",
+          "type": "list",
+          "label": "Events and metrics",
+          "hint": "Decisions and execution-derived token, cost and latency detail",
+          "x": 6,
+          "y": 5,
+          "w": 6,
+          "h": 3,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        }
+      ],
+      "deleted_ids": []
+    },
+    {
+      "id": "page-f1cc56a8",
+      "name": "Benchmarks",
+      "route": "/benchmarks",
+      "item_ref": {
+        "index": 3,
+        "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+      },
+      "blocks": [
+        {
+          "id": "bench-nav",
+          "type": "nav",
+          "label": "Top navigation",
+          "hint": "Shared product navigation",
+          "x": 0,
+          "y": 0,
+          "w": 12,
+          "h": 1,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "bench-controls",
+          "type": "form",
+          "label": "Benchmark controls",
+          "hint": "Task selection, repetitions and run action",
+          "x": 0,
+          "y": 1,
+          "w": 12,
+          "h": 2,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "bench-chart",
+          "type": "chart_bar",
+          "label": "Baseline versus Memora",
+          "hint": "Visible token and cost comparison bars across real run results",
+          "x": 0,
+          "y": 3,
+          "w": 8,
+          "h": 4,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        },
+        {
+          "id": "bench-results",
+          "type": "table",
+          "label": "Results table",
+          "hint": "Analyzer overhead, savings, latency, optimization count, success and warnings",
+          "x": 8,
+          "y": 3,
+          "w": 4,
+          "h": 4,
+          "item_ref": {
+            "index": 3,
+            "text": "Build the connected Next.js demo, BYOK session, and benchmark pages with execution progress, context timelines, decisions, cost/token/latency comparisons, errors and empty states; finish deployment configuration and implementation-accurate setup, security, architecture, and benchmarking documentation."
+          },
+          "type_source": "palette"
+        }
+      ],
+      "deleted_ids": []
+    }
+  ],
+  "attached_to_plan": false
+}
