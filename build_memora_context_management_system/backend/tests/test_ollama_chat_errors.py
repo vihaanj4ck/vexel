@@ -40,6 +40,42 @@ def _chat(client, session, headers, **extra):
     return client.post("/v1/chat/completions", json=body, headers=headers)
 
 
+def test_chat_whitespace_only_ollama_content_is_empty_response(monkeypatch):
+    api_module = _isolated(monkeypatch)
+
+    class WhitespaceClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def post(self, *args, **kwargs):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "   \n\t  "}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                },
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "build_memora_context_management_system.backend.provider.httpx.Client",
+        WhitespaceClient,
+    )
+    client = TestClient(api_module.api)
+    session, headers = _session(client)
+    body = _chat(
+        client,
+        session,
+        headers,
+        comparison_enabled=False,
+        items=[{"id": "u", "role": "user", "content": "Say something."}],
+    ).json()
+    assert body["provider_status"] == "failed:empty_response"
+    assert body["answer"] is None
+
+
 def test_chat_main_provider_http_error_mapping():
     config = Settings(main_provider="ollama", main_model="gpt-oss:20b")
     assert chat_main_provider_http_error(config, "success") is None

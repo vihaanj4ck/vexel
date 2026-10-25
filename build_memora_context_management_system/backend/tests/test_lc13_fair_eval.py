@@ -34,6 +34,23 @@ from build_memora_context_management_system.backend.models import ContextItem
 GEN = GENERATED_ROOT / "gen_backend_migration"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_gen_backend_migration_fixture():
+    if (GEN / "ground_truth.json").is_file():
+        return
+    from build_memora_context_management_system.backend.eval.lc13_gen_definitions import (
+        blueprint_by_id,
+    )
+    from build_memora_context_management_system.backend.eval.lc13_generator import (
+        generate_session,
+        save_session_bundle,
+    )
+
+    bp = blueprint_by_id("gen_backend_migration")
+    GENERATED_ROOT.mkdir(parents=True, exist_ok=True)
+    save_session_bundle(generate_session(bp, 70, None, dry_run=True), GENERATED_ROOT)
+
+
 def _ledger() -> GroundTruthLedger:
     return GroundTruthLedger.from_dict(
         json.loads((GEN / "ground_truth.json").read_text(encoding="utf-8"))

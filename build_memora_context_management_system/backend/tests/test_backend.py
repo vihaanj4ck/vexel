@@ -445,6 +445,70 @@ def test_duplicates_are_exact_normalized_and_safe():
     assert len(result.items) == 1
 
 
+def test_protected_tool_error_duplicate_is_dropped_after_first_copy():
+    trace = (
+        "Error: connection refused in src/api/handler.py\n"
+        "Traceback (most recent call last):\n"
+        '  File "src/api/handler.py", line 42, in probe\n'
+        "    raise RuntimeError('failed')\n"
+    )
+    items = [
+        ContextItem(id="tool-once", role="tool", kind="error", content=trace),
+        ContextItem(id="tool-dup", role="tool", kind="error", content=trace),
+    ]
+    result = optimize(items, Settings())
+    assert [d.action for d in result.decisions] == ["KEEP", "DROP"]
+    assert result.decisions[0].reason == "protected"
+    assert result.decisions[1].reason == "exact_duplicate"
+    assert len(result.items) == 1
+    assert trace.splitlines()[0] in result.items[0].content
+
+
+def test_repeated_tool_error_logs_with_attempt_counters_collapse_after_first_copy():
+    base = (
+        "Error: connection refused in src/api/handler.py\n"
+        "Traceback (most recent call last):\n"
+        '  File "src/api/handler.py", line 42, in probe\n'
+        "    raise RuntimeError('health check failed')\n"
+        "Probe latency was 120ms on attempt="
+    )
+    items = [
+        ContextItem(id="t1", role="tool", kind="error", content=base + "1"),
+        ContextItem(id="t2", role="tool", kind="error", content=base + "2"),
+        ContextItem(id="t3", role="tool", kind="error", content=base + "3"),
+    ]
+    result = optimize(items, Settings(), provider=None)
+    assert [d.action for d in result.decisions] == ["KEEP", "DROP", "DROP"]
+    assert result.decisions[0].reason == "protected"
+    assert all(d.reason == "exact_duplicate" for d in result.decisions[1:])
+    assert "attempt=1" in result.items[0].content
+
+
+def test_deterministic_compresses_old_verbose_unprotected_assistant_turns():
+    verbose = (
+        "Here is a long neutral explanation of the deployment layout. "
+        + "It repeats background context without new facts. " * 12
+    )
+    items = [
+        ContextItem(id="u-facts", role="user", content="Use port 5432, path /ready, port 9443, timeout 30s."),
+        ContextItem(id="a-old", role="assistant", content=verbose, step=0),
+        ContextItem(id="u-recent-1", role="user", content="What is the readiness path?", step=1),
+        ContextItem(id="a-recent-1", role="assistant", content="Short recent answer.", step=1),
+        ContextItem(id="u-recent-2", role="user", content="And the port?", step=2),
+        ContextItem(id="a-recent-2", role="assistant", content="Still recent.", step=2),
+    ]
+    result = optimize(items, Settings(), provider=None)
+    by_id = {d.id: d for d in result.decisions}
+    assert by_id["u-facts"].action == "KEEP"
+    assert by_id["a-old"].action == "COMPRESS"
+    assert by_id["a-old"].reason == "deterministic_compress"
+    assert by_id["a-recent-1"].action == "KEEP"
+    assert by_id["a-recent-2"].action == "KEEP"
+    assert result.after_tokens < result.before_tokens
+    joined = "\n".join(i.content for i in result.items)
+    assert "5432" in joined and "/ready" in joined and "9443" in joined and "30s" in joined
+
+
 def test_roi_and_five_call_cap():
     item = ContextItem(
         id="a", role="tool", content="A long observation. " * 150

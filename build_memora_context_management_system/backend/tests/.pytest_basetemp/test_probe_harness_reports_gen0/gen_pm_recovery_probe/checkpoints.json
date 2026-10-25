@@ -1,0 +1,13 @@
+[
+  {
+    "turn": 58,
+    "window_items": 80,
+    "window_tokens": 1894,
+    "total_items": 123,
+    "total_tokens": 2911,
+    "durable_keys": [
+      "database",
+      "scaling"
+    ]
+  }
+]

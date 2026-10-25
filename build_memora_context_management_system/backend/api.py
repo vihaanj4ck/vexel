@@ -355,7 +355,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             current_tokens=result.after_tokens,
             cfg=pm_config,
             analyzer_factory=lambda: progress_analyzer_factory(config),
-            api_key=data.api_key,
+            api_key=None,
             cost_fn=lambda i, o: cost(i, o, config, "analyzer"),
         )
         pm_event = progress_memory_event(
@@ -410,6 +410,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             "main_diagnostic": main_diagnostic,
             "analyzer_diagnostic": result.analyzer_diagnostic,
             "main_usage_status": "complete" if main_complete else "incomplete",
+            "main_finish_reason": getattr(main_usage, "finish_reason", None),
             "analyzer_usage_status": result.analyzer_usage_status,
             "input_tokens": total_input,
             "output_tokens": total_output,

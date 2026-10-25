@@ -14,6 +14,7 @@ from build_memora_context_management_system.backend.eval.product_validation.chec
     format_progress,
     load_checkpoint,
     new_checkpoint,
+    validate_checkpoint,
 )
 from build_memora_context_management_system.backend.eval.product_validation.harness import (
     _maybe_final_report,
@@ -231,3 +232,26 @@ def test_progress_text_and_final_report(tmp_path: Path, capsys):
     assert report.comparison["main_input_tokens"]["off"] == 10
     assert report.comparison["main_input_tokens"]["on"] == 10
     assert "recovery_score" in report.comparison
+
+
+def test_previous_scenario_checkpoint_cannot_be_resumed():
+    current = new_checkpoint(
+        validation_run_id="old-run",
+        progress_memory_enabled=False,
+        provider="ollama",
+        main_model="gpt-oss:20b",
+        comparison_enabled=False,
+        planned_turns=44,
+        session_id="s",
+        session_token="t",
+    )
+    validate_checkpoint(current)
+    stale = dict(current)
+    stale["scenario_id"] = "pv_backend_migration_v1"
+    stale["scenario_version"] = "1"
+    with pytest.raises(CheckpointError, match="scenario_id"):
+        validate_checkpoint(stale)
+    stale_digest = dict(current)
+    stale_digest["scenario_digest"] = "0" * 64
+    with pytest.raises(CheckpointError, match="scenario_digest"):
+        validate_checkpoint(stale_digest)

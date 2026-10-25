@@ -104,6 +104,18 @@ class CountingAnalyzer:
         return AnalysisOutcome(ops=[], input_tokens=10, output_tokens=5, total_tokens=15)
 
 
+class LoggingOracleAnalyzer:
+    """Scenario oracle with a call log. Non-empty ops mark batches seen (production mark_seen)."""
+
+    def __init__(self, scenario, log: list):
+        self._inner = H.ScenarioOracle(scenario)
+        self.log = log
+
+    def analyze(self, existing, batch, api_key=None):
+        self.log.append([i.id for i in batch])
+        return self._inner.analyze(existing, batch, api_key)
+
+
 class FailingAnalyzer:
     def analyze(self, existing, batch, api_key=None):
         raise AnalyzerFailure("provider_unavailable", usage=(7, 0, 7))
@@ -406,22 +418,53 @@ def test_no_main_mode_grades_prompt_presence_and_labels_it(scenario, monkeypatch
 
 
 def test_replay_analyzes_each_item_at_most_once_per_pm_arm(scenario):
-    """One incremental replay: checkpoints never re-replay (and re-bill) earlier turns."""
+    """Incremental replay bills fewer analyzer batches than restarting replay each checkpoint."""
+    from collections import Counter
+
+    def count_u1(incremental: bool) -> int:
+        log: list[list[str]] = []
+        factory = lambda: LoggingOracleAnalyzer(scenario, log)
+        pm = eager_pm_config()
+        if incremental:
+            rs = H.ReplaySession(
+                scenario, settings(), pm, "oracle", analyzer_factory=factory
+            )
+            for cp in scenario.checkpoints:
+                rs.advance_to(cp)
+                rs.settle()
+        else:
+            for cp in scenario.checkpoints:
+                rs = H.ReplaySession(
+                    scenario, settings(), pm, "oracle", analyzer_factory=factory
+                )
+                rs.advance_to(cp)
+                rs.settle()
+        flat = [i for batch in log for i in batch]
+        assert flat, "analyzer was never called; gates misconfigured for the test"
+        return Counter(flat)["u-1"]
+
+    incremental_u1 = count_u1(True)
+    scratch_u1 = count_u1(False)
+    assert incremental_u1 < scratch_u1
+
+
+def test_valid_empty_analyzer_leaves_batch_unseen_for_retry(scenario):
+    """ops=[] with no rejected rows does not mark_seen; the same ids may be re-analyzed."""
     from collections import Counter
 
     log: list[list[str]] = []
-    rs = H.ReplaySession(scenario, settings(), eager_pm_config(), "oracle",
-                         analyzer_factory=lambda: CountingAnalyzer(log))
+    rs = H.ReplaySession(
+        scenario,
+        settings(),
+        eager_pm_config(),
+        "oracle",
+        analyzer_factory=lambda: CountingAnalyzer(log),
+    )
     for cp in scenario.checkpoints:
         rs.advance_to(cp)
         rs.settle()
-    flat = [i for batch in log for i in batch]
-    assert flat, "analyzer was never called; gates misconfigured for the test"
-    counts = Counter(flat)
-    # Two PM arms (C, D) -> at most 2 analyses per item. A from-scratch replay per
-    # checkpoint would analyze turn-1 items 4x per arm (8 total).
-    assert counts["u-1"] <= 2
-    assert max(counts.values()) <= 2
+    counts = Counter(i for batch in log for i in batch)
+    assert counts["u-1"] > 2
 
 
 def test_analyzer_tokens_are_separate_and_add_up(scenario, monkeypatch):

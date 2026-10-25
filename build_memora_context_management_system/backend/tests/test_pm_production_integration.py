@@ -29,6 +29,65 @@ def test_progress_memory_disabled_by_default(monkeypatch):
     assert cfg.enabled is False
 
 
+def test_progress_memory_does_not_receive_request_byok_api_key(monkeypatch):
+    api_module, _ = _api(monkeypatch)
+    monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
+    monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
+    monkeypatch.setattr(
+        api_module,
+        "progress_analyzer_factory",
+        lambda c: LLMProgressAnalyzer(PmScriptedProvider(lambda p: {"ops": []})),
+    )
+    pm_keys: list[object] = []
+    main_keys: list[str] = []
+    real_pm = api_module.run_progress_memory
+
+    def track_pm(*args, **kwargs):
+        pm_keys.append(kwargs.get("api_key"))
+        return real_pm(*args, **kwargs)
+
+    monkeypatch.setattr(api_module, "run_progress_memory", track_pm)
+
+    class Models:
+        def generate_content(self, **kwargs):
+            return SimpleNamespace(
+                text="byok-main",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=5,
+                    candidates_token_count=2,
+                    thoughts_token_count=0,
+                    total_token_count=7,
+                ),
+            )
+
+    monkeypatch.setattr(
+        "build_memora_context_management_system.backend.provider.genai.Client",
+        lambda **kwargs: (
+            main_keys.append(kwargs["api_key"]) or SimpleNamespace(models=Models())
+        ),
+    )
+    user_key = "user-gemini-byok-key"
+    client = TestClient(api_module.api)
+    session, headers = _session(client)
+    _chat(
+        client,
+        {
+            "session_id": session["id"],
+            "items": _payload(session["id"])["items"],
+            "provider": "gemini",
+            "api_key": user_key,
+            "comparison_enabled": False,
+            "use_analyzer": False,
+        },
+        headers,
+    )
+    assert pm_keys == [None]
+    assert main_keys == [user_key]
+
+
 def test_chat_runs_optimizer_before_progress_memory(monkeypatch):
     api_module, _ = _api(monkeypatch)
     order: list[str] = []
@@ -48,6 +107,8 @@ def test_chat_runs_optimizer_before_progress_memory(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     monkeypatch.setattr(
         api_module,
         "progress_analyzer_factory",
@@ -91,6 +152,8 @@ def test_pm_analyzer_tokens_not_mixed_into_prompt_savings_analyzer(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     real_opt = api_module.optimize
 
     def opt_with_optimizer_analyzer_usage(*args, **kwargs):
@@ -198,6 +261,8 @@ def test_stale_memory_not_presented_as_current_in_injected_block(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     first_ops = {"ops": [op("CREATE", "database", "MongoDB", ids=("u-1",))]}
     second_ops = {
         "ops": [

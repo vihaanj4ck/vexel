@@ -166,6 +166,117 @@ def test_state_change_updates_existing_memory_not_a_second_one():
     assert e.evidence == ["m1", "m20"]
 
 
+def test_create_without_previous_stores_current_only():
+    store = ProgressMemoryStore()
+    _, telemetry = run(
+        store,
+        [item("m1", "user", "We decided to use MongoDB.")],
+        ScriptedProvider(lambda p: {"ops": [op("CREATE", "database", "MongoDB", status="planned")]}),
+    )
+    (entry,) = store.entries("s1")
+    assert entry.current == "MongoDB"
+    assert entry.previous is None
+    assert telemetry["analysis"]["ops"]["CREATE"] == 1
+    assert telemetry["analysis"]["rejected"] == 0
+
+
+def test_update_omitting_previous_keeps_stored_mongodb():
+    store = ProgressMemoryStore()
+    run(
+        store,
+        [item("m1", "user", "We decided to use MongoDB.", 1)],
+        ScriptedProvider(lambda p: {"ops": [op("CREATE", "database", "MongoDB", status="planned")]}),
+    )
+    _, telemetry = run(
+        store,
+        [
+            item("m1", "user", "We decided to use MongoDB.", 1),
+            item("m20", "user", "Switch the architecture to Supabase now.", 20),
+        ],
+        ScriptedProvider(
+            lambda p: {"ops": [op("CREATE", "database", "Supabase", ids=("m20",), status="implemented")]}
+        ),
+    )
+    (entry,) = store.entries("s1")
+    assert entry.current == "Supabase"
+    assert entry.previous == "MongoDB"
+    assert telemetry["analysis"]["ops"]["UPDATE"] == 1
+
+
+def test_first_create_stores_supplied_previous_and_current():
+    store = ProgressMemoryStore()
+    run(
+        store,
+        [item("m20", "user", "Switch the architecture to Supabase now.", 20)],
+        ScriptedProvider(
+            lambda p: {
+                "ops": [
+                    op(
+                        "CREATE",
+                        "database",
+                        "Supabase",
+                        ids=("m20",),
+                        previous="MongoDB",
+                        status="implemented",
+                    )
+                ]
+            }
+        ),
+    )
+    (entry,) = store.entries("s1")
+    assert entry.version == 1
+    assert entry.previous == "MongoDB"
+    assert entry.current == "Supabase"
+
+
+def test_operation_without_current_is_rejected_by_parser():
+    store = ProgressMemoryStore()
+    _, telemetry = run(
+        store,
+        [item("m1", "user", "We decided to use MongoDB.")],
+        ScriptedProvider(
+            lambda p: {"ops": [{"op": "CREATE", "key": "database", "evidence": ["m1"]}]}
+        ),
+    )
+    assert store.entries("s1") == []
+    assert telemetry["analysis"]["rejected"] == 1
+    assert telemetry["analysis"]["ops"]["CREATE"] == 0
+
+
+def test_first_create_of_supabase_without_previous_stays_accepted():
+    """Intentional limitation: a first CREATE does not infer a replaced choice.
+
+    Citing both source ids does not make the row incomplete, and no validation
+    rule is added to detect that case.
+    """
+    store = ProgressMemoryStore()
+    _, telemetry = run(
+        store,
+        [
+            item("u-8", "user", "We initially chose MongoDB.", 8),
+            item("u-30", "user", "We migrated to Supabase.", 30),
+        ],
+        ScriptedProvider(
+            lambda p: {
+                "ops": [
+                    op(
+                        "CREATE",
+                        "database",
+                        "Supabase",
+                        ids=("u-8", "u-30"),
+                        status="implemented",
+                    )
+                ]
+            }
+        ),
+    )
+    (entry,) = store.entries("s1")
+    assert entry.current == "Supabase"
+    assert entry.previous is None
+    assert telemetry["analysis"]["rejected"] == 0
+    assert telemetry["analysis"]["ops"]["CREATE"] == 1
+
+
 def test_superseded_state_current_wins_in_retrieval():
     store = ProgressMemoryStore()
     _mongo_then_supabase(store)
@@ -289,6 +400,55 @@ def test_memory_is_session_scoped():
     assert t["retrieval"]["candidates"] == 0
 
 
+def test_session_events_do_not_hydrate_progress_memory_after_store_restart(monkeypatch):
+    """Process-local contract: persisted session events are PM telemetry only."""
+    from build_memora_context_management_system.backend.progress_memory import event_row
+    from build_memora_context_management_system.backend.tests.test_storage import (
+        FakeClient,
+        configured_store,
+    )
+
+    client = FakeClient()
+    session_store = configured_store(monkeypatch, client)
+    created = session_store.create("pm-contract")
+    sid, token = created["id"], created["session_token"]
+
+    worker_a = ProgressMemoryStore()
+    cfg = ProgressMemoryConfig(
+        enabled=True,
+        window_items=10,
+        maintain_ratio=0.0,
+        min_new_tokens=0,
+        force_new_tokens=0,
+    )
+    items = [item("m1", "user", "We decided to use MongoDB.")]
+    _, telemetry = run(
+        worker_a,
+        items,
+        ScriptedProvider(
+            lambda p: {"ops": [op("CREATE", "database", "MongoDB", ids=("m1",))]}
+        ),
+        cfg=cfg,
+        sid=sid,
+    )
+    pm_event = event_row(telemetry, step=1)
+    assert pm_event is not None
+    session_store.add_event(sid, pm_event)
+    assert worker_a.entries(sid)
+    assert worker_a.session(sid).calls == 1
+    assert pm._fingerprint(items[0]) in worker_a.session(sid).seen
+
+    restarted_sessions = configured_store(monkeypatch, client)
+    assert restarted_sessions.get(sid, token)["id"] == sid
+    events = restarted_sessions.get_events(sid)
+    assert any(e.get("type") == "progress_memory" for e in events)
+
+    worker_b = ProgressMemoryStore()
+    assert worker_b.entries(sid) == []
+    assert not worker_b.session(sid).seen
+    assert worker_b.session(sid).calls == 0
+
+
 # 11 + 12 -------------------------------------------------------------------
 def test_analyzer_failure_returns_prompt_unchanged_and_cools_down():
     store = ProgressMemoryStore()
@@ -381,14 +541,40 @@ def test_gemini_adapter_wraps_the_vendor_neutral_analyzer():
 
 # gate / pressure -----------------------------------------------------------
 def test_gate_low_pressure_budget_and_volume_rules():
-    cfg = ProgressMemoryConfig(enabled=True, window_items=80, maintain_ratio=0.5,
-                               min_new_tokens=5, force_new_tokens=500, max_calls_per_session=2)
+    cfg = ProgressMemoryConfig(
+        enabled=True,
+        compaction=True,
+        window_items=80,
+        maintain_ratio=0.5,
+        min_new_tokens=5,
+        force_new_tokens=500,
+        max_calls_per_session=2,
+    )
     sig = [item("a", "user", "We decided to migrate to Supabase for the whole project.")]
     quiet = [item("b", "assistant", "Here is a long neutral explanation " * 3)]
     assert pm.gate(sig, 0.1, 0, None, 0, cfg)[:2] == (False, "low_pressure")
-    assert pm.gate(sig, 0.6, 0, None, 0, cfg)[:2] == (True, "signal")
+    assert pm.gate(
+        sig, 0.1, 0, None, 0, cfg, deadline_left=2, worth_analyzing=True
+    )[:2] == (True, "deadline")
+    # a signal alone waits for the eviction deadline so calls batch more items
+    assert pm.gate(sig, 0.6, 0, None, 0, cfg)[:2] == (False, "awaiting_deadline")
+    assert pm.gate(sig, 0.6, 0, None, 0, cfg, deadline_left=30)[:2] == (
+        False, "awaiting_deadline")
+    assert pm.gate(sig, 0.6, 0, None, 0, cfg, deadline_left=2)[:2] == (
+        False,
+        "uneconomical_deadline",
+    )
+    assert pm.gate(
+        sig, 0.6, 0, None, 0, cfg, deadline_left=2, worth_analyzing=True
+    )[:2] == (True, "deadline")
     assert pm.gate(quiet, 0.6, 0, None, 0, cfg)[:2] == (False, "no_signal")
-    assert pm.gate(quiet * 40, 0.6, 0, None, 0, cfg)[:2] == (True, "volume")
+    assert pm.gate(quiet * 40, 0.6, 0, None, 0, cfg)[:2] == (
+        False,
+        "uneconomical_volume",
+    )
+    assert pm.gate(
+        quiet * 40, 0.6, 0, None, 0, cfg, worth_analyzing=True
+    )[:2] == (True, "volume")
     assert pm.gate(sig, 0.6, 2, None, 0, cfg)[:2] == (False, "call_budget_exhausted")
     assert pm.gate([], 0.9, 0, None, 0, cfg)[:2] == (False, "no_new_items")
     # pressure uses the known item cap even when the token budget is unknown
@@ -401,12 +587,113 @@ def test_batches_are_bounded_and_remainder_stays_unseen():
     cfg = ProgressMemoryConfig(enabled=True, window_items=10, maintain_ratio=0.0,
                                min_new_tokens=0, force_new_tokens=0, batch_max_items=3)
     store = ProgressMemoryStore()
-    provider = ScriptedProvider(lambda p: {"ops": []})
+    provider = ScriptedProvider(
+        lambda p: {"ops": [op("CREATE", "choice", "option 0", ids=("m0",))]}
+    )
     items = [item(f"m{i}", "user", f"We decided option {i}.") for i in range(7)]
     _, t = run(store, items, provider, cfg=cfg)
     assert t["analysis"]["batch_items"] == 3 and t["analysis"]["new_items"] == 7
     _, t = run(store, items, provider, cfg=cfg)
     assert t["analysis"]["new_items"] == 4  # first three were consumed
+
+
+def test_valid_empty_does_not_mark_seen_and_source_is_reselected():
+    cfg = ProgressMemoryConfig(
+        enabled=True, window_items=10, maintain_ratio=0.0,
+        min_new_tokens=0, force_new_tokens=0, cooldown_seconds=0,
+    )
+    store = ProgressMemoryStore()
+    calls = {"n": 0}
+
+    def script(_prompt):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"ops": []}
+        return {"ops": [op("CREATE", "database", "MongoDB", ids=("m1",))]}
+
+    provider = ScriptedProvider(script)
+    items = [item("m1", "user", "We decided to use MongoDB.")]
+    _, first = run(store, items, provider, cfg=cfg)
+    fp = pm._fingerprint(items[0])
+    assert first["analysis"]["status"] == "applied"
+    assert first["analysis"]["rejected"] == 0
+    assert store.entries("s1") == []
+    assert fp not in store.session("s1").seen
+    _, second = run(store, items, provider, cfg=cfg)
+    assert calls["n"] == 2
+    assert "m1" in provider.prompts[1]
+    assert store.entries("s1")[0].current == "MongoDB"
+    assert fp in store.session("s1").seen
+    assert second["analysis"]["ops"]["CREATE"] == 1
+
+
+def test_valid_empty_retries_stop_at_session_call_budget():
+    """Repeated {"ops": []} stays unseen, but the session budget still stops calls.
+
+    Times are one second apart while cooldown_seconds stays at its default of 60,
+    so a cooldown stop would surface as skipped:cooldown rather than the budget.
+    """
+    cfg = ProgressMemoryConfig(
+        enabled=True,
+        window_items=10,
+        maintain_ratio=0.0,
+        min_new_tokens=0,
+        force_new_tokens=0,
+        max_calls_per_session=2,
+    )
+    assert cfg.cooldown_seconds == 60
+    store = ProgressMemoryStore()
+    provider = ScriptedProvider(lambda _prompt: {"ops": []})
+    items = [item("m1", "user", "We decided to use MongoDB.")]
+    _, first = run(store, items, provider, cfg=cfg, now=1_000.0)
+    _, second = run(store, items, provider, cfg=cfg, now=1_001.0)
+    _, third = run(store, items, provider, cfg=cfg, now=1_002.0)
+    fp = pm._fingerprint(items[0])
+    assert first["analysis"]["status"] == "applied"
+    assert second["analysis"]["status"] == "applied"
+    assert first["analysis"]["rejected"] == 0
+    assert second["analysis"]["rejected"] == 0
+    assert fp not in store.session("s1").seen
+    assert len(provider.prompts) == 2
+    assert "m1" in provider.prompts[0]
+    assert "m1" in provider.prompts[1]
+    assert store.session("s1").calls == 2
+    assert third["analysis"]["status"] == "skipped:call_budget_exhausted"
+    assert third["analysis"]["skip_reason"] == "call_budget_exhausted"
+    assert len(provider.prompts) == 2
+
+
+def test_rejected_rows_still_mark_batch_seen():
+    cfg = ProgressMemoryConfig(
+        enabled=True, window_items=10, maintain_ratio=0.0,
+        min_new_tokens=0, force_new_tokens=0,
+    )
+    store = ProgressMemoryStore()
+    items = [item("m1", "user", "We decided on things.")]
+    _, t = run(
+        store,
+        items,
+        ScriptedProvider(lambda p: {"ops": [
+            op("CREATE", "database", "Postgres", ids=("not-in-batch",)),
+        ]}),
+        cfg=cfg,
+    )
+    assert t["analysis"]["status"] == "applied"
+    assert t["analysis"]["rejected"] == 1
+    assert store.entries("s1") == []
+    assert pm._fingerprint(items[0]) in store.session("s1").seen
+
+
+def test_failed_analysis_does_not_mark_batch_seen():
+    cfg = ProgressMemoryConfig(
+        enabled=True, window_items=10, maintain_ratio=0.0,
+        min_new_tokens=0, force_new_tokens=0,
+    )
+    store = ProgressMemoryStore()
+    items = [item("m1", "user", "We decided to switch to Supabase.")]
+    _, t = run(store, items, ScriptedProvider(lambda p: "not json"), cfg=cfg)
+    assert t["analysis"]["status"] == "failed:invalid_analyzer_output"
+    assert pm._fingerprint(items[0]) not in store.session("s1").seen
 
 
 def test_entry_capacity_is_enforced():
@@ -514,6 +801,8 @@ def test_enabled_flag_adds_telemetry_and_keeps_optimizer_and_savings(monkeypatch
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     session2, headers2 = _session(client)
     ops = {"ops": [op("CREATE", "database", "Supabase", ids=("u-1",), status="implemented")]}
     monkeypatch.setattr(api_module, "progress_analyzer_factory",
@@ -537,6 +826,8 @@ def test_enabled_injects_memory_when_evidence_left_the_window(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     ops = {"ops": [op("CREATE", "database", "Supabase", ids=("u-1",), status="implemented")]}
     monkeypatch.setattr(api_module, "progress_analyzer_factory",
                         lambda c: LLMProgressAnalyzer(ScriptedProvider(lambda p: ops)))
@@ -557,6 +848,8 @@ def test_analyzer_failure_or_missing_analyzer_does_not_break_chat(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     client = TestClient(api_module.api)
 
     monkeypatch.setattr(api_module, "progress_analyzer_factory",

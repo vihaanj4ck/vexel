@@ -662,7 +662,7 @@ class OllamaProvider:
                         ),
                         finish_reason=finish_reason,
                     )
-                    if not isinstance(text, str) or not text:
+                    if not isinstance(text, str) or not text.strip():
                         # Same classification as before, but the usage Ollama
                         # really reported is kept on the failure.
                         raise ProviderFailure(

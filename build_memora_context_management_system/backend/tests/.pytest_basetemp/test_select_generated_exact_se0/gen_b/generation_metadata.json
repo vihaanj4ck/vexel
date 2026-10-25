@@ -1,0 +1,24 @@
+{
+  "scenario": "gen_b",
+  "source": "ollama_generated_replay",
+  "model": "gpt-oss:20b",
+  "ollama_base_url": "http://localhost:11434/v1",
+  "timestamp": "2026-10-25T04:13:39.572822+00:00",
+  "turn_count": 60,
+  "generation_stats": {
+    "ollama_calls": 0,
+    "main_input_tokens": 0,
+    "main_output_tokens": 0,
+    "latency_ms": 0.0
+  },
+  "lc13_generation_ollama": {
+    "model": "gpt-oss:20b",
+    "source": "ollama_generated_replay",
+    "max_tokens": 512,
+    "reasoning_effort": "low",
+    "reasoning_effort_omitted_from_request": false,
+    "timeout_ms": 120000,
+    "history_window_items": 10,
+    "chat_message_format": "native_roles"
+  }
+}

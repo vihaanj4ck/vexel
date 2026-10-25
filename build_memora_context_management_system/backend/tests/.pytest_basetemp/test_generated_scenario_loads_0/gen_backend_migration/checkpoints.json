@@ -1,0 +1,47 @@
+[
+  {
+    "turn": 25,
+    "window_items": 57,
+    "window_tokens": 1614,
+    "total_items": 56,
+    "total_tokens": 1599,
+    "durable_keys": [
+      "api-style",
+      "database",
+      "scaling",
+      "cache-proposal",
+      "constraint.redis",
+      "auth"
+    ]
+  },
+  {
+    "turn": 45,
+    "window_items": 80,
+    "window_tokens": 2229,
+    "total_items": 101,
+    "total_tokens": 2803,
+    "durable_keys": [
+      "api-style",
+      "database",
+      "scaling",
+      "cache-proposal",
+      "constraint.redis",
+      "auth"
+    ]
+  },
+  {
+    "turn": 65,
+    "window_items": 80,
+    "window_tokens": 2066,
+    "total_items": 146,
+    "total_tokens": 3924,
+    "durable_keys": [
+      "api-style",
+      "database",
+      "scaling",
+      "cache-proposal",
+      "constraint.redis",
+      "auth"
+    ]
+  }
+]

@@ -162,6 +162,8 @@ def test_pm_flag_changes_api_progress_memory_block(monkeypatch):
     monkeypatch.setenv("PROGRESS_MEMORY_ENABLED", "true")
     monkeypatch.setenv("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     monkeypatch.setenv("PROGRESS_MEMORY_MIN_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_FORCE_NEW_TOKENS", "0")
+    monkeypatch.setenv("PROGRESS_MEMORY_COMPACTION", "false")
     from build_memora_context_management_system.backend.progress_memory import (
         LLMProgressAnalyzer,
     )

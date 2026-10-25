@@ -1,0 +1,402 @@
+{
+  "scenario_id": "pv_backend_migration_v2",
+  "run_a_pm_off": {
+    "progress_memory_enabled": false,
+    "session_id": "session-7",
+    "turns": [
+      {
+        "turn": 1,
+        "user_item_id": "u-1",
+        "recovery_id": null,
+        "provider_status": "success",
+        "main_input_tokens": 10,
+        "main_output_tokens": 2,
+        "main_total_tokens": 12,
+        "input_tokens_original": 20,
+        "input_tokens_pruned": 16,
+        "input_tokens_saved": 4,
+        "input_reduction_pct": 20.0,
+        "optimizer_analyzer_input": null,
+        "optimizer_analyzer_output": null,
+        "optimizer_analyzer_total": null,
+        "optimizer_analyzer_calls": 0,
+        "pm_attempted": false,
+        "pm_trigger": null,
+        "pm_analysis_status": null,
+        "pm_analyzer_input": 0,
+        "pm_analyzer_output": 0,
+        "pm_analyzer_total": 0,
+        "pm_injected": false,
+        "pm_injected_entries": 0,
+        "pm_injected_tokens": 0,
+        "pm_injected_keys": [],
+        "pm_enabled": false,
+        "pm_compaction_enabled": false,
+        "pm_skip_reason": null,
+        "pm_batch_size": 0,
+        "pm_batch_full_items": 0,
+        "pm_analyzer_calls": 0,
+        "pm_analyzer_failures": 0,
+        "pm_budget_remaining": null,
+        "pm_memory_keys": [],
+        "pm_memory_tokens": 0,
+        "pm_operations": {},
+        "pm_parse_rejected": 0,
+        "pm_op_log_len": 0,
+        "pm_ops_create": 0,
+        "pm_ops_update": 0,
+        "pm_ops_invalidate": 0,
+        "pm_outcome": "not_attempted",
+        "pm_evidence_ids": [],
+        "pm_covered_item_count": 0,
+        "pm_protected_item_count": 0,
+        "pm_original_tokens_represented": 0,
+        "pm_projected_tokens_removed": null,
+        "pm_projected_net_savings": null,
+        "pm_actual_tokens_removed": 0,
+        "pm_actual_net_savings": 0,
+        "pm_compaction_applied": false,
+        "pm_compaction_kept_raw": {},
+        "main_finish_reason": null,
+        "visible_facts": [],
+        "execution_ms": 0.01,
+        "error": null,
+        "answer_preview": "reply-u-1"
+      }
+    ],
+    "recovery_answers": {},
+    "totals": {
+      "main_input_tokens": 10,
+      "main_output_tokens": 2,
+      "main_context_input_saved": 4,
+      "optimizer_analyzer_tokens": 0,
+      "pm_analyzer_tokens": 0,
+      "pm_analyzer_calls": 0,
+      "pm_injections": 0,
+      "pm_analyzer_failures": 0,
+      "pm_compaction_turns": 0,
+      "pm_compaction_net_removed": 0,
+      "finish_reason_length": 0,
+      "truncated_turns": 0,
+      "turns": 1,
+      "reduction_pcts": [
+        20.0
+      ],
+      "outcomes": {
+        "answered": 1
+      },
+      "system_total_tokens": 12,
+      "avg_input_reduction_pct": 20.0
+    },
+    "errors": []
+  },
+  "run_b_pm_on": {
+    "progress_memory_enabled": true,
+    "session_id": "session-8",
+    "turns": [
+      {
+        "turn": 1,
+        "user_item_id": "u-1",
+        "recovery_id": null,
+        "provider_status": "success",
+        "main_input_tokens": 10,
+        "main_output_tokens": 2,
+        "main_total_tokens": 12,
+        "input_tokens_original": 20,
+        "input_tokens_pruned": 16,
+        "input_tokens_saved": 4,
+        "input_reduction_pct": 20.0,
+        "optimizer_analyzer_input": null,
+        "optimizer_analyzer_output": null,
+        "optimizer_analyzer_total": null,
+        "optimizer_analyzer_calls": 0,
+        "pm_attempted": false,
+        "pm_trigger": null,
+        "pm_analysis_status": null,
+        "pm_analyzer_input": 0,
+        "pm_analyzer_output": 0,
+        "pm_analyzer_total": 0,
+        "pm_injected": false,
+        "pm_injected_entries": 0,
+        "pm_injected_tokens": 0,
+        "pm_injected_keys": [],
+        "pm_enabled": false,
+        "pm_compaction_enabled": false,
+        "pm_skip_reason": null,
+        "pm_batch_size": 0,
+        "pm_batch_full_items": 0,
+        "pm_analyzer_calls": 0,
+        "pm_analyzer_failures": 0,
+        "pm_budget_remaining": null,
+        "pm_memory_keys": [],
+        "pm_memory_tokens": 0,
+        "pm_operations": {},
+        "pm_parse_rejected": 0,
+        "pm_op_log_len": 0,
+        "pm_ops_create": 0,
+        "pm_ops_update": 0,
+        "pm_ops_invalidate": 0,
+        "pm_outcome": "not_attempted",
+        "pm_evidence_ids": [],
+        "pm_covered_item_count": 0,
+        "pm_protected_item_count": 0,
+        "pm_original_tokens_represented": 0,
+        "pm_projected_tokens_removed": null,
+        "pm_projected_net_savings": null,
+        "pm_actual_tokens_removed": 0,
+        "pm_actual_net_savings": 0,
+        "pm_compaction_applied": false,
+        "pm_compaction_kept_raw": {},
+        "main_finish_reason": null,
+        "visible_facts": [],
+        "execution_ms": 0.01,
+        "error": null,
+        "answer_preview": "reply-u-1"
+      }
+    ],
+    "recovery_answers": {},
+    "totals": {
+      "main_input_tokens": 10,
+      "main_output_tokens": 2,
+      "main_context_input_saved": 4,
+      "optimizer_analyzer_tokens": 0,
+      "pm_analyzer_tokens": 0,
+      "pm_analyzer_calls": 0,
+      "pm_injections": 0,
+      "pm_analyzer_failures": 0,
+      "pm_compaction_turns": 0,
+      "pm_compaction_net_removed": 0,
+      "finish_reason_length": 0,
+      "truncated_turns": 0,
+      "turns": 1,
+      "reduction_pcts": [
+        20.0
+      ],
+      "outcomes": {
+        "answered": 1
+      },
+      "system_total_tokens": 12,
+      "avg_input_reduction_pct": 20.0
+    },
+    "errors": []
+  },
+  "comparison": {
+    "main_input_tokens": {
+      "off": 10,
+      "on": 10
+    },
+    "main_output_tokens": {
+      "off": 2,
+      "on": 2
+    },
+    "optimizer_context_saved": {
+      "off": 4,
+      "on": 4
+    },
+    "avg_input_reduction_pct": {
+      "off": 20.0,
+      "on": 20.0
+    },
+    "pm_analyzer_tokens": {
+      "off": 0,
+      "on": 0
+    },
+    "pm_injections": {
+      "off": 0,
+      "on": 0
+    },
+    "recovery_score": {
+      "off": "0/4",
+      "on": "0/4"
+    },
+    "turn_outcomes": {
+      "off": {
+        "answered": 1
+      },
+      "on": {
+        "answered": 1
+      }
+    },
+    "truncated_turns": {
+      "off": 0,
+      "on": 0
+    },
+    "system_total_tokens": {
+      "off": 12,
+      "on": 12
+    },
+    "main_input_reduction_vs_off_pct": 0.0
+  },
+  "recovery_off": {
+    "passed": 0,
+    "total": 4,
+    "score": "0/4",
+    "pm_caused": 0,
+    "questions": [
+      {
+        "question_id": "q1_original_db",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q2_migration_reason",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q3_transition_summary",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q4_continue",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      }
+    ],
+    "ground_truth": {
+      "database.original": "MongoDB",
+      "database.original_reason": "flexible document storage",
+      "database.current": "Supabase",
+      "database.migration_reason": "write scaling"
+    }
+  },
+  "recovery_on": {
+    "passed": 0,
+    "total": 4,
+    "score": "0/4",
+    "pm_caused": 0,
+    "questions": [
+      {
+        "question_id": "q1_original_db",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q2_migration_reason",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q3_transition_summary",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      },
+      {
+        "question_id": "q4_continue",
+        "passed": false,
+        "missing": [
+          "empty_answer"
+        ],
+        "contradictory": [],
+        "hallucination": [],
+        "notes": "No assistant text.",
+        "answer_outcome": null,
+        "provider_status": null,
+        "prompt_truncated": null,
+        "failure_cause": "empty_answer",
+        "fact_visible_in_window": null,
+        "evidence_outside_window": null,
+        "pm_injected": null,
+        "recovery_kind": null
+      }
+    ],
+    "ground_truth": {
+      "database.original": "MongoDB",
+      "database.original_reason": "flexible document storage",
+      "database.current": "Supabase",
+      "database.migration_reason": "write scaling"
+    }
+  }
+}

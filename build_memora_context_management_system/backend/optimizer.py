@@ -32,6 +32,10 @@ CONSTRAINT = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"
 )
 WORDS = re.compile(r"[a-z0-9]+")
+_TOOL_SIG_HEX = re.compile(r"\b0x[0-9a-f]+\b", re.I)
+_TOOL_SIG_DIGITS = re.compile(r"\d+")
+_TOOL_SIGNATURE_MIN_CHARS = 120
+_ASSISTANT_COMPRESS_BLOCK_TOKENS = 400
 
 
 def redact(text: str) -> str:
@@ -83,6 +87,40 @@ def compress(text: str) -> str:
     clean = redact(text)
     sentences = re.split(r"(?<=[.!?])\s+", clean)
     return sentences[0][:400].strip() if sentences else clean[:400]
+
+
+def tool_signature(text: str) -> str:
+    """Stable signature for long tool logs; masks retry counters and timings."""
+    clean = redact(text)
+    if len(clean.strip()) < _TOOL_SIGNATURE_MIN_CHARS:
+        return ""
+    masked = _TOOL_SIG_HEX.sub("#", clean.lower())
+    masked = _TOOL_SIG_DIGITS.sub("#", masked)
+    return " ".join(WORDS.findall(masked))
+
+
+def _progress_memory_enabled() -> bool:
+    from build_memora_context_management_system.backend.progress_memory import (
+        progress_memory_config,
+    )
+
+    return progress_memory_config().enabled
+
+
+def _deterministic_compress_role(item: ContextItem, items: list[ContextItem]) -> bool:
+    if item.role == "tool":
+        return True
+    if item.role == "assistant":
+        if _progress_memory_enabled():
+            return False
+        if any(
+            tokens(i.content) >= _ASSISTANT_COMPRESS_BLOCK_TOKENS
+            for i in items
+            if i.role == "assistant"
+        ):
+            return False
+        return True
+    return False
 
 
 @dataclass
@@ -286,25 +324,53 @@ def optimize(
         else None
     )
     seen: set[str] = set()
+    seen_tool_sigs: set[str] = set()
     output: list[ContextItem] = []
     decisions: list[Decision] = []
     latest = max((i.step for i in items), default=0)
-    for item in items:
+    total_items = len(items)
+    recency_tail = 4
+    for idx, item in enumerate(items):
         normalized = normalize(item.content)
         duplicate = bool(normalized) and normalized in seen
         seen.add(normalized)
-        score = importance(item, latest, duplicate)
+        tool_sig = tool_signature(item.content) if item.role == "tool" else ""
+        retry_duplicate = (
+            item.role == "tool"
+            and bool(tool_sig)
+            and tool_sig in seen_tool_sigs
+            and not duplicate
+        )
+        score = importance(item, latest, duplicate or retry_duplicate)
+        is_protected = protected(item)
         action = "KEEP"
-        reason = "protected" if protected(item) else "conservative_keep"
-        if not protected(item) and item.role in ("assistant", "tool"):
-            if duplicate:
+        reason = "protected" if is_protected else "conservative_keep"
+        if item.role in ("assistant", "tool"):
+            if duplicate or retry_duplicate:
                 action, reason = "DROP", "exact_duplicate"
-            elif suggested.get(item.id) == "COMPRESS" and tokens(
-                compress(item.content)
-            ) < tokens(redact(item.content)):
-                action, reason = "COMPRESS", "analyzer_suggested"
-            elif suggested.get(item.id) == "DROP":
-                action, reason = "KEEP", "unverified_drop_prevented"
+            elif not is_protected:
+                if suggested.get(item.id) == "COMPRESS" and tokens(
+                    compress(item.content)
+                ) < tokens(redact(item.content)):
+                    action, reason = "COMPRESS", "analyzer_suggested"
+                elif suggested.get(item.id) == "DROP":
+                    action, reason = "KEEP", "unverified_drop_prevented"
+                elif item.id not in suggested and idx < total_items - recency_tail:
+                    redacted = redact(item.content)
+                    min_source_tokens = 100 if item.role == "assistant" else 0
+                    worth_compressing = (
+                        _deterministic_compress_role(item, items)
+                        and tokens(redacted) >= min_source_tokens
+                        and (
+                            item.role == "assistant"
+                            or len(item.content.strip()) > 200
+                        )
+                        and tokens(compress(item.content)) < tokens(redacted)
+                    )
+                    if worth_compressing:
+                        action, reason = "COMPRESS", "deterministic_compress"
+            if action != "DROP" and tool_sig:
+                seen_tool_sigs.add(tool_sig)
         clean = redact(item.content)
         if action == "COMPRESS":
             clean = compress(clean)

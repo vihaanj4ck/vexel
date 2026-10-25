@@ -143,6 +143,19 @@ def test_truncated_turns_are_flagged_and_invalidate_the_report():
     assert not ok.prompt_truncation_suspected
     assert cut.prompt_truncation_suspected
     assert not small.prompt_truncation_suspected
+    compacted = TurnTelemetry(
+        turn=4, user_item_id="u-4", main_input_tokens=5000,
+        input_tokens_pruned=12640, pm_actual_tokens_removed=8000,
+        pm_injected_tokens=400,
+    )
+    really_cut = TurnTelemetry(
+        turn=5, user_item_id="u-5", main_input_tokens=2000,
+        input_tokens_pruned=12640, pm_actual_tokens_removed=8000,
+        pm_injected_tokens=400,
+    )
+    assert compacted.prompt_tokens_sent == 5040
+    assert not compacted.prompt_truncation_suspected
+    assert really_cut.prompt_truncation_suspected
     assert TurnTelemetry(**asdict(cut)) == cut
     totals = aggregate_turns([ok, cut, small])
     assert totals.truncated_turns == 1

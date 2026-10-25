@@ -1,0 +1,104 @@
+{
+  "entries": {
+    "database": {
+      "key": "database",
+      "current": "Supabase",
+      "previous": "MongoDB",
+      "status": "implemented",
+      "history": [
+        {
+          "value": "MongoDB",
+          "status": "planned",
+          "turn": 6,
+          "event_id": "db_mongo_plan",
+          "reason": null
+        },
+        {
+          "value": "MongoDB",
+          "status": "implemented",
+          "turn": 10,
+          "event_id": "db_mongo_impl",
+          "reason": null
+        },
+        {
+          "value": "Supabase",
+          "status": "planned",
+          "turn": 18,
+          "event_id": "db_supabase_plan",
+          "reason": "write scaling limits"
+        },
+        {
+          "value": "Supabase",
+          "status": "implemented",
+          "turn": 22,
+          "event_id": "db_supabase_impl",
+          "reason": null
+        }
+      ],
+      "constraints": [],
+      "superseded": false,
+      "invalid": false
+    },
+    "scaling": {
+      "key": "scaling",
+      "current": "MongoDB write hotspots under load",
+      "previous": null,
+      "status": "observed",
+      "history": [
+        {
+          "value": "MongoDB write hotspots under load",
+          "status": "observed",
+          "turn": 14,
+          "event_id": "scale_problem",
+          "reason": null
+        }
+      ],
+      "constraints": [],
+      "superseded": false,
+      "invalid": false
+    }
+  },
+  "failed_approaches": [],
+  "event_log": [
+    {
+      "event_id": "db_mongo_plan",
+      "turn": 6,
+      "key": "database",
+      "value": "MongoDB",
+      "status": "planned",
+      "reason": null
+    },
+    {
+      "event_id": "db_mongo_impl",
+      "turn": 10,
+      "key": "database",
+      "value": "MongoDB",
+      "status": "implemented",
+      "reason": null
+    },
+    {
+      "event_id": "scale_problem",
+      "turn": 14,
+      "key": "scaling",
+      "value": "MongoDB write hotspots under load",
+      "status": "observed",
+      "reason": null
+    },
+    {
+      "event_id": "db_supabase_plan",
+      "turn": 18,
+      "key": "database",
+      "value": "Supabase",
+      "status": "planned",
+      "reason": "write scaling limits"
+    },
+    {
+      "event_id": "db_supabase_impl",
+      "turn": 22,
+      "key": "database",
+      "value": "Supabase",
+      "status": "implemented",
+      "reason": null
+    }
+  ]
+}
