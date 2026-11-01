@@ -12,6 +12,9 @@ from build_memora_context_management_system.backend.eval.product_validation.chec
     new_checkpoint,
     turns_from_checkpoint,
 )
+from build_memora_context_management_system.backend.eval.product_validation.grading import (
+    visible_facts,
+)
 from build_memora_context_management_system.backend.eval.product_validation.scenario import (
     SCENARIO_LABEL,
     UserTurn,
@@ -47,6 +50,8 @@ class RunConfig:
     use_analyzer: bool = True
     provider: str = "ollama"
     main_model: str | None = "gpt-oss:20b"
+    # Controlled eval: replace model answers with neutral stubs (no recovery leakage).
+    neutral_assistant_replies: bool = False
 
 
 @dataclass
@@ -193,10 +198,16 @@ def replay_conversation(
             elapsed_ms=elapsed_ms,
             error=error,
         )
+        if turn.recovery_id:
+            row.visible_facts = visible_facts(
+                [str(i.get("content") or "") for i in payload_items[:-1]]
+            )
         run.turns.append(row)
 
         answer = body.get("answer")
         history.append(user_item)
+        if config.neutral_assistant_replies and not turn.recovery_id:
+            answer = f"Acknowledged turn {n}."
         if isinstance(answer, str) and answer.strip():
             history.append(_item(f"a-{n}", "assistant", answer.strip(), n))
             if turn.recovery_id:

@@ -8,9 +8,9 @@ from build_memora_context_management_system.backend.eval.product_validation.grou
     RECOVERY_QUESTIONS,
 )
 
-SCENARIO_ID = "pv_backend_migration_v1"
-SCENARIO_VERSION = "1"
-SCENARIO_LABEL = "Product validation: backend API migration arc"
+SCENARIO_ID = "pv_backend_migration_v2"
+SCENARIO_VERSION = "2"
+SCENARIO_LABEL = "Product validation: backend API migration arc (100 turns)"
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,10 @@ def _recovery_turns() -> list[UserTurn]:
     return [UserTurn(q.prompt, q.id) for q in RECOVERY_QUESTIONS]
 
 
-# ~44 user turns: architecture → MongoDB → build-out → filler → Supabase pivot → filler → recovery.
+# 100 user turns. Durable database facts stay at turns 9 and 29. Turns 30–96
+# are unrelated engineering work (they must not restate those facts, or the
+# recovery questions would be answerable from the live 80-item window).
+# Recovery questions are turns 97–100, after both facts have left that window.
 _ENGINEERING_TURNS: list[UserTurn] = [
     UserTurn(
         "We're starting a greenfield SaaS backend for a document workflow product. "
@@ -140,41 +143,80 @@ _ENGINEERING_TURNS: list[UserTurn] = [
         "scaling and concurrent write limitations under production traffic. "
         "Update ADR-002 and plan the data migration with dual-write then cutover."
     ),
-    UserTurn(
-        "Define Supabase Postgres schema for documents with JSONB payload column "
-        "and row-level security per tenant."
-    ),
-    UserTurn(
-        "Implement migration scripts from MongoDB exports to Postgres with validation checksums."
-    ),
-    UserTurn(
-        "Load test shows improved p95 write latency after cutover. "
-        "Capture results in the performance appendix."
-    ),
-    UserTurn(
-        "Rotate service credentials and update sealed secrets in the cluster."
-    ),
-    UserTurn(
-        "Frontend: add optimistic UI for document saves; handle conflict 409 responses."
-    ),
-    UserTurn(
-        "Add dead-letter queue for failed webhook processing with replay tooling."
-    ),
-    UserTurn(
-        "Security: enable WAF rule set for common OWASP patterns at the CDN."
-    ),
-    UserTurn(
-        "Cost review: right-size worker nodes after traffic pattern stabilized."
-    ),
-    UserTurn(
-        "Documentation sprint: update onboarding guide for new engineers joining the API team."
-    ),
-    UserTurn(
-        "Plan v2 public API for bulk document import; keep v1 stable for six months."
-    ),
-    UserTurn(
-        "Run chaos experiment: kill API pod during webhook burst; verify inbox recovery."
-    ),
+    # Turns 30–96: unrelated engineering. These prompts must not restate the
+    # database decision, or recovery would be answerable from the live window.
+    *[
+        UserTurn(text)
+        for text in (
+            "Admin console: add a tenant switcher and make sure the client cache cannot show another tenant's documents.",
+            "Request validation: reject unknown JSON fields on write endpoints and return the field path in the error details.",
+            "Pagination: cursor tokens for the document list, stable under inserts, with a documented max page size of 100.",
+            "File uploads: presigned URLs for attachments, virus scan before the document is marked ready.",
+            "Search box on the document list should match title and tags only; full-text ranking can wait.",
+            "Empty states: the documents page needs a first-run illustration and a single primary action.",
+            "Keyboard shortcuts in the editor: save, comment, and jump to next review item.",
+            "Accessibility pass on the review drawer: focus trap, escape to close, labels on icon buttons.",
+            "Dark mode tokens: map our existing palette instead of hard-coding hex values in components.",
+            "Form library: standardize on one schema validator shared by the React forms and the API models.",
+            "Client error toast should surface the API code, not the raw stack, and offer a copy-request-id action.",
+            "Loading skeletons for the document table so layout does not jump when the list returns.",
+            "Comment threads: support one level of replies and an resolved/unresolved filter.",
+            "Mention notifications: email plus in-app, with a per-user mute on a document.",
+            "Audit log page for tenant admins: who changed a document, when, and the previous title.",
+            "Role editor UI: owner, admin, editor, viewer, with a preview of which buttons each role sees.",
+            "Session timeout warning in the SPA at five minutes remaining, refresh without losing the draft.",
+            "Draft autosave every few seconds, stored per user, discarded on successful publish.",
+            "Conflict banner when two editors save the same document; show a side-by-side title diff.",
+            "Bulk select on the document table: archive, restore, and export selected rows.",
+            "CSV export of the current filter, streamed, with a progress toast and a cancel action.",
+            "Import wizard: map columns, preview ten rows, then commit. Reject the file if headers are missing.",
+            "Unit tests for the column mapper, including duplicate headers and blank rows.",
+            "Contract tests: the OpenAPI example responses must match the Pydantic error model.",
+            "Playwright smoke: sign in, create a document, reload, and see it in the list.",
+            "Snapshot tests for the navbar and the empty documents page, light and dark.",
+            "Coverage gate in CI at the current line rate; do not fail the build on untested UI glue.",
+            "Flaky test policy: quarantine with a ticket link, remove within two sprints.",
+            "Structured logs: request id, tenant id, route, and status on every access log line.",
+            "Log redaction: strip authorization headers and cookie values before the JSON sink.",
+            "Trace sampling: 100 percent on 5xx, one percent on successful reads.",
+            "Dashboard: p95 latency by route, error rate, and saturation of the worker pool.",
+            "Alert when the 5xx rate stays above one percent for five minutes.",
+            "Runbook: how to roll back the API image and how to confirm the previous tag is serving.",
+            "Readiness probe must not call downstream vendors; liveness stays a local check.",
+            "Graceful shutdown: stop accepting traffic, drain in-flight requests for twenty seconds, then exit.",
+            "Resource requests: set CPU and memory on the API deployment from last week's peak, plus headroom.",
+            "Horizontal pod autoscaler on CPU, min two replicas, so one node drain does not drop the service.",
+            "Pod disruption budget: at least one API replica available during voluntary disruptions.",
+            "Network policy: the API may egress to the worker queue and the object store, nothing else.",
+            "Secrets: mount the signing key from the cluster secret store; never bake it into the image.",
+            "Image scanning in CI: fail the pipeline on critical OS findings.",
+            "Dependency review: pin the HTTP client and justify any new direct dependency in the PR.",
+            "Timeouts: client calls to the worker use a five-second budget and a single retry on connection reset.",
+            "Idempotency keys on document create, stored for one day, so a retried POST does not duplicate.",
+            "Error model: map validation failures to 422, missing documents to 404, and conflicts to 409.",
+            "Unhandled exceptions become a generic 500 with the request id; the traceback stays in logs.",
+            "Feature flag cleanup: remove the old editor flag now that the new editor is the default.",
+            "Changelog entry for the cursor pagination change, including the deprecation date of offset paging.",
+            "Onboarding doc: how to run the API and the SPA locally, including the seed command.",
+            "Architecture diagram: request path from the SPA through the API to the worker. Keep it one page.",
+            "ADR template: context, decision, consequences. New decisions get a number and a status.",
+            "Code owners for the API modules and the SPA routes, so reviews hit the right people.",
+            "PR checklist: tests, OpenAPI updated, no new warnings, screenshot for UI changes.",
+            "Release cadence: weekly train, freeze on Thursday, hotfix path documented for Fridays.",
+            "Staging environment: refresh anonymized fixtures nightly; never copy production payloads.",
+            "Load test plan: read-heavy mix, target the document list, record p95 against the SLO.",
+            "Cache headers on the public branding assets; the API itself stays uncached.",
+            "Compression on JSON responses over a kilobyte; measure CPU before enabling it everywhere.",
+            "Worker concurrency: cap the PDF preview jobs per tenant so one customer cannot fill the queue.",
+            "Backpressure: when the preview queue is full, return 429 with a retry-after hint.",
+            "Dead letter the preview job after three failures and surface it on the admin queue page.",
+            "Clock skew: document timestamps are UTC; the UI formats them in the viewer's zone.",
+            "Locale: the SPA ships English first; string extraction can land after the editor work.",
+            "Browser support: last two versions of the major desktop browsers; no IE.",
+            "Bundle budget: the main route stays under the current kilobyte cap; fail CI if it regresses.",
+            "Source maps uploaded to the error tracker, stripped from the public asset host.",
+        )
+    ],
 ]
 
 USER_TURNS: tuple[UserTurn, ...] = tuple(_ENGINEERING_TURNS + _recovery_turns())

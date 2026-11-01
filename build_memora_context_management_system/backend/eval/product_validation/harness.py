@@ -161,6 +161,9 @@ def _server_env(pm_enabled: bool, port: int) -> dict[str, str]:
     env["MAIN_LLM_MODEL"] = DEFAULT_MODEL
     env["OLLAMA_LLM_MODEL"] = DEFAULT_MODEL
     env["PROGRESS_MEMORY_ENABLED"] = "true" if pm_enabled else "false"
+    if pm_enabled:
+        env.setdefault("PROGRESS_MEMORY_COMPACTION", "true")
+        env.setdefault("PROGRESS_MEMORY_MAINTAIN_RATIO", "0")
     env.setdefault("MEMORA_RATE_LIMIT_CHAT", "10000/60")
     env.setdefault("MEMORA_RATE_LIMIT_SESSIONS", "10000/60")
     env.setdefault("MEMORA_RATE_LIMIT_READ", "10000/60")
