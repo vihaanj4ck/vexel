@@ -76,3 +76,4 @@ frontend/scripts/*-report.txt
 frontend/scripts/verify-*.json
 frontend/scripts/verify-*.txt
 frontend/scripts/verify-*.json
+build_memora_context_management_system/backend/tests/.pytest_basetemp/
