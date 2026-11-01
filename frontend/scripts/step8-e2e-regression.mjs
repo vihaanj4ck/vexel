@@ -10,6 +10,65 @@ const EDGE =
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 const BASE = process.env.MEMORA_FRONTEND_URL || "http://localhost:3000";
 const API = process.env.MEMORA_API_URL || "http://127.0.0.1:8000";
+/** Fail fast on stale UI selectors instead of waiting 420s on network. */
+const CLICK_TIMEOUT = 15000;
+
+async function chatViaButton(page, name) {
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes("/v1/chat/completions")),
+    page.getByRole("button", { name }).click({ timeout: CLICK_TIMEOUT }),
+  ]);
+}
+
+async function sendComposer(page, statusFilter) {
+  const wait = statusFilter
+    ? page.waitForResponse(
+        (r) => r.url().includes("/v1/chat/completions") && r.status() === statusFilter,
+      )
+    : page.waitForResponse((r) => r.url().includes("/v1/chat/completions"));
+  await Promise.all([
+    wait,
+    page.getByRole("button", { name: "Send message" }).click({ timeout: CLICK_TIMEOUT }),
+  ]);
+}
+
+/** Wait until demo guided step N+1 is enabled (prior step done) or a failure alert path. */
+async function waitDemoStepDone(page, nextStepTitlePattern) {
+  await page.waitForFunction(
+    (pattern) => {
+      const t = document.body.innerText;
+      if (/Cannot reach Ollama/i.test(t) || /failed:empty_response/i.test(t)) return true;
+      if (document.querySelector('[aria-busy="true"]')) return false;
+      const re = new RegExp(pattern, "i");
+      const next = [...document.querySelectorAll("button")].find((b) =>
+        re.test(b.textContent || ""),
+      );
+      return Boolean(next && !next.disabled);
+    },
+    nextStepTitlePattern,
+    { timeout: 420000 },
+  );
+}
+
+/** Insights column settled after a chat turn (success or provider failure card). */
+async function waitInsightsAfterChat(page) {
+  await page.waitForFunction(
+    () => {
+      if (document.querySelector('[aria-busy="true"]')) return false;
+      const t = document.body.innerText;
+      return (
+        t.includes("PROVIDER COMPARISON") ||
+        t.includes("Provider usage unavailable") ||
+        t.includes("OPTIMIZATION") ||
+        t.includes("Comparison is off") ||
+        /Model returned no visible response/i.test(t) ||
+        /Cannot reach/i.test(t) ||
+        document.querySelector('[role="alert"]') != null
+      );
+    },
+    { timeout: 420000 },
+  );
+}
 
 const report = {
   services: {},
@@ -128,17 +187,8 @@ await page.goto(`${BASE}/demo`, { waitUntil: "domcontentloaded", timeout: 60000 
 await page.waitForTimeout(1500);
 report.demo.pageLoaded = true;
 
-await Promise.all([
-  page.waitForResponse((r) => r.url().includes("/v1/chat/completions")),
-  page.getByRole("button", { name: /Submit prompt 1/i }).click(),
-]);
-await page.waitForFunction(
-  () =>
-    /Submit prompt 2/i.test(document.body.innerText) ||
-    /Cannot reach Ollama/i.test(document.body.innerText) ||
-    /failed:empty_response/i.test(document.body.innerText),
-  { timeout: 420000 },
-);
+await chatViaButton(page, /Debugging auth/);
+await waitDemoStepDone(page, "Session cookie");
 const after1Text = await page.locator("body").innerText();
 const chat1 = chats[chats.length - 1];
 report.demo.step1 = {
@@ -158,14 +208,8 @@ report.demo.step1 = {
 };
 
 // Step 2 — optimization case
-await Promise.all([
-  page.waitForResponse((r) => r.url().includes("/v1/chat/completions")),
-  page.getByRole("button", { name: /Submit prompt 2/i }).click(),
-]);
-await page.waitForFunction(
-  () => /Submit prompt 3/i.test(document.body.innerText),
-  { timeout: 420000 },
-);
+await chatViaButton(page, /Session cookie/);
+await waitDemoStepDone(page, "Middleware initialized twice");
 const after2Text = await page.locator("body").innerText();
 const chat2 = chats[chats.length - 1];
 const ps2 = chat2?.body?.prompt_savings;
@@ -203,22 +247,15 @@ report.comparison = {
 await page.goto(`${BASE}/byok`, { waitUntil: "domcontentloaded", timeout: 60000 });
 await page.waitForTimeout(1000);
 report.byok.pageLoaded = true;
-await page.locator("select").first().selectOption("ollama");
-await page.getByPlaceholder("Server default").fill("gpt-oss:20b");
+await page.locator("select").first().selectOption("ollama", { timeout: CLICK_TIMEOUT });
+await page.locator('input[list="byok-models"]').fill("gpt-oss:20b", { timeout: CLICK_TIMEOUT });
 const byokPrompt =
   "One-line summary: deduplicate tool logs. " +
   "Duplicate probe: identical cookie header. Duplicate probe: identical cookie header.";
-await page.locator("textarea").fill(byokPrompt);
-await page.getByRole("button", { name: /^ON$/i }).click();
-await page.getByRole("button", { name: /Run with Memora/i }).click();
-await page.waitForFunction(
-  () =>
-    document.body.innerText.includes("Main LLM provider usage") ||
-    document.body.innerText.includes("Provider token usage unavailable") ||
-    document.body.innerText.includes("Without Memora") ||
-    /failed:empty_response/i.test(document.body.innerText),
-  { timeout: 420000 },
-);
+await page.locator("#memora-composer").fill(byokPrompt, { timeout: CLICK_TIMEOUT });
+await page.getByRole("button", { name: /^ON$/i }).click({ timeout: CLICK_TIMEOUT });
+await sendComposer(page);
+await waitInsightsAfterChat(page);
 const byokChat = chats[chats.length - 1];
 const byokText = await page.locator("body").innerText();
 report.byok.comparisonOn = {
@@ -231,29 +268,30 @@ report.byok.comparisonOn = {
   answerLen: (byokChat?.body?.answer ?? "").length,
   provider_comparison: byokChat?.body?.prompt_savings?.provider_comparison,
   hudUi: parseHudText(byokText),
-  hasProviderTable: byokText.includes("Without Memora") && byokText.includes("With Memora"),
+  hasProviderTable:
+    byokText.includes("PROVIDER COMPARISON") &&
+    byokText.includes("Baseline") &&
+    byokText.includes("Memora"),
   geminiLive: "deferred",
 };
 
 // BYOK comparison OFF
-await page.getByRole("button", { name: /^OFF$/i }).click();
-await page.locator("textarea").fill("Short follow-up: one benefit of Memora.");
+await page.getByRole("button", { name: /^OFF$/i }).click({ timeout: CLICK_TIMEOUT });
+await page
+  .locator("#memora-composer")
+  .fill("Short follow-up: one benefit of Memora.", { timeout: CLICK_TIMEOUT });
 const offStart = chats.length;
-await page.getByRole("button", { name: /Run with Memora/i }).click();
-await page.waitForResponse(
-  (r) => r.url().includes("/v1/chat/completions") && r.status() === 200,
-  { timeout: 420000 },
-);
+await sendComposer(page, 200);
 await page.waitForTimeout(1000);
 const offChats = chats.slice(offStart);
 report.comparisonOff = {
   chatCount: offChats.length,
   comparison_enabled: offChats[0]?.request?.comparison_enabled,
   provider_comparison_null: offChats[0]?.body?.prompt_savings?.provider_comparison == null,
-  hudPresent: (await page.locator("body").innerText()).includes("INPUT REDUCTION"),
+  hudPresent: (await page.locator("body").innerText()).includes("OPTIMIZATION"),
   uiDisabled:
-    (await page.locator("body").innerText()).includes("Provider comparison disabled") ||
-    !(await page.locator("body").innerText()).includes("Without Memora"),
+    (await page.locator("body").innerText()).includes("Comparison is off") ||
+    !(await page.locator("body").innerText()).includes("Baseline"),
 };
 
 // Persistence — session from demo
