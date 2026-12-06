@@ -79,6 +79,11 @@ def _clean_env(monkeypatch):
 
 
 def test_ollama_request_sends_low_reasoning_effort_and_keeps_the_rest(monkeypatch):
+    # Independent of any local .env: pin the provider, model and effort.
+    monkeypatch.setenv("MAIN_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("MAIN_LLM_MODEL", "gpt-oss:20b")
+    monkeypatch.setenv("OLLAMA_LLM_MODEL", "gpt-oss:20b")
+    monkeypatch.delenv("OLLAMA_REASONING_EFFORT", raising=False)
     sent = _fake_http(monkeypatch, [_ok()])
     OllamaProvider(settings(), "main").complete("hello")
     assert sent[0] == {

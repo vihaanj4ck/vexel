@@ -150,6 +150,10 @@ def test_lc13_generation_ollama_request_shape(monkeypatch):
         FakeClient,
     )
     monkeypatch.setenv("OLLAMA_REASONING_EFFORT", "low")
+    # Independent of any local .env: pin the provider and model explicitly.
+    monkeypatch.setenv("MAIN_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("MAIN_LLM_MODEL", "gpt-oss:20b")
+    monkeypatch.setenv("OLLAMA_LLM_MODEL", "gpt-oss:20b")
     bp = blueprint_by_id("gen_backend_migration")
     assert bp is not None
     messages = lc13_chat_messages(bp, [], "assistant", "Summarize the API plan.")

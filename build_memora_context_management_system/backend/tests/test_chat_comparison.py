@@ -56,6 +56,12 @@ class TrackingProvider:
 
 def test_demo_defaults_comparison_enabled(monkeypatch):
     api_module = _isolated(monkeypatch)
+
+    def complete(self, prompt, api_key=None, json_mode=False):
+        # Never reach a real Ollama daemon (absent in CI).
+        return ProviderResult("stub-answer", 50, 10, total_tokens=60)
+
+    monkeypatch.setattr(OllamaProvider, "complete", complete)
     client = TestClient(api_module.api)
     session, headers = _session(client)
     response = _chat(client, session, headers).json()
