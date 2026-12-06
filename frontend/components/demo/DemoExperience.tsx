@@ -8,6 +8,7 @@ import { WorkspaceLayout } from "@/components/workspace/WorkspaceLayout";
 import { ChatHeader, providerLabel } from "@/components/workspace/ChatHeader";
 import { ChatShell } from "@/components/chat/ChatShell";
 import { MemoraInsightsColumn } from "@/components/memora/MemoraInsightsColumn";
+import { LivePrunePanel } from "@/components/demo/LivePrunePanel";
 
 const OPTIONS = { comparison_enabled: true } as const;
 
@@ -24,6 +25,12 @@ export function DemoExperience() {
     await chat.send(step.prompt, OPTIONS, step.items);
     setStepsDone((n) => Math.max(n, index + 1));
   };
+
+  // What the guided demo has sent so far (or the whole script before it starts).
+  const liveItems = [
+    ...DEMO_SYSTEM_ITEMS,
+    ...DEMO_STEPS.slice(0, Math.max(stepsDone, 1)).flatMap((s) => s.items),
+  ];
 
   const restart = () => {
     chat.reset();
@@ -99,12 +106,17 @@ export function DemoExperience() {
         />
       }
       insights={
-        <MemoraInsightsColumn
-          savings={chat.savings}
-          comparisonEnabled={chat.lastComparison ?? true}
-          decisions={chat.decisions}
-          itemsById={chat.itemsById}
-        />
+        <>
+          <div className="px-3 pt-3">
+            <LivePrunePanel items={liveItems} />
+          </div>
+          <MemoraInsightsColumn
+            savings={chat.savings}
+            comparisonEnabled={chat.lastComparison ?? true}
+            decisions={chat.decisions}
+            itemsById={chat.itemsById}
+          />
+        </>
       }
     />
   );

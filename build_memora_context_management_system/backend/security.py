@@ -208,6 +208,7 @@ RATE_DEFAULTS = {
     "benchmark": ("VEXEL_RATE_LIMIT_BENCHMARK", "2/600"),
     "health": ("VEXEL_RATE_LIMIT_HEALTH", "120/60"),
     "detect": ("VEXEL_RATE_LIMIT_DETECT", "20/60"),
+    "prune": ("VEXEL_RATE_LIMIT_PRUNE", "30/60"),
     "read": ("VEXEL_RATE_LIMIT_READ", "120/60"),
 }
 _MAX_TRACKED_KEYS = 10_000
@@ -229,6 +230,8 @@ def bucket_for(method: str, path: str) -> str | None:
         return "chat"
     if path == "/v1/providers/detect":
         return "detect"
+    if path == "/v1/prune":
+        return "prune"
     if path == "/v1/sessions" and method == "POST":
         return "sessions"
     if path == "/v1/demo/run":

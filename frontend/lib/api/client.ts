@@ -90,3 +90,30 @@ export async function fetchSessionLogs(
   const metrics = await parseJson<{ metrics: unknown[] }>(metricsRes);
   return { events: events.events, metrics: metrics.metrics };
 }
+
+export type LivePruneResponse = {
+  mode: "deterministic";
+  /** Time the backend spent pruning (server-side, excludes network). */
+  latency_ms: number;
+  before_tokens: number;
+  after_tokens: number;
+  saved_tokens: number;
+  saved_pct: number;
+  counts: { KEEP: number; COMPRESS: number; DROP: number };
+  prefix_items: number;
+  prefix_preserved: boolean;
+  cache_safe: boolean;
+  decisions: { id: string; action: "KEEP" | "COMPRESS" | "DROP"; reason: string }[];
+};
+
+/** Keyless deterministic prune against the real backend. Nothing is stored. */
+export async function livePrune(
+  items: { id: string; role: string; content: string; kind?: string; step?: number }[],
+): Promise<LivePruneResponse> {
+  const response = await fetch(`${apiBaseUrl()}/v1/prune`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+  });
+  return parseJson(response);
+}

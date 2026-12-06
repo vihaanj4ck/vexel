@@ -105,6 +105,17 @@ export function ByokExperience() {
           placeholder="Paste API key (leave empty for local Ollama)"
           className={`${fieldClass} w-full font-mono`}
         />
+        <span className="text-[11px] text-subtle">
+          Used for one request, never logged or stored.{" "}
+          <a
+            href="https://github.com/vihaanj4ck/vexel/blob/main/build_memora_context_management_system/backend/api.py"
+            target="_blank"
+            rel="noreferrer noopener"
+            className="underline underline-offset-2 hover:text-ink"
+          >
+            Verify in source ↗
+          </a>
+        </span>
       </label>
       <div className="flex flex-col gap-1">
         <span className="text-[11px] text-muted">Detected</span>

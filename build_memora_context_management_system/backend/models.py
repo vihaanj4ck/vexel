@@ -84,6 +84,20 @@ class ChatRequest(BaseModel):
         return items
 
 
+class PruneRequest(BaseModel):
+    """Keyless deterministic prune: no provider, no session, nothing stored."""
+
+    model_config = ConfigDict(extra="forbid")
+    items: list[ContextItem] = Field(min_length=1, max_length=80)
+
+    @field_validator("items")
+    @classmethod
+    def unique_ids(cls, items: list[ContextItem]) -> list[ContextItem]:
+        if len({item.id for item in items}) != len(items):
+            raise ValueError("Context item IDs must be unique")
+        return items
+
+
 class ProviderDetectRequest(BaseModel):
     # Never logged, stored or returned; excluded from any dump.
     api_key: str | None = Field(

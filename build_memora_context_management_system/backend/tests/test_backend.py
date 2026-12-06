@@ -799,3 +799,56 @@ def test_api_validation_and_request_size():
     )
     assert result.status_code == 200
     assert result.json()["task_count"] == 8
+
+
+def test_health_answers_fast_while_schema_probe_is_slow(monkeypatch):
+    import asyncio
+    import time as _time
+
+    from build_memora_context_management_system.backend import api as api_module
+
+    def slow_probe():
+        _time.sleep(2)
+        return "available"
+
+    monkeypatch.setattr(api_module, "_HEALTH_PROBE_BUDGET_S", 0.2)
+    monkeypatch.setattr(api_module, "_health_probe", None)
+    monkeypatch.setattr(api_module.store, "check_schema", slow_probe)
+
+    async def timed():
+        # Timed inside the loop: TestClient's loop teardown would otherwise
+        # join the still-running probe thread and hide the handler latency.
+        started = _time.perf_counter()
+        body = await api_module.health()
+        return _time.perf_counter() - started, body
+
+    elapsed, body = asyncio.run(timed())
+    assert body["status"] == "ok"
+    assert elapsed < 1.0
+
+
+def test_prune_endpoint_is_keyless_deterministic_and_unstored(monkeypatch):
+    from build_memora_context_management_system.backend import api as api_module
+    from build_memora_context_management_system.backend.api import api
+
+    monkeypatch.setattr(
+        api_module.store, "add_event", lambda *a, **k: pytest.fail("stored")
+    )
+    long_tool = "Listing workspace batch. " + "entry alpha beta gamma. " * 40
+    body = {
+        "items": [
+            {"id": "sys", "role": "system", "content": "Be concise."},
+            {"id": "t1", "role": "tool", "content": long_tool, "step": 1},
+            {"id": "t2", "role": "tool", "content": long_tool, "step": 2},
+        ]
+    }
+    response = TestClient(api).post("/v1/prune", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["mode"] == "deterministic"
+    assert data["latency_ms"] >= 0
+    assert data["after_tokens"] < data["before_tokens"]
+    assert data["counts"]["KEEP"] + data["counts"]["COMPRESS"] + data["counts"]["DROP"] == 3
+    assert data["prefix_items"] == 1 and data["prefix_preserved"] is True
+    assert [d["id"] for d in data["decisions"]] == ["sys", "t1", "t2"]
+    assert TestClient(api).post("/v1/prune", json={"items": []}).status_code == 422

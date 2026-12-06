@@ -49,6 +49,7 @@ from build_memora_context_management_system.backend.models import (
     ChatRequest,
     DemoRequest,
     ProviderDetectRequest,
+    PruneRequest,
     SessionCreate,
 )
 from build_memora_context_management_system.backend.optimizer import AnalyzerBudget, keep_all, optimize
@@ -179,9 +180,31 @@ async def unexpected_error(request: Request, exc: Exception):
     )
 
 
+# /v1/health must answer fast (Render probes it, and cold Supabase checks can
+# take seconds). The schema probe runs in a worker thread; if it is not done
+# within this budget we answer with the cached status and let it finish in the
+# background so the next call sees the result.
+_HEALTH_PROBE_BUDGET_S = 1.0
+_health_probe: asyncio.Future | None = None
+
+
+async def _persistence_status() -> str:
+    global _health_probe
+    if _health_probe is None or _health_probe.done():
+        _health_probe = asyncio.ensure_future(asyncio.to_thread(store.check_schema))
+    try:
+        return await asyncio.wait_for(
+            asyncio.shield(_health_probe), _HEALTH_PROBE_BUDGET_S
+        )
+    except asyncio.TimeoutError:
+        return store.persistence_status
+    except Exception:
+        return store.persistence_status
+
+
 @api.get("/v1/health")
 async def health():
-    persistence = await asyncio.to_thread(store.check_schema)
+    persistence = await _persistence_status()
     return {
         "status": "ok",
         "persistence": persistence,
@@ -194,6 +217,37 @@ async def health():
     }
 
 
+@api.post("/v1/prune")
+async def prune(data: PruneRequest):
+    """Deterministic Keep/Compress/Drop over the given items. No API key, no
+    session, no storage; the CPU-bound work runs off the event loop."""
+    config = settings()
+    started = time.perf_counter_ns()
+    result = await asyncio.to_thread(
+        optimize, data.items, config, AnalyzerBudget(), None
+    )
+    latency_ms = round((time.perf_counter_ns() - started) / 1_000_000, 3)
+    saved = result.before_tokens - result.after_tokens
+    return {
+        "mode": "deterministic",
+        "latency_ms": latency_ms,
+        "before_tokens": result.before_tokens,
+        "after_tokens": result.after_tokens,
+        "saved_tokens": saved,
+        "saved_pct": round(saved / result.before_tokens * 100, 1)
+        if result.before_tokens
+        else 0.0,
+        "counts": {
+            action: sum(d.action == action for d in result.decisions)
+            for action in ("KEEP", "COMPRESS", "DROP")
+        },
+        "prefix_items": result.prefix_items,
+        "prefix_preserved": result.prefix_preserved,
+        "cache_safe": result.cache_safe,
+        "decisions": [d.model_dump() for d in result.decisions],
+    }
+
+
 @api.post("/v1/sessions", status_code=201)
 async def create_session(data: SessionCreate):
     return await asyncio.to_thread(store.create, data.label)
@@ -201,13 +255,13 @@ async def create_session(data: SessionCreate):
 
 @api.get("/v1/sessions/{session_id}")
 async def get_session(session_id: SessionId, x_session_token: SessionToken = None):
-    return store.get(session_id, x_session_token)
+    return await asyncio.to_thread(store.get, session_id, x_session_token)
 
 
 @api.get("/v1/sessions/{session_id}/events")
 async def get_events(session_id: SessionId, x_session_token: SessionToken = None):
-    store.get(session_id, x_session_token)
-    return {"events": store.get_events(session_id)}
+    await asyncio.to_thread(store.get, session_id, x_session_token)
+    return {"events": await asyncio.to_thread(store.get_events, session_id)}
 
 
 @api.get("/v1/sessions/{session_id}/events/{event_id}/restore")
@@ -216,8 +270,8 @@ async def restore_event(
     event_id: Annotated[str, Path(max_length=64)],
     x_session_token: SessionToken = None,
 ):
-    store.get(session_id, x_session_token)
-    for event in store.get_events(session_id):
+    await asyncio.to_thread(store.get, session_id, x_session_token)
+    for event in await asyncio.to_thread(store.get_events, session_id):
         if event["id"] == event_id:
             original = event.get("original_item")
             if (
@@ -245,8 +299,8 @@ async def restore_event(
 
 @api.get("/v1/sessions/{session_id}/metrics")
 async def get_metrics(session_id: SessionId, x_session_token: SessionToken = None):
-    store.get(session_id, x_session_token)
-    return {"metrics": store.get_metrics(session_id)}
+    await asyncio.to_thread(store.get, session_id, x_session_token)
+    return {"metrics": await asyncio.to_thread(store.get_metrics, session_id)}
 
 
 def _default_model(base: Settings, provider: str) -> str:
@@ -311,7 +365,7 @@ def _chat_config(
 
 @api.post("/v1/chat/completions")
 async def chat(data: ChatRequest, x_session_token: SessionToken = None):
-    store.get(data.session_id, x_session_token)
+    await asyncio.to_thread(store.get, data.session_id, x_session_token)
     base = settings()
     # Validate provider/model/key policy BEFORE any provider is constructed.
     selected = data.provider or base.main_provider
@@ -387,11 +441,16 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         if data.optimize
         else keep_all(data.items, "optimization_disabled")
     )
-    for decision in result.decisions:
-        store.add_event(
-            data.session_id,
-            decision_event(decision, original_items[decision.id], data.api_key),
-        )
+    def _store_decisions() -> None:
+        for decision in result.decisions:
+            store.add_event(
+                data.session_id,
+                decision_event(
+                    decision, original_items[decision.id], data.api_key
+                ),
+            )
+
+    await asyncio.to_thread(_store_decisions)
     prompt_items = result.items
     progress_memory = None
     pm_config = progress_memory_config()
@@ -413,7 +472,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             progress_memory, max((i.step for i in data.items), default=0)
         )
         if pm_event is not None:
-            store.add_event(data.session_id, pm_event)
+            await asyncio.to_thread(store.add_event, data.session_id, pm_event)
     prompt = context_items_prompt(prompt_items)
     (
         answer,
@@ -484,7 +543,8 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         else None
     )
     elapsed = round((time.perf_counter_ns() - started) / 1_000_000, 4)
-    store.add_event(
+    await asyncio.to_thread(
+        store.add_event,
         data.session_id,
         {
             "type": "optimization",
@@ -536,8 +596,8 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         "main_diagnostic": main_diagnostic,
         "analyzer_diagnostic": result.analyzer_diagnostic,
     }
-    store.add_metric(data.session_id, metric)
-    stored_metrics = store.get_metrics(data.session_id)
+    await asyncio.to_thread(store.add_metric, data.session_id, metric)
+    stored_metrics = await asyncio.to_thread(store.get_metrics, data.session_id)
     prior_savings = cumulative_saved_tokens(stored_metrics)
     prior_input_savings = cumulative_input_tokens_saved(stored_metrics)
     prompt_step = sum(row.get("type") == "prompt_savings" for row in stored_metrics)
@@ -570,7 +630,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         analyzer_total if result.analyzer_calls else None,
         result.analyzer_usage_status,
     )
-    store.add_metric(data.session_id, prompt_savings)
+    await asyncio.to_thread(store.add_metric, data.session_id, prompt_savings)
     http_error = chat_main_provider_http_error(config, status)
     if http_error is not None:
         status_code, detail = http_error
