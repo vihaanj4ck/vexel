@@ -71,7 +71,7 @@ export default function Home() {
 
           <p className="mt-10 border-t border-white/[0.08] pt-4 font-mono text-[12px] tracking-wide text-white/50">
             Deterministic &lt;1 ms <span className="text-white/20">·</span> Zero-API Pruning{" "}
-            <span className="text-white/20">·</span> Ollama Local + Gemini BYOK
+            <span className="text-white/20">·</span> Ollama Local + Multi-Provider BYOK
           </p>
         </div>
 
