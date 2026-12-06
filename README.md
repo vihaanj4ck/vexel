@@ -1,4 +1,4 @@
-```markdown
+
 # Vexel
 
 **Adaptive Context Compression & Token Optimization Engine for Long-Running AI Sessions**
