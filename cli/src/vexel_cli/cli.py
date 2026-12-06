@@ -1,6 +1,7 @@
 """Vexel CLI — deterministic context pruning for LLM agent loops.
 
-Zero external dependencies. Every command uses only the Python standard library.
+Every command uses only the Python standard library and runs fully locally,
+except `vexel proxy`, which needs the optional `[proxy]` extra.
 """
 
 from __future__ import annotations
@@ -44,11 +45,55 @@ def _record(before: int, after: int) -> None:
 
 # ── vexel prune ──────────────────────────────────────────────────────────
 
+def _as_messages(text: str) -> tuple[list[dict], dict | None] | None:
+    """Return (messages, wrapper) if `text` is a message array or a chat request
+    body with a `messages` array; None means treat it as plain text."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    wrapper = None
+    if isinstance(data, dict) and isinstance(data.get("messages"), list):
+        wrapper, data = data, data["messages"]
+    if (
+        isinstance(data, list)
+        and data
+        and all(isinstance(m, dict) and "role" in m for m in data)
+    ):
+        return data, wrapper
+    return None
+
+
+def _prune_messages_cmd(args: argparse.Namespace, messages: list[dict], wrapper: dict | None) -> None:
+    result = prune_messages(
+        messages,
+        epoch_token_threshold=args.epoch_threshold,
+        recency_tail=args.recency_tail,
+    )
+    _record(result["before_tokens"], result["after_tokens"])
+    if args.json:
+        json.dump({k: v for k, v in result.items() if k != "messages"}, sys.stdout, indent=2)
+    else:
+        pruned = {**wrapper, "messages": result["messages"]} if wrapper is not None else result["messages"]
+        json.dump(pruned, sys.stdout, indent=2, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
 def cmd_prune(args: argparse.Namespace) -> None:
+    # Fully local: no network access on this path.
     if args.file and args.file != "-":
         text = Path(args.file).read_text(encoding="utf-8", errors="replace")
     else:
         text = sys.stdin.read()
+
+    if args.mode != "text":
+        parsed = _as_messages(text)
+        if parsed is not None:
+            _prune_messages_cmd(args, *parsed)
+            return
+        if args.mode == "messages":
+            sys.stderr.write("vexel: input is not a message array or a chat request body\n")
+            sys.exit(2)
 
     result = prune_text(text, max_lines=args.max_lines)
     _record(result["before_tokens"], result["after_tokens"])
@@ -209,6 +254,20 @@ def cmd_stats(_args: argparse.Namespace) -> None:
     print(f"  Saved:        {saved:,} tokens ({pct}%)")
 
 
+# ── vexel proxy ──────────────────────────────────────────────────────────
+
+def cmd_proxy(args: argparse.Namespace) -> None:
+    try:
+        from vexel_cli.proxy import serve
+    except ImportError:
+        sys.stderr.write(
+            "vexel proxy needs extra dependencies. Install with:\n"
+            '  uv tool install "vexel-cli[proxy]"\n'
+        )
+        sys.exit(1)
+    serve(args.target, args.port, args.host, args.epoch_threshold)
+
+
 # ── main ─────────────────────────────────────────────────────────────────
 
 def main(argv: list[str] | None = None) -> None:
@@ -219,10 +278,27 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", action="version", version=f"vexel {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    p_prune = sub.add_parser("prune", help="Prune text from file or stdin")
+    p_prune = sub.add_parser("prune", help="Prune text or a message array from file or stdin (fully local)")
     p_prune.add_argument("file", nargs="?", default="-", help="File to prune (default: stdin)")
-    p_prune.add_argument("--json", action="store_true", help="Output JSON telemetry instead of pruned text")
-    p_prune.add_argument("--max-lines", type=int, default=80, help="Max output lines (default: 80)")
+    p_prune.add_argument("--json", action="store_true", help="Output JSON telemetry instead of pruned output")
+    p_prune.add_argument("--max-lines", type=int, default=80, help="Max output lines in text mode (default: 80)")
+    p_prune.add_argument(
+        "--mode", choices=["auto", "text", "messages"], default="auto",
+        help="auto: JSON message arrays / chat request bodies get message pruning, anything else text pruning",
+    )
+    p_prune.add_argument("--epoch-threshold", type=int, default=0,
+                         help="Tail tokens per compaction epoch in messages mode (default: 0 = every call)")
+    p_prune.add_argument("--recency-tail", type=int, default=4,
+                         help="Most recent tail messages never compressed in messages mode (default: 4)")
+
+    p_proxy = sub.add_parser("proxy", help="OpenAI-compatible local proxy that prunes messages before forwarding")
+    p_proxy.add_argument("--target", required=True,
+                         help="Upstream base URL including /v1, e.g. https://api.openai.com/v1, "
+                              "https://openrouter.ai/api/v1, https://api.groq.com/openai/v1, http://localhost:11434/v1")
+    p_proxy.add_argument("--port", type=int, default=4000, help="Local port (default: 4000)")
+    p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_proxy.add_argument("--epoch-threshold", type=int, default=500,
+                         help="Tail tokens per compaction epoch (default: 500)")
 
     p_wrap = sub.add_parser("wrap", help="Run a command and prune its output")
     p_wrap.add_argument("--max-lines", type=int, default=80, help="Max output lines")
@@ -248,6 +324,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_install(args)
     elif args.command == "stats":
         cmd_stats(args)
+    elif args.command == "proxy":
+        cmd_proxy(args)
     else:
         parser.print_help()
         sys.exit(1)
