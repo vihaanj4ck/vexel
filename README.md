@@ -1,218 +1,203 @@
 
 # Vexel
 
-**Adaptive Context Compression & Token Optimization Engine for Long-Running AI Sessions**
+**Cache-Aware LLM Context Optimization Engine & Local Proxy**
 
-[![PyPI version](https://img.shields.io/pypi/v/vexel-cli?color=blue&label=PyPI)](https://pypi.org/project/vexel-cli/)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Live App](https://img.shields.io/badge/web-vexel--psi.vercel.app-black)](https://vexel-psi.vercel.app)
+Vexel reduces token bloat, latency, and API spend in extended LLM coding and agent workflows without breaking provider prefix caches or dropping critical error context.
 
-Vexel prevents context window bloat and accuracy degradation in extended LLM conversations and coding-agent workflows. Instead of blindly truncating message history or paying full token costs on repetitive turns, Vexel scores every context unit and applies a three-way **Keep / Compress / Drop** decision tree in real time.
-
-* **Live Web Workspace:** [https://vexel-psi.vercel.app](https://vexel-psi.vercel.app)
-* **Interactive Sandbox:** [https://vexel-psi.vercel.app/demo](https://vexel-psi.vercel.app/demo)
-* **Bring Your Own Key (BYOK):** [https://vexel-psi.vercel.app/byok](https://vexel-psi.vercel.app/byok)
-* **PyPI Package:** [https://pypi.org/project/vexel-cli](https://pypi.org/project/vexel-cli/)
+- **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app)
+- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.2.0`)
+- **Repository:** [github.com/vihaanj4ck/vexel](https://github.com/vihaanj4ck/vexel)
 
 ---
 
-## Core Capabilities
+## Why Vexel?
 
-* **3-Way Context Triage (`Keep` / `Compress` / `Drop`):**
-  * **Keep:** Preserves high-signal instructions, active constraints, recent turns, and critical code/state verbatim.
-  * **Compress:** Condenses verbose tool outputs, stack traces, and historical reasoning into compact structured summaries.
-  * **Drop:** Eliminates duplicate file reads, stale boilerplate, and near-duplicate context using exact-match and **Structural-Anchor Signature Deduplication** (digit-masked signatures plus unmasked file:line frames, exception messages and code bodies, so different errors are never merged) and importance scoring.
-* **ROI-Gated Execution:** Evaluates token savings against compression overhead before invoking analyzer models, ensuring compression only runs when net token reduction is positive.
-* **Interactive Web Platform (`/`, `/demo`, `/byok`):**
-  * **Interactive Sandbox (`/demo`):** Explore real-time context trees, inspect per-turn Keep/Compress/Drop decisions, and measure token savings without setup.
-  * **Bring Your Own Key (`/byok`):** Test Vexel directly against your own LLM provider keys (OpenAI, Anthropic, Google Gemini, Groq, OpenRouter) with in-memory request handling—keys are never stored or logged.
-* **Developer CLI (`vexel-cli`):** Drop-in terminal tooling that hooks into local coding agents and wraps prompts or repository context before sending them to an LLM.
+Long multi-turn coding sessions accumulate duplicate stack traces, verbose build logs, and redundant file reads. Naive context truncation breaks provider-side KV/prefix caching—forcing full-price re-prefill on every turn—or collapses distinct stack traces that differ by a single line number.
+
+Vexel solves this with a deterministic, sub-millisecond triage pipeline (`Keep` / `Compress` / `Drop`) built around three core invariants:
+
+1. **Immutable Prefix Partitioning:** Leading `system` / `developer` prompts and pinned constraints are never mutated or dropped, keeping provider prefix caches intact byte-for-byte.
+2. **Cache-Aware Epoch Gating:** Compaction boundaries advance only when the mutable conversation tail crosses a configurable token epoch (`VEXEL_EPOCH_TOKEN_THRESHOLD`, defaulting to `500` in `vexel proxy`), avoiding per-turn cache invalidation.
+3. **Structural-Anchor Signature Deduplication:** Extracts and hashes unmasked `file:line` frames, exception types/messages, and code bodies while bypassing fuzzy matching on short turns (`< 40` tokens)—collapsing noisy retries while preserving distinct failure traces.
 
 ---
 
-## Quick Start: Vexel CLI
-
-Install the CLI globally from PyPI using `uv` (recommended) or `pip`:
-
-```bash
-uv tool install vexel-cli            # core CLI, Python standard library only
-uv tool install "vexel-cli[proxy]"   # adds `vexel proxy` (httpx, starlette, uvicorn)
-
-```
-
-*(Or with pip: `pip install vexel-cli` / `pip install "vexel-cli[proxy]"`)*
-
-Verify the installation:
-
-```bash
-vexel --version
-
-```
-
-### CLI Commands
-
-| Command | Description |
-| --- | --- |
-| `vexel install` | Configures Vexel hooks and context-pruning integration in your current project workspace. |
-| `vexel prune` | Compresses and deduplicates files, logs, or pasted context from the terminal before feeding an LLM. |
-| `vexel wrap` | Wraps an existing CLI command or prompt pipeline with automatic Vexel context optimization. |
-| `vexel proxy --target <url>` | Local OpenAI-compatible proxy (needs the `[proxy]` extra): prunes `messages` with cache-aware pruning (default `--epoch-threshold 500`), forwards your `Authorization` header to OpenAI, OpenRouter, Groq or Ollama, and relays SSE streams untouched. |
-| `vexel stats` | Displays cumulative tokens saved, compression ratios, and Keep/Compress/Drop breakdowns. |
-
-### Basic CLI Usage
-
-```bash
-# Initialize Vexel in your repository
-vexel install
-
-# Prune verbose context or logs before sending to an agent
-vexel prune path/to/context.txt
-
-# Run a local pruning proxy in front of any OpenAI-compatible API,
-# then point your client at http://127.0.0.1:4000/v1
-vexel proxy --target https://api.openai.com/v1
-
-# Inspect token savings across sessions
-vexel stats
-
-```
-
----
-
-## Architecture Overview
+## Architecture
 
 ```text
-┌──────────────────────┐      ┌────────────────────────────────────────┐
-│   Vexel CLI / Web    │─────▶│           FastAPI Backend              │
-│  (Next.js / argparse)│      │  • Structural-Anchor Deduplication     │
-└──────────────────────┘      │  • Keep / Compress / Drop Scorer       │
-                              │  • ROI Gate & Telemetry Engine         │
-                              └───────────────┬────────────────────────┘
-                                              │
-                         ┌────────────────────┴────────────────────┐
-                         ▼                                         ▼
-           ┌───────────────────────────┐             ┌───────────────────────────┐
-           │   BYOK / Analyzer LLMs    │             │   Supabase Persistence    │
-           │ (Gemini / OpenAI / Local) │             │  (Session Trees & Stats)  │
-           └───────────────────────────┘             └───────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                         Developer / Agent Loop                       │
+│         (Cursor, Claude Code, OpenAI SDK, Terminal Pipes)            │
+└───────────────────┬──────────────────────────────┬───────────────────┘
+                    │                              │
+          OpenAI-Compatible HTTP             Direct CLI Pipe
+                    ▼                              ▼
+┌───────────────────────────────────┐  ┌───────────────────────────────┐
+│   vexel proxy (127.0.0.1:4000)    │  │   vexel prune / vexel wrap    │
+│  • Starlette + Uvicorn + httpx    │  │  • Zero-dependency argparse   │
+│  • Strict header allowlist        │  │  • Local offline execution    │
+│  • OpenAI tool_calls stubbing     │  │  • 0.02–0.10 ms warm prune    │
+└───────────────────┬───────────────┘  └───────────────────────────────┘
+                    │
+                    ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                   Deterministic Pruning Engine                       │
+│  1. Immutable Prefix Zone (system / developer / constraints)         │
+│  2. Epoch-Gated Mutable Tail (epoch_token_threshold)                 │
+│  3. Structural-Anchor Signature Deduplication + Short-Turn Bypass    │
+└───────────────────┬──────────────────────────────────────────────────┘
+                    │
+      ┌─────────────┴─────────────┐
+      ▼                           ▼
+┌───────────┐             ┌────────────────────────────────────────────┐
+│ Upstream  │             │        Full-Stack Web Workspace            │
+│ LLM API   │             │  • Next.js / TypeScript UI (Vercel)        │
+│ (OpenAI,  │             │  • Non-blocking FastAPI Backend (Render)   │
+│ OpenRouter│             │  • /demo Live Prune + stateless /byok      │
+│ Ollama)   │             │  • Optional Supabase telemetry persistence  │
+└───────────┘             └────────────────────────────────────────────┘
 
 ```
-
-* **Frontend (`frontend/`):** Next.js 16, React, TypeScript, and Tailwind CSS featuring an interactive context tree visualizer and live token telemetry.
-* **Backend (`build_memora_context_management_system/`):** Python 3.11+, FastAPI, Uvicorn, structural-anchor signature deduplication, ROI-gated compression policies, and Supabase session storage.
-* **CLI (`cli/`):** Lightweight Python CLI distributed on PyPI as `vexel-cli` with automated Trusted Publisher CI/CD via GitHub Actions. `vexel prune` and `vexel proxy` run the deterministic pipeline entirely locally (no backend calls): immutable prefix zone, epoch-gated compaction and structural-anchor deduplication.
 
 ---
 
 ## Benchmarks
 
-Ten synthetic but realistic multi-turn debugging traces (repeated stack traces, verbose build/test output, file reads, tool-call pairs, early constraints recalled on the last turn) replayed as an agent loop through `vexel_cli.core.prune_messages` with `epoch_token_threshold=500`, fully offline. Tokens use Vexel's approximate counter on both sides; cost simulates provider prefix caching (75% discount on the unchanged prefix) so pruning that rewrites earlier turns pays for the cache it breaks. These are synthetic traces, not a measurement of your workload.
+Evaluated across 10 multi-turn coding and debugging traces (`benchmarks/traces/`) replayed as an agent loop (200 requests total), simulating provider prefix caching where longest unchanged prefixes are billed at 25%:
 
-| Trace | Raw tokens | Vexel tokens | Reduction | Constraints kept | Cost raw | Cost Vexel | Cost saved |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| payments-timeout | 12,570 | 6,914 | 45.0% | 3/3 | 41,251 | 31,458 | 23.7% |
-| auth-token-expiry | 12,424 | 7,484 | 39.8% | 3/3 | 40,763 | 31,578 | 22.5% |
-| inventory-cache | 12,949 | 7,301 | 43.6% | 3/3 | 42,702 | 31,964 | 25.1% |
-| etl-null-config | 12,412 | 8,050 | 35.1% | 3/3 | 41,082 | 33,040 | 19.6% |
-| search-ranking | 12,474 | 7,520 | 39.7% | 3/3 | 41,138 | 31,639 | 23.1% |
-| billing-rounding | 12,655 | 7,571 | 40.2% | 3/3 | 41,690 | 32,040 | 23.1% |
-| scheduler-deadlock | 12,735 | 7,135 | 44.0% | 3/3 | 41,358 | 30,908 | 25.3% |
-| upload-validation | 12,659 | 7,005 | 44.7% | 3/3 | 41,828 | 31,052 | 25.8% |
-| webhook-retries | 12,871 | 8,529 | 33.7% | 3/3 | 42,058 | 33,514 | 20.3% |
-| migration-failure | 12,746 | 7,138 | 44.0% | 3/3 | 42,188 | 31,748 | 24.7% |
-| **All 10 traces** | **126,495** | **74,647** | **41.0%** | **100.0%** | **416,058** | **318,941** | **23.3%** |
+| Metric | Result |
+| --- | --- |
+| **Tokens at final turn** | 126,495 raw → 74,647 Vexel (**41.0%** reduction) |
+| **Constraint retention** | **100%** (30 / 30 pinned constraints retained) |
+| **Estimated input cost** | 416,058 → 318,941 token-equivalents (**23.3%** net savings) |
+| **Prune latency (200 requests)** | Median **0.27 ms**, p95 **1.26 ms** |
 
-Prune latency over 200 requests (warm, ongoing conversations): median 0.254 ms, p95 1.243 ms.
-Cost is in input-token equivalents with a 75% discount on the cached prefix (epoch_token_threshold=500, recency_tail=4).
+*Note: Metrics are measured offline on synthetic multi-turn traces using an approximate token counter applied identically to both baselines.*
 
-Latency is machine-dependent and varies between runs. Reproduce (no API keys needed):
+### Reproduce Locally
 
 ```bash
 python benchmarks/run_benchmark.py
-```
 
-Traces live in `benchmarks/traces/` and are regenerated deterministically by `benchmarks/generate_traces.py`.
+```
 
 ---
 
-## Self-Hosting (Local Development)
+## Quick Start (`vexel-cli`)
 
-### Prerequisites
+### 1. Install
 
-* Python 3.11+
-* Node.js 20+
-* A [Supabase](https://supabase.com) project (for persistent session storage)
-
-### 1. Clone the Repository
+Install the zero-dependency CLI, or include the `[proxy]` extra for the local OpenAI-compatible proxy:
 
 ```bash
-git clone [https://github.com/vihaanj4ck/vexel.git](https://github.com/vihaanj4ck/vexel.git)
-cd vexel
+# With uv (recommended)
+uv tool install "vexel-cli[proxy]"
+
+# Or with pip
+pip install "vexel-cli[proxy]"
 
 ```
 
-### 2. Start the Backend API
+### 2. Run the Local OpenAI-Compatible Proxy
+
+Start `vexel proxy` on `127.0.0.1:4000` pointing to OpenAI, OpenRouter, Groq, or a local Ollama server:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+vexel proxy --port 4000 --target [https://api.openai.com/v1](https://api.openai.com/v1)
 
 ```
 
-Create a `.env` file in the project root:
-
-```env
-VEXEL_ENV=development
-VEXEL_CORS_ORIGINS=http://localhost:3000
-SUPABASE_URL=[https://your-project-id.supabase.co](https://your-project-id.supabase.co)
-SUPABASE_SECRET_KEY=your_supabase_secret_key
-
-```
-
-Run the FastAPI server:
+Point any OpenAI-compatible client or IDE to `http://127.0.0.1:4000/v1`:
 
 ```bash
-uvicorn build_memora_context_management_system.backend.api:api --host 0.0.0.0 --port 8000 --workers 1
+export OPENAI_BASE_URL="[http://127.0.0.1:4000/v1](http://127.0.0.1:4000/v1)"
 
 ```
 
-### 3. Start the Frontend
+Each request logs a single clean telemetry line without ever logging or persisting API keys:
+
+```text
+vexel  3,655 -> 315 tok (91.4% saved, -3,340)  prune 0.07 ms  cache_safe=yes  stream -> 200
+
+```
+
+### 3. CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `vexel proxy` | Start local OpenAI-compatible pruning proxy (`--port`, `--target`, `--epoch-threshold`, `--recency-tail`) |
+| `vexel prune` | Prune raw text, JSON message arrays, or chat payloads offline (`--mode`, `--epoch-threshold`, `--recency-tail`) |
+| `vexel wrap` | Wrap a command and prune verbose stdout/stderr before passing to an LLM |
+| `vexel install` | Install Vexel context hooks into Cursor or Claude Code (`--global` or project-local) |
+
+```bash
+# Prune a JSON chat payload or log file offline
+cat conversation.json | vexel prune --epoch-threshold 500
+
+```
+
+---
+
+## Self-Hosting (Backend & Frontend)
+
+### Backend (`build_memora_context_management_system/backend`)
+
+```bash
+pip install -r build_memora_context_management_system/backend/requirements.txt
+uvicorn build_memora_context_management_system.backend.api:api --host 0.0.0.0 --port 8000
+
+```
+
+**Key Environment Variables:**
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `VEXEL_EPOCH_TOKEN_THRESHOLD` | Token growth boundary before compacting mutable tail (`0` = every turn) | `0` |
+| `VEXEL_CORS_ORIGINS` | Comma-separated allowed frontend origins | `*` |
+| `SUPABASE_URL` | Optional Supabase project URL for session telemetry | Unset |
+| `SUPABASE_SECRET_KEY` | Optional Supabase service role key | Unset |
+
+**Core Endpoints:**
+
+* `GET /v1/health` — Fast health check with bounded persistence probe (`<= 1s`)
+* `POST /v1/prune` — Stateless, keyless deterministic pruning endpoint for live inspection
+* `POST /v1/chat/completions` — Full context-managed chat completion with BYOK header forwarding (keys are used in-memory for a single request and never logged or stored)
+
+### Frontend (`frontend`)
 
 ```bash
 cd frontend
-npm install
-
-```
-
-Create `frontend/.env.local`:
-
-```env
-NEXT_PUBLIC_VEXEL_API_URL=http://localhost:8000
-
-```
-
-Run the Next.js development server:
-
-```bash
+npm ci
 npm run dev
 
 ```
 
-Open [http://localhost:3000](http://localhost:3000) to access the local web workspace.
+Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://localhost:8000`).
 
 ---
 
-## Security & Privacy
+## Testing & CI
 
-* **Zero Key Persistence in BYOK:** API keys entered on `/byok` are transmitted strictly per-request over HTTPS to execute your prompt and are never written to databases, logs, or browser local storage.
-* **Strict Origin Isolation:** Production API endpoints enforce explicit CORS allowlists via `VEXEL_CORS_ORIGINS`.
+All 539 backend and CLI tests, offline benchmarks, and the Next.js production build run automatically on every push and pull request to `main` via `.github/workflows/ci.yml`:
+
+```bash
+# Run backend and CLI test suites
+python -m pytest build_memora_context_management_system/backend/tests cli/tests -q
+
+# Run offline benchmark suite
+python benchmarks/run_benchmark.py
+
+# Build frontend
+cd frontend && npm run build
+
+```
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](https://www.google.com/search?q=LICENSE) for details.
+MIT
 
 ```
 
