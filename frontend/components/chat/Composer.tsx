@@ -29,15 +29,15 @@ export function Composer({
     <div className="shrink-0 border-t border-line bg-surface px-3 pb-3 pt-3 sm:px-5">
       <div className="mx-auto max-w-3xl">
         <div className="flex items-end gap-2 rounded-xl border border-line-strong bg-canvas/70 p-1.5 focus-within:border-primary/50">
-          <label className="sr-only" htmlFor="memora-composer">
-            Message Memora
+          <label className="sr-only" htmlFor="vexel-composer">
+            Message Vexel
           </label>
           <textarea
-            id="memora-composer"
+            id="vexel-composer"
             ref={ref}
             rows={1}
             value={value}
-            placeholder="Message Memora..."
+            placeholder="Message Vexel..."
             className="max-h-[200px] min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-[15px] text-ink placeholder:text-subtle focus:outline-none"
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={(e) => {

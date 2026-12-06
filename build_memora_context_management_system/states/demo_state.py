@@ -321,7 +321,7 @@ class DemoState(rx.State):
                         or "No optimization steps recorded"
                     )
                     if failed:
-                        self.error = f"Gemini comparison incomplete: baseline {baseline['llm_status']} ({baseline['steps']}/{steps} steps); Memora {memora['llm_status']} ({memora['steps']}/{steps} steps). Recorded-only usage (if any) is shown below; failed requests did not provide complete usage. Not a comparable result."
+                        self.error = f"Gemini comparison incomplete: baseline {baseline['llm_status']} ({baseline['steps']}/{steps} steps); Vexel {memora['llm_status']} ({memora['steps']}/{steps} steps). Recorded-only usage (if any) is shown below; failed requests did not provide complete usage. Not a comparable result."
                 self.has_result = True
         except Exception:
             logging.exception("Unexpected error")

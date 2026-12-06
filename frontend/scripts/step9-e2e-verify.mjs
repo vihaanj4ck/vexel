@@ -7,7 +7,7 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = process.env.MEMORA_FRONTEND_URL || "http://localhost:3000";
+const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
 
 const report = { demo: {}, byok: {}, consoleErrors: [], duplicateKeyWarnings: 0 };
 
@@ -26,7 +26,7 @@ page.on("console", (msg) => {
 await page.goto(`${BASE}/demo`, { waitUntil: "domcontentloaded" });
 report.demo.pageLoaded = true;
 report.demo.hasNavbar = (await page.getByText("Demo").count()) > 0;
-report.demo.hasOptimizationLabel = (await page.getByText(/Memora context optimization/i).count()) > 0;
+report.demo.hasOptimizationLabel = (await page.getByText(/Vexel context optimization/i).count()) > 0;
 report.demo.hasEmptyState = (await page.getByText(/Context optimization for long/i).count()) > 0;
 
 await Promise.all([
@@ -58,8 +58,9 @@ report.demo.hasDrop = demoText.includes("DROP") || (await page.locator("body").i
 await page.goto(`${BASE}/byok`, { waitUntil: "domcontentloaded" });
 report.byok.pageLoaded = true;
 report.byok.hasComposer = (await page.getByLabel(/Message/i).count()) > 0;
-await page.locator("select").first().selectOption("ollama");
-await page.getByPlaceholder(/gpt-oss/i).fill("gpt-oss:20b");
+// Provider is auto-detected from the API key field: empty key means local Ollama.
+await page.getByTestId("byok-detected").filter({ hasText: "Ollama" }).waitFor();
+await page.locator('input[list="byok-models"]').fill("gpt-oss:20b");
 await page.getByRole("button", { name: /^OFF$/i }).click();
 await page.getByLabel(/Message/i).fill("Hi");
 await Promise.all([

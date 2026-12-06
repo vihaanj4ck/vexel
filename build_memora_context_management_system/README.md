@@ -1,6 +1,6 @@
-# Memora — current implementation
+# Vexel — current implementation
 
-Memora is a safety-first context optimization layer for LLM chat. It consists of a **FastAPI backend** (`build_memora_context_management_system/backend`) and a **Next.js frontend** (`frontend/`, at the repository root) that talks to the backend over HTTP. Session data is persisted to **Supabase/Postgres** when configured, with a per-process memory fallback.
+Vexel is a safety-first context optimization layer for LLM chat. It consists of a **FastAPI backend** (`build_memora_context_management_system/backend`) and a **Next.js frontend** (`frontend/`, at the repository root) that talks to the backend over HTTP. Session data is persisted to **Supabase/Postgres** when configured, with a per-process memory fallback.
 
 ## Try it locally
 
@@ -8,7 +8,7 @@ From the repository root:
 
 1. Backend: `python -m pip install -r build_memora_context_management_system/backend/requirements.txt`, then `uvicorn build_memora_context_management_system.backend.api:api`. The API exposes `/docs` (development only) and `/v1/health`.
 2. Ollama (default main LLM): pull `gpt-oss:20b` and start Ollama with a large context window, e.g. `OLLAMA_CONTEXT_LENGTH=32768`. The 4096-token default silently truncates longer conversations (see [DEPLOYMENT.md](DEPLOYMENT.md)).
-3. Frontend: `cd frontend && npm install && npm run dev` (http://localhost:3000; `NEXT_PUBLIC_MEMORA_API_URL` defaults to `http://127.0.0.1:8000`).
+3. Frontend: `cd frontend && npm install && npm run dev` (http://localhost:3000; `NEXT_PUBLIC_VEXEL_API_URL` defaults to `http://127.0.0.1:8000`).
 4. Tests: install `build_memora_context_management_system/backend/requirements-test.txt` and run `pytest build_memora_context_management_system/backend/tests`. The suite uses fakes and never connects to the configured Supabase project.
 
 | Frontend route | Functionality |
@@ -31,7 +31,7 @@ Deterministic counts are local `tiktoken` estimates, **not** provider usage. Pri
 
 ## Persistence
 
-The connected Supabase project has the six Memora tables (`profiles`, `sessions`, `session_events`, `session_metrics`, `benchmark_runs`, `benchmark_tasks`) with RLS enabled and no anon/authenticated policies, so only the server's service-role key can access them. The schema source is `build_memora_context_management_system/supabase/migrations/20260301000000_memora_initial.sql.txt`. Progress Memory state is in-process only and is not persisted. `/v1/health` reports persistence status separately from `status: ok`.
+The connected Supabase project has the six Vexel tables (`profiles`, `sessions`, `session_events`, `session_metrics`, `benchmark_runs`, `benchmark_tasks`) with RLS enabled and no anon/authenticated policies, so only the server's service-role key can access them. The schema source is `build_memora_context_management_system/supabase/migrations/20260301000000_memora_initial.sql.txt`. Progress Memory state is in-process only and is not persisted. `/v1/health` reports persistence status separately from `status: ok`.
 
 ## Legacy
 

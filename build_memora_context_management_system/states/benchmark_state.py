@@ -109,7 +109,7 @@ class BenchmarkState(rx.State):
                     ),
                     "failed": mode == "llm" and row["successful_pairs"] < count,
                     "details": (
-                        f"Completed pairs: {row['successful_pairs']}/{count} · Means of completed pairs only · main usage baseline {row['mean_baseline_main_tokens']:,.0f}, Memora {row['mean_memora_main_tokens']:,.0f} · analyzer overhead {row['mean_memora_analyzer_tokens']:,.0f} (input {row['mean_memora_analyzer_input_tokens']:,.0f} / output {row['mean_memora_analyzer_output_tokens']:,.0f}) · net saved {row['mean_net_tokens_saved']:,.0f} tokens · mean cost baseline {f'${row['mean_baseline_cost_usd']:.6f}' if row['mean_baseline_cost_usd'] is not None else 'not priced'}, Memora {f'${row['mean_memora_cost_usd']:.6f}' if row['mean_memora_cost_usd'] is not None else 'not priced'} · Memora main cost {f'${row['mean_memora_main_cost_usd']:.6f}' if row['mean_memora_main_cost_usd'] is not None else 'not priced'} · analyzer cost {f'${row['mean_memora_analyzer_cost_usd']:.6f}' if row['mean_memora_analyzer_cost_usd'] is not None else 'not priced'}"
+                        f"Completed pairs: {row['successful_pairs']}/{count} · Means of completed pairs only · main usage baseline {row['mean_baseline_main_tokens']:,.0f}, Vexel {row['mean_memora_main_tokens']:,.0f} · analyzer overhead {row['mean_memora_analyzer_tokens']:,.0f} (input {row['mean_memora_analyzer_input_tokens']:,.0f} / output {row['mean_memora_analyzer_output_tokens']:,.0f}) · net saved {row['mean_net_tokens_saved']:,.0f} tokens · mean cost baseline {f'${row['mean_baseline_cost_usd']:.6f}' if row['mean_baseline_cost_usd'] is not None else 'not priced'}, Vexel {f'${row['mean_memora_cost_usd']:.6f}' if row['mean_memora_cost_usd'] is not None else 'not priced'} · Vexel main cost {f'${row['mean_memora_main_cost_usd']:.6f}' if row['mean_memora_main_cost_usd'] is not None else 'not priced'} · analyzer cost {f'${row['mean_memora_analyzer_cost_usd']:.6f}' if row['mean_memora_analyzer_cost_usd'] is not None else 'not priced'}"
                         if mode == "llm" and row["successful_pairs"] > 0
                         else f"Completed pairs: 0/{count} · Not available — 0 completed pairs"
                         if mode == "llm"
@@ -117,7 +117,7 @@ class BenchmarkState(rx.State):
                     ),
                     "failure_details": (
                         "; ".join(
-                            f"repeat {index + 1}: baseline {run['baseline']['llm_status']} ({run['baseline']['steps']}/3 steps), Memora {run['memora']['llm_status']} ({run['memora']['steps']}/3 steps)"
+                            f"repeat {index + 1}: baseline {run['baseline']['llm_status']} ({run['baseline']['steps']}/3 steps), Vexel {run['memora']['llm_status']} ({run['memora']['steps']}/3 steps)"
                             for index, run in enumerate(row["runs"])
                             if run["provider_status"] != "success"
                         )

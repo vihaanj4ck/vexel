@@ -8,7 +8,7 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = process.env.MEMORA_FRONTEND_URL || "http://127.0.0.1:3001";
+const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://127.0.0.1:3001";
 
 const report = {
   pageLoaded: false,
@@ -55,15 +55,16 @@ await page.goto(`${BASE}/byok`, { waitUntil: "domcontentloaded", timeout: 60000 
 await page.waitForTimeout(2000);
 report.pageLoaded = true;
 
-await page.locator("select").first().selectOption("ollama");
-await page.getByPlaceholder("Server default").fill("gpt-oss:20b");
+// Provider is auto-detected from the API key field: empty key means local Ollama.
+await page.getByTestId("byok-detected").filter({ hasText: "Ollama" }).waitFor();
+await page.locator('input[list="byok-models"]').fill("gpt-oss:20b");
 const prompt =
   "Summarize in one sentence: why deduplicate repeated tool logs? " +
   "Context: Duplicate probe: identical cookie header in 4 tool dumps. " +
   "Duplicate probe: identical cookie header in 4 tool dumps.";
 await page.locator("textarea").fill(prompt);
 await page.getByRole("button", { name: /^ON$/i }).click();
-await page.getByRole("button", { name: /Run with Memora/i }).click();
+await page.getByRole("button", { name: /Run with Vexel/i }).click();
 await page.waitForFunction(
   () =>
     document.body.innerText.includes("Main LLM provider usage") ||
@@ -83,8 +84,8 @@ report.comparisonOn.hudSnippet = onText.match(
 )?.[0];
 
 await page.getByRole("button", { name: /^OFF$/i }).click();
-await page.locator("textarea").fill("Short follow-up: list one benefit of Memora.");
-await page.getByRole("button", { name: /Run with Memora/i }).click();
+await page.locator("textarea").fill("Short follow-up: list one benefit of Vexel.");
+await page.getByRole("button", { name: /Run with Vexel/i }).click();
 await page.waitForFunction(
   () =>
     document.body.innerText.includes("Provider comparison disabled") ||
@@ -95,7 +96,7 @@ report.comparisonOff.uiDisabled =
   (await page.locator("body").innerText()).includes(
     "Provider comparison disabled",
   ) ||
-  !(await page.locator("body").innerText()).includes("Without Memora");
+  !(await page.locator("body").innerText()).includes("Without Vexel");
 
 await browser.close();
 

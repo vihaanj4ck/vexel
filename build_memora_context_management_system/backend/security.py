@@ -1,4 +1,4 @@
-"""Application-level security controls for the Memora API.
+"""Application-level security controls for the Vexel API.
 
 Everything here is intentionally small and in-process. It protects a single
 instance (the current deployment model); a public deployment should ALSO put a
@@ -21,8 +21,13 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from build_memora_context_management_system.backend.provider_catalog import (
+    CURATED_MODELS,
+    HTTP_PROVIDERS,
+)
 from build_memora_context_management_system.backend.config import (
     env_bool,
+    env_get,
     env_int,
     is_production,
 )
@@ -49,26 +54,29 @@ def is_valid_uuid(value: object) -> bool:
 # Model allowlists
 # --------------------------------------------------------------------------
 
-# Models Memora has actually exercised against Gemini.
-DEFAULT_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3-flash-preview")
+# Models Vexel has actually exercised against Gemini.
+DEFAULT_GEMINI_MODELS = CURATED_MODELS["gemini"]
 
 
 def _env_list(name: str) -> list[str]:
-    return [p.strip() for p in (os.getenv(name) or "").split(",") if p.strip()]
+    return [p.strip() for p in (env_get(name) or "").split(",") if p.strip()]
 
 
 def allowed_models(provider: str, operator_default: str) -> tuple[str, ...]:
     """Models a client may request for ``provider``.
 
     The operator's configured default is always allowed. Extra models come from
-    MEMORA_GEMINI_ALLOWED_MODELS / MEMORA_OLLAMA_ALLOWED_MODELS. Gemini falls
+    VEXEL_GEMINI_ALLOWED_MODELS / VEXEL_OLLAMA_ALLOWED_MODELS. Gemini falls
     back to the tested defaults; Ollama defaults to the configured model only.
     """
     if provider == "gemini":
-        name = "MEMORA_GEMINI_ALLOWED_MODELS"
+        name = "VEXEL_GEMINI_ALLOWED_MODELS"
         configured = _env_list(name) or list(DEFAULT_GEMINI_MODELS)
+    elif provider in HTTP_PROVIDERS:
+        name = f"VEXEL_{provider.upper()}_ALLOWED_MODELS"
+        configured = [*CURATED_MODELS[provider], *_env_list(name)]
     else:
-        name = "MEMORA_OLLAMA_ALLOWED_MODELS"
+        name = "VEXEL_OLLAMA_ALLOWED_MODELS"
         configured = _env_list(name)
     for model in configured:
         if len(model) > 120 or not _MODEL.fullmatch(model):
@@ -108,11 +116,11 @@ _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def cors_origins() -> list[str]:
-    raw = os.getenv("MEMORA_CORS_ORIGINS")
+    raw = env_get("VEXEL_CORS_ORIGINS")
     if is_production() and not (raw or "").strip():
         raise ValueError(
-            "MEMORA_CORS_ORIGINS must list the exact frontend origin(s) "
-            "when MEMORA_ENV=production"
+            "VEXEL_CORS_ORIGINS must list the exact frontend origin(s) "
+            "when VEXEL_ENV=production"
         )
     origins = [o.strip() for o in (raw or _DEV_CORS_ORIGINS).split(",") if o.strip()]
     if is_production():
@@ -152,17 +160,17 @@ def heavy_limits() -> HeavyLimits:
     """Read at request time. Demo/benchmarks are off by default in production."""
     prod = is_production()
     return HeavyLimits(
-        demo_enabled=env_bool("MEMORA_ENABLE_DEMO", not prod),
-        benchmarks_enabled=env_bool("MEMORA_ENABLE_BENCHMARKS", not prod),
+        demo_enabled=env_bool("VEXEL_ENABLE_DEMO", not prod),
+        benchmarks_enabled=env_bool("VEXEL_ENABLE_BENCHMARKS", not prod),
         # Development keeps the models' own maxima (10); production is strict.
-        demo_max_steps=env_int("MEMORA_DEMO_MAX_STEPS", 3 if prod else 10, 1, 10),
+        demo_max_steps=env_int("VEXEL_DEMO_MAX_STEPS", 3 if prod else 10, 1, 10),
         benchmark_max_repeats=env_int(
-            "MEMORA_BENCHMARK_MAX_REPEATS", 3 if prod else 10, 3, 10
+            "VEXEL_BENCHMARK_MAX_REPEATS", 3 if prod else 10, 3, 10
         ),
         benchmark_max_steps=env_int(
-            "MEMORA_BENCHMARK_MAX_STEPS", 3 if prod else 10, 1, 10
+            "VEXEL_BENCHMARK_MAX_STEPS", 3 if prod else 10, 1, 10
         ),
-        max_concurrent=env_int("MEMORA_MAX_CONCURRENT_HEAVY_RUNS", 1, 1, 4),
+        max_concurrent=env_int("VEXEL_MAX_CONCURRENT_HEAVY_RUNS", 1, 1, 4),
     )
 
 
@@ -194,12 +202,13 @@ def require_within(value: int, cap: int, name: str) -> None:
 
 # bucket -> (env var, default "requests/seconds")
 RATE_DEFAULTS = {
-    "chat": ("MEMORA_RATE_LIMIT_CHAT", "30/60"),
-    "sessions": ("MEMORA_RATE_LIMIT_SESSIONS", "20/60"),
-    "demo": ("MEMORA_RATE_LIMIT_DEMO", "3/300"),
-    "benchmark": ("MEMORA_RATE_LIMIT_BENCHMARK", "2/600"),
-    "health": ("MEMORA_RATE_LIMIT_HEALTH", "120/60"),
-    "read": ("MEMORA_RATE_LIMIT_READ", "120/60"),
+    "chat": ("VEXEL_RATE_LIMIT_CHAT", "30/60"),
+    "sessions": ("VEXEL_RATE_LIMIT_SESSIONS", "20/60"),
+    "demo": ("VEXEL_RATE_LIMIT_DEMO", "3/300"),
+    "benchmark": ("VEXEL_RATE_LIMIT_BENCHMARK", "2/600"),
+    "health": ("VEXEL_RATE_LIMIT_HEALTH", "120/60"),
+    "detect": ("VEXEL_RATE_LIMIT_DETECT", "20/60"),
+    "read": ("VEXEL_RATE_LIMIT_READ", "120/60"),
 }
 _MAX_TRACKED_KEYS = 10_000
 
@@ -218,6 +227,8 @@ def bucket_for(method: str, path: str) -> str | None:
         return "health"
     if path == "/v1/chat/completions":
         return "chat"
+    if path == "/v1/providers/detect":
+        return "detect"
     if path == "/v1/sessions" and method == "POST":
         return "sessions"
     if path == "/v1/demo/run":
@@ -242,16 +253,16 @@ class RateLimiter:
 
     @classmethod
     def from_env(cls) -> "RateLimiter":
-        if not env_bool("MEMORA_RATE_LIMIT_ENABLED", True):
+        if not env_bool("VEXEL_RATE_LIMIT_ENABLED", True):
             if is_production():
                 raise ValueError(
-                    "Rate limiting cannot be disabled when MEMORA_ENV=production; "
-                    "raise the MEMORA_RATE_LIMIT_* values instead"
+                    "Rate limiting cannot be disabled when VEXEL_ENV=production; "
+                    "raise the VEXEL_RATE_LIMIT_* values instead"
                 )
             return cls({})
         return cls(
             {
-                bucket: parse_rate(name, os.getenv(name) or default)
+                bucket: parse_rate(name, env_get(name) or default)
                 for bucket, (name, default) in RATE_DEFAULTS.items()
             }
         )
@@ -291,7 +302,7 @@ class RateLimiter:
 def _client_ip(scope: Scope) -> str:
     # scope["client"] is the TCP peer, or the address uvicorn derived from
     # X-Forwarded-For when --proxy-headers / --forwarded-allow-ips trusts the
-    # peer. Memora never parses X-Forwarded-For itself.
+    # peer. Vexel never parses X-Forwarded-For itself.
     client = scope.get("client")
     return client[0] if client else "unknown"
 

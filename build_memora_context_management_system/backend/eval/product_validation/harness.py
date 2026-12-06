@@ -120,7 +120,7 @@ def ollama_prompt_tokens_read(
     model: str, probe_tokens: int, base: str = "http://127.0.0.1:11434"
 ) -> int:
     """Prompt tokens Ollama actually reads for a ~probe_tokens prompt on the
-    OpenAI-compatible endpoint Memora uses (no per-request num_ctx there)."""
+    OpenAI-compatible endpoint Vexel uses (no per-request num_ctx there)."""
     import urllib.request
 
     body = {
@@ -146,7 +146,7 @@ def require_untruncated_context(model: str, probe_tokens: int = MIN_CONTEXT_TOKE
     if read < 0.9 * probe_tokens:
         raise RuntimeError(
             f"Ollama read only {read} of ~{probe_tokens} prompt tokens: its context "
-            "window truncates Memora's prompt. Restart Ollama with "
+            "window truncates Vexel's prompt. Restart Ollama with "
             "OLLAMA_CONTEXT_LENGTH=32768 (or larger) before validation, or set "
             "MEMORA_PV_MIN_CONTEXT_TOKENS=0 to skip this check."
         )
@@ -224,7 +224,7 @@ def wait_for_health(
         if client.health_ok():
             return
         time.sleep(0.4)
-    raise TimeoutError("Memora API did not become healthy in time")
+    raise TimeoutError("Vexel API did not become healthy in time")
 
 
 def run_config(pm_enabled: bool) -> RunConfig:

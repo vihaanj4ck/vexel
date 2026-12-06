@@ -9,13 +9,13 @@ type Props = {
   colors?: string[];
 };
 
-/** Subtle gradient border for the few panels that carry Memora's key numbers. */
+/** Subtle gradient border for the few panels that carry Vexel's key numbers. */
 export function BorderGlow({
   children,
   className = "",
-  glowColor = "150 70% 55%",
-  backgroundColor = "#0a1512",
-  colors = ["#16a36a80", "#34d39940", "#0f766e80"],
+  glowColor = "38 92% 50%",
+  backgroundColor = "#0c0e15",
+  colors = ["#f59e0b80", "#22d3ee40", "#b4530980"],
 }: Props) {
   return (
     <div

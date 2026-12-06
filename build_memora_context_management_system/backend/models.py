@@ -1,6 +1,9 @@
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from build_memora_context_management_system.backend.provider_catalog import (
+    CHAT_PROVIDERS,
+)
 from build_memora_context_management_system.backend.security import (
     MODEL_NAME_PATTERN,
     UUID_PATTERN,
@@ -55,7 +58,7 @@ class ChatRequest(BaseModel):
     items: list[ContextItem] = Field(min_length=1, max_length=80)
     optimize: bool = True
     use_analyzer: bool = True
-    provider: Literal["ollama", "gemini"] | None = None
+    provider: Literal[CHAT_PROVIDERS] | None = None
     api_key: str | None = Field(
         default=None, min_length=8, max_length=512, exclude=True
     )
@@ -71,6 +74,17 @@ class ChatRequest(BaseModel):
         if len({item.id for item in items}) != len(items):
             raise ValueError("Context item IDs must be unique")
         return items
+
+
+class ProviderDetectRequest(BaseModel):
+    # Never logged, stored or returned; excluded from any dump.
+    api_key: str | None = Field(
+        default=None, max_length=512, exclude=True, repr=False
+    )
+    # Switch between candidate providers for an ambiguous key format.
+    provider_override: str | None = Field(
+        default=None, max_length=32, pattern=r"^[a-z0-9]+$"
+    )
 
 
 class DemoRequest(BaseModel):

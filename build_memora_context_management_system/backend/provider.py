@@ -11,6 +11,10 @@ import httpx
 from google import genai
 from google.genai import types
 
+from build_memora_context_management_system.backend.provider_catalog import (
+    CHAT_URLS,
+    OPENAI_COMPATIBLE,
+)
 from build_memora_context_management_system.backend.config import (
     OLLAMA_REASONING_EFFORTS,
     Settings,
@@ -748,11 +752,271 @@ class OllamaProvider:
                     logging.warning("provider client_close_failed")
 
 
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+
+
+class _HttpChatProvider:
+    """Shared single-prompt HTTP adapter for hosted providers (BYOK).
+
+    The caller's key goes only into the request header of the fixed official
+    endpoint. It is never logged, put in a diagnostic, or kept on the instance.
+    """
+
+    endpoint_label = "chat completions"
+
+    def __init__(
+        self,
+        config: Settings,
+        role: Literal["main", "analyzer"],
+        url: str,
+    ):
+        if role != "main":
+            raise ValueError("Hosted chat providers are only the main LLM")
+        model = (config.main_model or "").strip()
+        if not model:
+            raise ValueError("Main model must be nonempty")
+        self.config = config
+        self.role = role
+        self.model = model
+        self.url = url
+
+    # -- subclass hooks -------------------------------------------------
+    def _request(self, prompt: str, key: str) -> tuple[dict, dict]:
+        raise NotImplementedError
+
+    def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
+        raise NotImplementedError
+
+    # -------------------------------------------------------------------
+    def complete(
+        self, prompt: str, api_key: str | None = None, json_mode: bool = False
+    ) -> ProviderResult:
+        if json_mode:
+            raise ValueError("Provider role does not match request type")
+        key = (api_key or "").strip()
+        if not key:
+            raise ProviderFailure("missing_api_key")
+        started = time.perf_counter()
+        headers, payload = self._request(prompt, key)
+        client = httpx.Client(
+            timeout=httpx.Timeout(self.config.timeout_ms / 1000),
+            trust_env=False,
+        )
+        try:
+            for attempt in range(1, self.config.gemini_max_attempts + 1):
+                call_started = time.perf_counter()
+                try:
+                    response = client.post(self.url, headers=headers, json=payload)
+                    if response.status_code >= 400:
+                        raise self._status_error(response)
+                    body = response.json()
+                    text, prompt_tokens, completion_tokens, finish = self._parse(
+                        body if isinstance(body, dict) else {}
+                    )
+                    total = (
+                        prompt_tokens + completion_tokens
+                        if prompt_tokens is not None
+                        and completion_tokens is not None
+                        else None
+                    )
+                    result = ProviderResult(
+                        text=text,
+                        attempts=attempt,
+                        input_tokens=prompt_tokens or 0,
+                        output_tokens=completion_tokens or 0,
+                        candidates_tokens=completion_tokens,
+                        total_tokens=total,
+                        usage_complete=bool(attempt == 1 and total is not None),
+                        finish_reason=finish,
+                    )
+                    if not text.strip():
+                        raise ProviderFailure(
+                            "empty_response",
+                            usage=result if result.usage_complete else None,
+                        )
+                    return result
+                except ProviderFailure:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    code, status, category = _classification(error)
+                    delay = _retry_delay(error)
+                    diagnostic = ProviderDiagnostic(
+                        role=self.role,
+                        model=_model_label(self.model),
+                        endpoint=self.endpoint_label,
+                        http_status=code,
+                        provider_status=status,
+                        category=category,
+                        retry_after_seconds=delay,
+                        duration_ms=round(
+                            (time.perf_counter() - call_started) * 1000, 4
+                        ),
+                        elapsed_ms=round(
+                            (time.perf_counter() - started) * 1000, 4
+                        ),
+                        attempts=attempt,
+                    )
+                    # Category and numbers only; never the exception text.
+                    logging.warning("provider diagnostic %s", diagnostic.to_dict())
+                    if (
+                        attempt >= self.config.gemini_max_attempts
+                        or (
+                            code not in _RETRYABLE
+                            and not (code is None and category == "timeout")
+                            and category != "connection_failed"
+                        )
+                        or category == "quota_exhausted"
+                        or (delay is not None and delay > 5)
+                    ):
+                        raise ProviderFailure(
+                            category, diagnostic=diagnostic
+                        ) from None
+                    time.sleep(
+                        delay
+                        if delay is not None
+                        else min(
+                            5.0,
+                            0.25 * 2 ** (attempt - 1) + random.uniform(0, 0.15),
+                        )
+                    )
+            raise ProviderFailure("provider_unavailable")
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                logging.warning("provider client_close_failed")
+
+    @staticmethod
+    def _status_error(response: "httpx.Response") -> _OllamaStatus:
+        details: dict = {}
+        message = ""
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if isinstance(body, dict):
+            error_body = body.get("error", body)
+            if isinstance(error_body, dict):
+                details = error_body
+                raw_message = error_body.get("message", "")
+                message = raw_message if isinstance(raw_message, str) else ""
+                # OpenAI-style hard quota errors are not worth retrying.
+                if error_body.get("code") == "insufficient_quota":
+                    message = (message + " billing details").strip()
+        return _OllamaStatus(
+            response.status_code, message, response.headers, details
+        )
+
+
+class OpenAICompatibleProvider(_HttpChatProvider):
+    """Every OpenAI-dialect host in the catalog (OpenAI, Groq, OpenRouter, xAI,
+    Perplexity, Hugging Face, Fireworks, NVIDIA, Cerebras, Together, DeepSeek,
+    Moonshot, DashScope, MiniMax, SiliconFlow, Mistral, Cohere, SambaNova)."""
+
+    def __init__(
+        self,
+        config: Settings,
+        role: Literal["main", "analyzer"],
+        kind: str | None = None,
+    ):
+        kind = kind or config.main_provider
+        if kind not in OPENAI_COMPATIBLE:
+            raise ValueError("Provider is not OpenAI-compatible")
+        super().__init__(config, role, CHAT_URLS[kind])
+        self.kind = kind
+        self.endpoint_label = f"{kind} chat completions"
+
+    def _request(self, prompt: str, key: str) -> tuple[dict, dict]:
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if self.kind == "openai" and self.model.lower().startswith(
+            _REASONING_MODEL_PREFIXES
+        ):
+            # Reasoning models reject max_tokens/temperature and spend part of
+            # the budget on hidden reasoning.
+            payload["max_completion_tokens"] = 2048
+        else:
+            payload["max_tokens"] = 1024
+            payload["temperature"] = 0
+        return (
+            {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            payload,
+        )
+
+    def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
+        choices = body.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else {}
+        first = first if isinstance(first, dict) else {}
+        message = first.get("message")
+        text = message.get("content") if isinstance(message, dict) else None
+        finish = first.get("finish_reason")
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        return (
+            text if isinstance(text, str) else "",
+            _optional_int(usage.get("prompt_tokens")),
+            _optional_int(usage.get("completion_tokens")),
+            finish if isinstance(finish, str) else None,
+        )
+
+
+class AnthropicProvider(_HttpChatProvider):
+    """Anthropic Messages API."""
+
+    endpoint_label = "anthropic messages"
+
+    def __init__(self, config: Settings, role: Literal["main", "analyzer"]):
+        super().__init__(config, role, CHAT_URLS["anthropic"])
+
+    def _request(self, prompt: str, key: str) -> tuple[dict, dict]:
+        return (
+            {
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            {
+                "model": self.model,
+                "max_tokens": 1024,
+                "temperature": 0,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+        )
+
+    def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
+        blocks = body.get("content")
+        text = "".join(
+            b["text"]
+            for b in (blocks if isinstance(blocks, list) else [])
+            if isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("text"), str)
+        )
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        stop = body.get("stop_reason")
+        return (
+            text,
+            _optional_int(usage.get("input_tokens")),
+            _optional_int(usage.get("output_tokens")),
+            stop if isinstance(stop, str) else None,
+        )
+
+
 def main_llm_provider(config: Settings) -> LLMProvider:
     if config.main_provider == "gemini":
         return GeminiProvider(config, "main")
     if config.main_provider == "ollama":
         return OllamaProvider(config, "main")
+    if config.main_provider in OPENAI_COMPATIBLE:
+        return OpenAICompatibleProvider(config, "main")
+    if config.main_provider == "anthropic":
+        return AnthropicProvider(config, "main")
     raise ValueError("MAIN_LLM_PROVIDER must be ollama or gemini")
 
 

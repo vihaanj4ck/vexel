@@ -22,12 +22,12 @@ export function MemoraLogo({ size = 24, className = "" }: MemoraLogoProps) {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx="21.5" cy="9.5" r="1.75" fill="#34d399" />
+      <circle cx="21.5" cy="9.5" r="1.75" fill="#F59E0B" />
       <circle cx="25.5" cy="15" r="1.25" fill="#22d3ee" />
       <circle cx="19.5" cy="19.5" r="1.25" fill="#94a3b8" opacity="0.85" />
       <path
         d="M21.5 9.5c1.8 1.6 2.8 3.4 2.8 5.5s-1 3.9-2.8 5.5"
-        stroke="#34d399"
+        stroke="#F59E0B"
         strokeWidth="1"
         strokeLinecap="round"
         opacity="0.9"

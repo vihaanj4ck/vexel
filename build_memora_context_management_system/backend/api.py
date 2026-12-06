@@ -22,6 +22,7 @@ from build_memora_context_management_system.backend.security import (
     RateLimiter,
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
+    allowed_models,
     check_model_allowed,
     cors_origins,
     heavy_limits,
@@ -47,9 +48,16 @@ from build_memora_context_management_system.backend.models import (
     BenchmarkRequest,
     ChatRequest,
     DemoRequest,
+    ProviderDetectRequest,
     SessionCreate,
 )
 from build_memora_context_management_system.backend.optimizer import AnalyzerBudget, keep_all, optimize
+from build_memora_context_management_system.backend.provider_catalog import (
+    CURATED_MODELS,
+    HTTP_PROVIDERS,
+    KEYED_PROVIDERS,
+    probe as probe_provider,
+)
 from build_memora_context_management_system.backend.provider import (
     analyzer_llm_provider,
     chat_main_provider_http_error,
@@ -73,7 +81,7 @@ progress_analyzer_factory = gemini_progress_analyzer
 PRODUCTION = is_production()
 # Interactive docs and the OpenAPI schema are development conveniences only.
 api = FastAPI(
-    title="Memora API",
+    title="Vexel API",
     version="1.0.0",
     docs_url=None if PRODUCTION else "/docs",
     redoc_url=None if PRODUCTION else "/redoc",
@@ -81,7 +89,7 @@ api = FastAPI(
 )
 
 rate_limiter = RateLimiter.from_env()
-MAX_REQUEST_BYTES = env_int("MEMORA_MAX_REQUEST_BYTES", 262_144, 1_024, 4_194_304)
+MAX_REQUEST_BYTES = env_int("VEXEL_MAX_REQUEST_BYTES", 262_144, 1_024, 4_194_304)
 # Starlette runs the LAST added middleware first (outermost). Order, outer to
 # inner: security headers -> CORS -> body limit -> rate limit -> app. CORS and
 # header coverage therefore also apply to 413/429 responses.
@@ -97,7 +105,7 @@ api.add_middleware(
 api.add_middleware(
     SecurityHeadersMiddleware,
     production=PRODUCTION,
-    hsts_max_age=env_int("MEMORA_HSTS_MAX_AGE", 31_536_000, 0, 63_072_000),
+    hsts_max_age=env_int("VEXEL_HSTS_MAX_AGE", 31_536_000, 0, 63_072_000),
 )
 
 SessionId = Annotated[str, Path(pattern=UUID_PATTERN, max_length=36)]
@@ -241,13 +249,44 @@ async def get_metrics(session_id: SessionId, x_session_token: SessionToken = Non
     return {"metrics": store.get_metrics(session_id)}
 
 
+def _default_model(base: Settings, provider: str) -> str:
+    if provider == "gemini":
+        return base.gemini_main_model
+    if provider == "ollama":
+        return base.ollama_model
+    return CURATED_MODELS[provider][0]
+
+
+@api.post("/v1/providers/detect")
+async def detect_provider_endpoint(data: ProviderDetectRequest):
+    """Detect the provider from a pasted key and list the models it can use.
+
+    The key is used for one models-list request to the provider's official
+    host. It is never logged, stored or returned, and a failed or slow probe
+    falls back to the curated model list.
+    """
+    base = settings()
+    allowed = {
+        provider: allowed_models(provider, _default_model(base, provider))
+        for provider in KEYED_PROVIDERS
+    }
+    result = await asyncio.to_thread(
+        probe_provider,
+        data.api_key,
+        allowed,
+        None,
+        data.provider_override,
+    )
+    return JSONResponse(
+        content=result.to_dict(), headers={"Cache-Control": "no-store"}
+    )
+
+
 def _chat_config(
     base: Settings, requested: str | None, main_model: str | None = None
 ) -> Settings:
     selected = requested or base.main_provider
-    default_model = (
-        base.gemini_main_model if selected == "gemini" else base.ollama_model
-    )
+    default_model = _default_model(base, selected)
     model = (main_model or "").strip() or default_model
     if selected == base.main_provider and model == base.main_model:
         return base
@@ -276,9 +315,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
     base = settings()
     # Validate provider/model/key policy BEFORE any provider is constructed.
     selected = data.provider or base.main_provider
-    default_model = (
-        base.gemini_main_model if selected == "gemini" else base.ollama_model
-    )
+    default_model = _default_model(base, selected)
     check_model_allowed(
         selected, (data.main_model or "").strip() or default_model, default_model
     )
@@ -291,9 +328,21 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
                 "provider": "gemini",
             },
         )
+    if selected in HTTP_PROVIDERS and not data.api_key:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "api_key_required",
+                "message": f"An API key is required for {selected} requests.",
+                "provider": selected,
+            },
+        )
     config = _chat_config(base, data.provider, data.main_model)
     provider = main_llm_provider(config)
     analyzer_provider = analyzer_llm_provider(config)
+    # The analyzer is a Gemini model. A caller's OpenAI/Anthropic/Groq key
+    # cannot pay for it, so those requests use deterministic pruning only.
+    analyzer_allowed = selected in ("ollama", "gemini")
     comparison_on = (
         True if data.comparison_enabled is None else data.comparison_enabled
     )
@@ -328,7 +377,9 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             data.items,
             config,
             AnalyzerBudget(),
-            analyzer_provider if data.optimize and data.use_analyzer else None,
+            analyzer_provider
+            if data.optimize and data.use_analyzer and analyzer_allowed
+            else None,
             # BYOK: the caller's key also pays for the analyzer. Without a
             # key (demo/Ollama) the analyzer uses the server key.
             api_key=data.api_key,

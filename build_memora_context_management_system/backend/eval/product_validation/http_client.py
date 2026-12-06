@@ -1,4 +1,4 @@
-"""HTTP client for live product validation against a running Memora API."""
+"""HTTP client for live product validation against a running Vexel API."""
 
 from __future__ import annotations
 

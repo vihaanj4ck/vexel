@@ -1207,7 +1207,7 @@ def write_manifest(path: Path) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Memora LC13 evaluation harness")
+    parser = argparse.ArgumentParser(description="Vexel LC13 evaluation harness")
     parser.add_argument("--pilot", action="store_true", help="One session from the selected source")
     parser.add_argument("--replays", action="store_true", help="Use the 13 labelled replays (default)")
     parser.add_argument("--replay-session", type=str, default="", help="Select one replay by id")

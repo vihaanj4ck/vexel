@@ -9,12 +9,12 @@ const SUGGESTIONS = [
 export function ChatEmptyState({ onSuggest }: { onSuggest: (text: string) => void }) {
   return (
     <div className="flex h-full flex-col items-center justify-center px-6 py-10 text-center">
-      <p className="font-mono text-[13px] font-semibold tracking-[0.22em] text-primary">MEMORA</p>
+      <p className="font-mono text-[13px] font-semibold tracking-[0.22em] text-primary">VEXEL</p>
       <h2 className="mt-3 text-xl font-medium text-ink sm:text-2xl">
         Context optimization for long LLM conversations
       </h2>
       <p className="mt-3 max-w-md text-[14px] leading-relaxed text-muted">
-        Memora removes redundant context before it reaches the model while showing exactly what
+        Vexel removes redundant context before it reaches the model while showing exactly what
         changed.
       </p>
       <ul className="mt-8 flex max-w-xl flex-wrap justify-center gap-2">

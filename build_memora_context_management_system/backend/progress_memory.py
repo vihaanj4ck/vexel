@@ -107,7 +107,7 @@ def _env_ratio(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class ProgressMemoryConfig:
     enabled: bool = False
-    # 0 = unknown. Memora does not know model context limits; never guess.
+    # 0 = unknown. Vexel does not know model context limits; never guess.
     context_budget_tokens: int = 0
     # The one hard limit the codebase does know: ChatRequest.items max_length.
     window_items: int = 80

@@ -394,7 +394,7 @@ def isolated_import(name, *args, **kwargs):
     return original_import(name, *args, **kwargs)
 builtins.__import__ = isolated_import
 from build_memora_context_management_system.backend.api import api
-assert api.title == 'Memora API'
+assert api.title == 'Vexel API'
 assert not any(name == 'reflex' or name.startswith('reflex.') or name.startswith(('app.components', 'app.states')) or name == 'app.app' for name in sys.modules)
 """
     subprocess.run(

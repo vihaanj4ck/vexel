@@ -6,9 +6,9 @@ import { fmtTokens } from "./format";
 import { PanelHeading } from "./PanelHeading";
 
 export const ACTION_META = {
-  KEEP: { symbol: "✓", className: "text-primary bg-primary/10 ring-primary/30" },
-  COMPRESS: { symbol: "↔", className: "text-secondary bg-secondary/10 ring-secondary/30" },
-  DROP: { symbol: "↓", className: "text-warn bg-warn/10 ring-warn/30" },
+  KEEP: { symbol: "✓", className: "text-secondary bg-secondary/10 ring-secondary/30" },
+  COMPRESS: { symbol: "↔", className: "text-primary bg-primary/10 ring-primary/30" },
+  DROP: { symbol: "↓", className: "text-danger bg-danger/10 ring-danger/30" },
 } as const;
 
 export function DecisionBadge({ action }: { action: MemoraDecision["action"] }) {
@@ -48,18 +48,18 @@ export function DecisionStream({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-controls="memora-decisions"
+        aria-controls="vexel-decisions"
         className="w-full px-4 py-3 text-left"
       >
         <PanelHeading
-          title="MEMORA DECISIONS"
+          title="VEXEL DECISIONS"
           aside={
             <span className="flex items-center gap-2 font-mono text-[11px] text-muted">
               {decisions.length > 0 && (
                 <span>
-                  <span className="text-primary">{counts.KEEP}</span> ·{" "}
-                  <span className="text-secondary">{counts.COMPRESS}</span> ·{" "}
-                  <span className="text-warn">{counts.DROP}</span>
+                  <span className="text-secondary">{counts.KEEP}</span> ·{" "}
+                  <span className="text-primary">{counts.COMPRESS}</span> ·{" "}
+                  <span className="text-danger">{counts.DROP}</span>
                 </span>
               )}
               <span aria-hidden>{open ? "−" : "+"}</span>
@@ -68,10 +68,10 @@ export function DecisionStream({
         />
       </button>
       {open && (
-        <div id="memora-decisions" className="border-t border-line px-4 py-3">
+        <div id="vexel-decisions" className="border-t border-line px-4 py-3">
           {decisions.length === 0 ? (
             <p className="text-[12px] text-muted">
-              Each context item Memora keeps, compresses or drops will be listed here.
+              Each context item Vexel keeps, compresses or drops will be listed here.
             </p>
           ) : (
             <ul className="space-y-3">

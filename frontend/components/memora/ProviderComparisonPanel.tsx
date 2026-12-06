@@ -18,7 +18,7 @@ function savedTone(value: number | null | undefined): string {
   return value != null && value < 0 ? "text-warn" : "text-secondary";
 }
 
-/** Main-LLM usage as reported by the provider: baseline call vs Memora call. */
+/** Main-LLM usage as reported by the provider: baseline call vs Vexel call. */
 export function ProviderComparisonPanel({
   savings,
   comparisonEnabled,
@@ -29,7 +29,7 @@ export function ProviderComparisonPanel({
   if (!comparisonEnabled) {
     return (
       <Note>
-        Comparison is off. Memora sends only the optimized request, so there is no baseline call
+        Comparison is off. Vexel sends only the optimized request, so there is no baseline call
         to compare against.
       </Note>
     );
@@ -38,7 +38,7 @@ export function ProviderComparisonPanel({
   if (!pc?.enabled) {
     return (
       <Note>
-        Memora will also send the unoptimized request as a baseline and show the token counts
+        Vexel will also send the unoptimized request as a baseline and show the token counts
         each call reported.
       </Note>
     );
@@ -48,7 +48,7 @@ export function ProviderComparisonPanel({
       <Note>
         <span className="font-mono text-warn">Provider usage unavailable</span>
         <br />
-        The baseline or Memora call did not return complete token usage. Memora does not
+        The baseline or Vexel call did not return complete token usage. Vexel does not
         estimate missing values.
       </Note>
     );
@@ -56,10 +56,10 @@ export function ProviderComparisonPanel({
 
   const rows = [
     { label: "Baseline", input: pc.baseline?.input_tokens, total: pc.baseline?.total_tokens },
-    { label: "Memora", input: pc.memora?.input_tokens, total: pc.memora?.total_tokens },
+    { label: "Vexel", input: pc.memora?.input_tokens, total: pc.memora?.total_tokens },
   ];
   return (
-    <BorderGlow colors={["#14b8a680", "#2dd4bf30", "#0f766e80"]} glowColor="173 70% 45%">
+    <BorderGlow colors={["#22d3ee80", "#f59e0b30", "#0e749080"]} glowColor="187 85% 53%">
       <div className="p-4">
         <PanelHeading
           title="PROVIDER COMPARISON"

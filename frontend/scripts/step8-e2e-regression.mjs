@@ -8,8 +8,8 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = process.env.MEMORA_FRONTEND_URL || "http://localhost:3000";
-const API = process.env.MEMORA_API_URL || "http://127.0.0.1:8000";
+const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
+const API = (process.env.VEXEL_API_URL || process.env.MEMORA_API_URL) || "http://127.0.0.1:8000";
 /** Fail fast on stale UI selectors instead of waiting 420s on network. */
 const CLICK_TIMEOUT = 15000;
 
@@ -247,12 +247,13 @@ report.comparison = {
 await page.goto(`${BASE}/byok`, { waitUntil: "domcontentloaded", timeout: 60000 });
 await page.waitForTimeout(1000);
 report.byok.pageLoaded = true;
-await page.locator("select").first().selectOption("ollama", { timeout: CLICK_TIMEOUT });
+// Provider is auto-detected from the API key field: empty key means local Ollama.
+await page.getByTestId("byok-detected").filter({ hasText: "Ollama" }).waitFor({ timeout: CLICK_TIMEOUT });
 await page.locator('input[list="byok-models"]').fill("gpt-oss:20b", { timeout: CLICK_TIMEOUT });
 const byokPrompt =
   "One-line summary: deduplicate tool logs. " +
   "Duplicate probe: identical cookie header. Duplicate probe: identical cookie header.";
-await page.locator("#memora-composer").fill(byokPrompt, { timeout: CLICK_TIMEOUT });
+await page.locator("#vexel-composer").fill(byokPrompt, { timeout: CLICK_TIMEOUT });
 await page.getByRole("button", { name: /^ON$/i }).click({ timeout: CLICK_TIMEOUT });
 await sendComposer(page);
 await waitInsightsAfterChat(page);
@@ -271,15 +272,15 @@ report.byok.comparisonOn = {
   hasProviderTable:
     byokText.includes("PROVIDER COMPARISON") &&
     byokText.includes("Baseline") &&
-    byokText.includes("Memora"),
+    byokText.includes("Vexel"),
   geminiLive: "deferred",
 };
 
 // BYOK comparison OFF
 await page.getByRole("button", { name: /^OFF$/i }).click({ timeout: CLICK_TIMEOUT });
 await page
-  .locator("#memora-composer")
-  .fill("Short follow-up: one benefit of Memora.", { timeout: CLICK_TIMEOUT });
+  .locator("#vexel-composer")
+  .fill("Short follow-up: one benefit of Vexel.", { timeout: CLICK_TIMEOUT });
 const offStart = chats.length;
 await sendComposer(page, 200);
 await page.waitForTimeout(1000);

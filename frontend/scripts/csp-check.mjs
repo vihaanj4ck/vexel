@@ -1,14 +1,14 @@
 /**
  * Loads each page and reports console errors, CSP violations, failed requests,
  * response security headers and whether a WebGL context was created.
- * Usage (repo root): MEMORA_FRONTEND_URL=http://localhost:3001 node frontend/scripts/csp-check.mjs
+ * Usage (repo root): VEXEL_FRONTEND_URL=http://localhost:3001 node frontend/scripts/csp-check.mjs
  */
 import { chromium } from "playwright-core";
 
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = process.env.MEMORA_FRONTEND_URL || "http://localhost:3000";
+const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
 
 const browser = await chromium.launch({ executablePath: EDGE, headless: true });
 const results = [];

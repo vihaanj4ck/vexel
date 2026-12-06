@@ -37,7 +37,7 @@ export function ChatShell({
 
   const suggest = (text: string) => {
     setDraft(text);
-    document.getElementById("memora-composer")?.focus();
+    document.getElementById("vexel-composer")?.focus();
   };
 
   return (
@@ -68,7 +68,7 @@ export function ChatShell({
                         />
                       ))}
                     </span>
-                    Memora is processing…
+                    Vexel is processing…
                   </p>
                   <p className="mt-1 font-mono text-[11px] text-muted">{busyHint}</p>
                 </div>

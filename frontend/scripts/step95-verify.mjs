@@ -10,7 +10,7 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = process.env.MEMORA_FRONTEND_URL || "http://localhost:3000";
+const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
 const which = process.argv[2] || "all";
 const outDir = "frontend/scripts/screens/flow";
 fs.mkdirSync(outDir, { recursive: true });
@@ -47,7 +47,7 @@ async function inspect(page, label, key) {
         alerts: [...document.querySelectorAll('[role="alert"]')].map((a) => a.textContent?.slice(0, 200)),
         keyInPageText: key ? body.includes(key) : false,
         composerVisible: (() => {
-          const r = document.getElementById("memora-composer")?.getBoundingClientRect();
+          const r = document.getElementById("vexel-composer")?.getBoundingClientRect();
           return r ? r.bottom <= window.innerHeight + 1 && r.top >= 0 : false;
         })(),
       };
@@ -97,11 +97,11 @@ if (which === "all" || which === "demo") {
 
   await page.getByRole("button", { name: "Explain how context windows work" }).click();
   const chip = {
-    composer: await page.locator("#memora-composer").inputValue(),
+    composer: await page.locator("#vexel-composer").inputValue(),
     focused: await page.evaluate(() => document.activeElement?.id),
     bubblesAfterChip: await page.locator('section[aria-label="Chat"] li').count(),
   };
-  await page.locator("#memora-composer").fill("");
+  await page.locator("#vexel-composer").fill("");
 
   await page.getByRole("button", { name: /Debugging auth/ }).click();
   await page.waitForSelector('[aria-busy="true"]', { timeout: 10000 });
@@ -125,7 +125,7 @@ if (which === "all" || which === "demo") {
     logs = { file: dl.suggestedFilename(), events: json.events?.length, metrics: json.metrics?.length };
   }
 
-  const insights = await page.locator('aside[aria-label="Memora insights"]').innerText();
+  const insights = await page.locator('aside[aria-label="Vexel insights"]').innerText();
   report.demo = {
     logsDisabledBefore,
     chip,
@@ -148,7 +148,7 @@ if (which === "all" || which === "byok") {
       consoleErrors.push(m.text().slice(0, 200));
   });
   await page.goto(`${BASE}/byok`, { waitUntil: "networkidle" });
-  await page.locator("#memora-composer").fill("hello");
+  await page.locator("#vexel-composer").fill("hello");
   const sendDisabledWithoutKey = await page.getByRole("button", { name: "Send message" }).isDisabled();
   report.byok = { keyAvailable: Boolean(key), sendDisabledWithoutKey };
 
@@ -159,8 +159,8 @@ if (which === "all" || which === "byok") {
       "Now give one practical tip for keeping long conversations within that window.",
     ];
     for (let i = 0; i < prompts.length; i += 1) {
-      await page.locator("#memora-composer").fill(prompts[i]);
-      await page.locator("#memora-composer").press("Enter");
+      await page.locator("#vexel-composer").fill(prompts[i]);
+      await page.locator("#vexel-composer").press("Enter");
       await waitForReply(page, (i + 1) * 2, 180000);
     }
     let logsLeak = null;
@@ -171,7 +171,7 @@ if (which === "all" || which === "byok") {
     logsLeak = fs.readFileSync(await dl.path(), "utf8").includes(key);
 
     report.byok.insightsText = (
-      await page.locator('aside[aria-label="Memora insights"]').innerText()
+      await page.locator('aside[aria-label="Vexel insights"]').innerText()
     ).slice(0, 1500);
     report.byok.logsContainKey = logsLeak;
     report.byok.screens = await shootAll(page, "byok-after", key);
@@ -181,8 +181,8 @@ if (which === "all" || which === "byok") {
   if (key) {
     await page.getByRole("button", { name: "New session" }).click();
     await page.locator("input[list=byok-models]").fill("gemini-not-a-real-model");
-    await page.locator("#memora-composer").fill("ping");
-    await page.locator("#memora-composer").press("Enter");
+    await page.locator("#vexel-composer").fill("ping");
+    await page.locator("#vexel-composer").press("Enter");
     await waitForReply(page, 2, 120000);
     report.byok.invalidModel = await inspect(page, "byok-invalid-model", key);
     await page.screenshot({ path: `${outDir}/byok-invalid-model-desktop.png` });
@@ -197,8 +197,8 @@ if (which === "all" || which === "errors") {
   await page.route("**/v1/chat/completions", (r) => r.abort());
   await page.goto(`${BASE}/demo`, { waitUntil: "networkidle" });
   const status = await page.getByRole("status").first().getAttribute("aria-label");
-  await page.locator("#memora-composer").fill("network check");
-  await page.locator("#memora-composer").press("Enter");
+  await page.locator("#vexel-composer").fill("network check");
+  await page.locator("#vexel-composer").press("Enter");
   await waitForReply(page, 2, 30000);
   const network = await inspect(page, "api-unreachable", null);
 
@@ -219,8 +219,8 @@ if (which === "all" || which === "errors") {
       }),
     }),
   );
-  await page.locator("#memora-composer").fill("ollama check");
-  await page.locator("#memora-composer").press("Enter");
+  await page.locator("#vexel-composer").fill("ollama check");
+  await page.locator("#vexel-composer").press("Enter");
   await waitForReply(page, 4, 30000);
   report.errors = { navbarStatus: status, network, ollama503: await inspect(page, "ollama-503", null) };
   await page.screenshot({ path: `${outDir}/error-states-desktop.png` });

@@ -63,7 +63,7 @@ export function WorkspaceLayout({
           {chat}
         </section>
         <aside
-          aria-label="Memora insights"
+          aria-label="Vexel insights"
           className="rounded-xl border border-line bg-surface/90 lg:min-h-0 lg:overflow-y-auto"
         >
           {insights}

@@ -110,7 +110,7 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
   return (
     <div className="flex justify-start">
       <div className="w-full max-w-[min(720px,100%)] space-y-2 break-words text-[15px] leading-relaxed text-ink/90">
-        <p className="font-mono text-[11px] text-primary/90">MEMORA</p>
+        <p className="font-mono text-[11px] text-primary/90">VEXEL</p>
         <RichText content={display.content} />
       </div>
     </div>

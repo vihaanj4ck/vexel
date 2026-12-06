@@ -5,12 +5,12 @@ import { BorderGlow } from "@/components/effects/BorderGlow";
 import { fmtPct, fmtTokens } from "./format";
 import { PanelHeading } from "./PanelHeading";
 
-/** Local context reduction measured by Memora's tokenizer, before the main LLM call. */
+/** Local context reduction measured by Vexel's tokenizer, before the main LLM call. */
 export function OptimizationPanel({ savings }: { savings: PromptSavingsTelemetry | null }) {
   const reduction = savings?.input_reduction_pct;
   const rows = [
     { label: "Original", value: fmtTokens(savings?.input_tokens_original) },
-    { label: "After Memora", value: fmtTokens(savings?.input_tokens_pruned) },
+    { label: "After Vexel", value: fmtTokens(savings?.input_tokens_pruned) },
     { label: "Saved", value: fmtTokens(savings?.input_tokens_saved) },
     { label: "Cumulative saved", value: fmtTokens(savings?.cumulative_input_tokens_saved) },
   ];
@@ -37,7 +37,7 @@ export function OptimizationPanel({ savings }: { savings: PromptSavingsTelemetry
         </dl>
         {!savings && (
           <p className="mt-3 text-[12px] leading-relaxed text-muted">
-            Send a prompt to see how many input tokens Memora removes.
+            Send a prompt to see how many input tokens Vexel removes.
           </p>
         )}
       </div>

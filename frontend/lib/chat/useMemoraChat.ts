@@ -8,6 +8,7 @@ import type {
   PromptSavingsTelemetry,
 } from "@/lib/api/types";
 import { normalizePromptSavings } from "@/lib/formatSavings";
+import type { ProviderId } from "@/lib/providerDetect";
 import { formatAssistantMessage, formatRequestError } from "./formatAssistant";
 import type { ChatMessage } from "@/components/chat/MessageBubble";
 
@@ -15,7 +16,7 @@ const MAX_ITEMS = 80;
 const MAX_ITEM_CHARS = 12000;
 
 export type SendOptions = {
-  provider?: "ollama" | "gemini";
+  provider?: ProviderId;
   main_model?: string;
   api_key?: string;
   comparison_enabled: boolean;
@@ -136,7 +137,7 @@ export function useMemoraChat({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `memora-${session.id}.json`;
+      a.download = `vexel-${session.id}.json`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (error) {

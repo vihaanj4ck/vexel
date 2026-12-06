@@ -26,9 +26,9 @@ function hexToRgb(hex: string): [number, number, number] {
  * when WebGL is unavailable or the user prefers reduced motion.
  */
 export function GradientWaves({
-  horizonColor = "#061a15",
-  waveColor = "#087f5b",
-  crestColor = "#9ff5cf",
+  horizonColor = "#0b0d14",
+  waveColor = "#7c4a03",
+  crestColor = "#fcd34d",
   speed = 0.25,
   detail = 3,
   opacity = 0.3,

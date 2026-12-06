@@ -7,15 +7,13 @@ import { MemoraLogo } from "@/components/brand/MemoraLogo";
 const SECTIONS = [
   { hash: "how-it-works", label: "How it works" },
   { hash: "architecture", label: "Architecture" },
-  { hash: "safety", label: "Safety" },
-  { hash: "metrics", label: "Metrics" },
 ] as const;
 
 export function Brand() {
   return (
-    <Link href="/" className="flex shrink-0 items-center gap-2 text-ink" aria-label="Memora home">
+    <Link href="/" className="flex shrink-0 items-center gap-2 text-ink" aria-label="Vexel home">
       <MemoraLogo className="text-primary" />
-      <span className="font-mono text-[13px] font-semibold tracking-[0.18em]">MEMORA</span>
+      <span className="font-mono text-[13px] font-semibold tracking-[0.18em]">VEXEL</span>
     </Link>
   );
 }

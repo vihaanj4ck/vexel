@@ -16,9 +16,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Memora — Context intelligence for LLM agents",
+  title: "Vexel — Context intelligence for LLM agents",
   description:
-    "CHAOS → MEMORA → SIGNAL. Prune, compress, and deduplicate context before it reaches your model.",
+    "CHAOS → VEXEL → SIGNAL. Prune, compress, and deduplicate context before it reaches your model.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

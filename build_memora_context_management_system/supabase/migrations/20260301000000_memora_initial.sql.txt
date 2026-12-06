@@ -1,5 +1,5 @@
 -- =============================================================================
--- Memora initial schema
+-- Vexel initial schema
 -- Migration: 20260301000000_memora_initial.sql
 --
 -- NOTE ON FILE NAME: the editing environment only permits .py/.md/.css/.txt
@@ -20,7 +20,7 @@
 --   * All direct table privileges are REVOKED from `public`, `anon` and
 --     `authenticated`, so the PostgREST/browser path cannot reach these
 --     tables with the publishable (anon) key.
---   * Only `service_role` (used exclusively by the Memora server process,
+--   * Only `service_role` (used exclusively by the Vexel server process,
 --     never shipped to a browser) is granted SELECT/INSERT/UPDATE/DELETE.
 --     `service_role` bypasses RLS by design in Supabase.
 --
@@ -55,7 +55,7 @@ end;
 $$;
 
 comment on function public.memora_set_updated_at() is
-  'Memora: trigger helper that stamps updated_at. Not callable by anon/authenticated.';
+  'Vexel: trigger helper that stamps updated_at. Not callable by anon/authenticated.';
 
 revoke all on function public.memora_set_updated_at() from public, anon, authenticated;
 grant execute on function public.memora_set_updated_at() to service_role;
@@ -81,7 +81,7 @@ create table if not exists public.profiles (
 );
 
 comment on table public.profiles is
-  'Memora: optional owner profiles. Server-only access via service_role; RLS enabled with no anon/authenticated policies. auth_user_id is optional so anonymous demo usage needs no auth.users row. Never stores BYOK provider keys.';
+  'Vexel: optional owner profiles. Server-only access via service_role; RLS enabled with no anon/authenticated policies. auth_user_id is optional so anonymous demo usage needs no auth.users row. Never stores BYOK provider keys.';
 comment on column public.profiles.auth_user_id is
   'Optional link to auth.users. NULL for anonymous/local profiles; set to NULL if the auth user is deleted.';
 comment on column public.profiles.metadata is
@@ -117,7 +117,7 @@ create table if not exists public.sessions (
 );
 
 comment on table public.sessions is
-  'Memora: context-management sessions. Server-only access via service_role. Anonymous demo sessions have profile_id NULL. The raw session token is never stored; only token_hash.';
+  'Vexel: context-management sessions. Server-only access via service_role. Anonymous demo sessions have profile_id NULL. The raw session token is never stored; only token_hash.';
 comment on column public.sessions.profile_id is
   'Optional owner. NULL for anonymous demo sessions.';
 comment on column public.sessions.label is
@@ -161,7 +161,7 @@ create table if not exists public.session_events (
 );
 
 comment on table public.session_events is
-  'Memora: reversible optimization event log per session. Server-only access via service_role. payload stores sanitized context only (redacted/truncated content, hashed item IDs, decision, reason, token counts) sufficient to explain or revert a decision; never raw prompts, provider answers, BYOK keys or session tokens.';
+  'Vexel: reversible optimization event log per session. Server-only access via service_role. payload stores sanitized context only (redacted/truncated content, hashed item IDs, decision, reason, token counts) sufficient to explain or revert a decision; never raw prompts, provider answers, BYOK keys or session tokens.';
 comment on column public.session_events.event_type is
   'Event kind, e.g. decision.compress, decision.drop, reacquisition, revert.';
 comment on column public.session_events.reversible is
@@ -197,7 +197,7 @@ create table if not exists public.session_metrics (
 );
 
 comment on table public.session_metrics is
-  'Memora: numeric execution metrics per session step. Server-only access via service_role. Token counts labelled as local estimates vs provider-reported usage must be kept distinct inside metrics.';
+  'Vexel: numeric execution metrics per session step. Server-only access via service_role. Token counts labelled as local estimates vs provider-reported usage must be kept distinct inside metrics.';
 comment on column public.session_metrics.metrics is
   'JSON object of numeric/categorical measurements (e.g. before_tokens, after_tokens, provider_input_tokens, latency_ms, provider_status). No secrets or raw content.';
 
@@ -208,7 +208,7 @@ create index if not exists session_metrics_session_step_idx
 
 -- -----------------------------------------------------------------------------
 -- benchmark_runs
--- One benchmark execution (baseline vs Memora over N repeats).
+-- One benchmark execution (baseline vs Vexel over N repeats).
 -- -----------------------------------------------------------------------------
 create table if not exists public.benchmark_runs (
   id            uuid primary key default gen_random_uuid(),
@@ -235,7 +235,7 @@ create table if not exists public.benchmark_runs (
 );
 
 comment on table public.benchmark_runs is
-  'Memora: benchmark run header. Server-only access via service_role. config records non-secret parameters (repeats, whether an LLM probe was attempted); BYOK keys used for probes are never stored.';
+  'Vexel: benchmark run header. Server-only access via service_role. config records non-secret parameters (repeats, whether an LLM probe was attempted); BYOK keys used for probes are never stored.';
 comment on column public.benchmark_runs.summary is
   'Aggregated, execution-derived results (token/latency/reacquisition comparisons). Only written from measured task results.';
 
@@ -269,7 +269,7 @@ create table if not exists public.benchmark_tasks (
 );
 
 comment on table public.benchmark_tasks is
-  'Memora: individual benchmark measurements linked to benchmark_runs (cascade delete). Server-only access via service_role.';
+  'Vexel: individual benchmark measurements linked to benchmark_runs (cascade delete). Server-only access via service_role.';
 comment on column public.benchmark_tasks.task_key is
   'Fixture task identifier, e.g. null-config-crash.';
 comment on column public.benchmark_tasks.metrics is
@@ -291,7 +291,7 @@ alter table public.benchmark_tasks enable row level security;
 -- -----------------------------------------------------------------------------
 -- Privileges: revoke direct client access, grant server-only CRUD.
 -- Supabase's default privileges grant anon/authenticated access to new public
--- tables; these revokes remove that for Memora tables explicitly.
+-- tables; these revokes remove that for Vexel tables explicitly.
 -- -----------------------------------------------------------------------------
 revoke all on table
   public.profiles,

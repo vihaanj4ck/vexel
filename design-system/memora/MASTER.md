@@ -6,7 +6,7 @@
 
 ---
 
-**Project:** Memora
+**Project:** Vexel
 **Generated:** 2026-10-03 09:37:40
 **Category:** Developer Tool / IDE
 

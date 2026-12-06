@@ -27,7 +27,7 @@ def index() -> rx.Component:
                         class_name="max-w-3xl text-5xl font-semibold leading-[1.1] tracking-tight text-[#eaf5f1] md:text-7xl",
                     ),
                     rx.el.p(
-                        "Memora is a safety-first context management experiment for long-running agent workflows. It preserves critical context, removes verified repetition and makes every decision inspectable.",
+                        "Vexel is a safety-first context management experiment for long-running agent workflows. It preserves critical context, removes verified repetition and makes every decision inspectable.",
                         class_name="mt-7 max-w-2xl text-base leading-8 text-[#a8b9bd] md:text-lg",
                     ),
                     rx.el.div(
@@ -138,7 +138,7 @@ def index() -> rx.Component:
                     ),
                     panel(
                         "03 / Measure",
-                        "Execute baseline and Memora through the same local agent, tracking prompt tokens and reacquisitions step by step.",
+                        "Execute baseline and Vexel through the same local agent, tracking prompt tokens and reacquisitions step by step.",
                         "activity",
                     ),
                     class_name="grid gap-4 md:grid-cols-3",
@@ -150,7 +150,7 @@ def index() -> rx.Component:
                     section_title(
                         "VALUE / WITH CAVEATS",
                         "A smaller prompt is only part of the story.",
-                        "Memora exposes what the optimizer did, how much context was sent and whether lost information had to be reacquired. Non-savings stay visible.",
+                        "Vexel exposes what the optimizer did, how much context was sent and whether lost information had to be reacquired. Non-savings stay visible.",
                     ),
                     rx.el.a(
                         "Inspect real benchmark runs",
@@ -208,13 +208,13 @@ def architecture() -> rx.Component:
             page_intro(
                 "SYSTEM DESIGN / 01",
                 "A pipeline that can say no.",
-                "Memora makes conservative context decisions and measures the consequences. The analyzer is optional, never a prerequisite for the deterministic path.",
+                "Vexel makes conservative context decisions and measures the consequences. The analyzer is optional, never a prerequisite for the deterministic path.",
             ),
             rx.el.section(
                 section_title(
                     "EXECUTION FLOW",
                     "From observations to an auditable run.",
-                    "The baseline and Memora variants see the same debugging task. Local runs use ten deterministic steps; controlled Gemini runs use a selectable number of provider-backed steps.",
+                    "The baseline and Vexel variants see the same debugging task. Local runs use ten deterministic steps; controlled Gemini runs use a selectable number of provider-backed steps.",
                 ),
                 rx.el.div(
                     panel(
@@ -424,7 +424,7 @@ def demo_llm_results() -> rx.Component:
             metric(
                 "NET TOKENS SAVED",
                 DemoState.net_saved,
-                "Baseline total minus Memora total; negative means more tokens",
+                "Baseline total minus Vexel total; negative means more tokens",
             ),
             metric(
                 "ROI STATUS",
@@ -487,7 +487,7 @@ def demo_llm_results() -> rx.Component:
             DemoState.savings_warning,
             status_note(
                 "No net token savings.",
-                "Memora's actual total, including analyzer overhead, is not below baseline.",
+                "Vexel's actual total, including analyzer overhead, is not below baseline.",
             ),
             rx.el.div(),
         ),
@@ -574,7 +574,7 @@ def demo_results() -> rx.Component:
             metric(
                 "NON-KEEP DECISIONS",
                 DemoState.decision_count,
-                "Memora decisions recorded",
+                "Vexel decisions recorded",
             ),
             metric(
                 "PROVIDER STATUS",
@@ -680,7 +680,7 @@ def demo() -> rx.Component:
             page_intro(
                 "INTERACTIVE / 02",
                 "Watch context decisions happen.",
-                "Compare baseline and Memora on the same debugging task. Choose a ten-step local simulation or a controlled real Gemini comparison; measurements are computed on demand.",
+                "Compare baseline and Vexel on the same debugging task. Choose a ten-step local simulation or a controlled real Gemini comparison; measurements are computed on demand.",
             ),
             rx.el.div(
                 rx.el.div(
@@ -928,7 +928,7 @@ def session() -> rx.Component:
             page_intro(
                 "BRING YOUR OWN KEY / 03",
                 "A real request. Your context.",
-                "Submit a task to Gemini through Memora's server-side provider and optimizer. A key is passed only as a transient form event argument, never kept in Reflex state.",
+                "Submit a task to Gemini through Vexel's server-side provider and optimizer. A key is passed only as a transient form event argument, never kept in Reflex state.",
             ),
             rx.el.div(
                 rx.el.form(
@@ -1370,8 +1370,8 @@ app = rx.App(
         ),
     ],
 )
-app.add_page(index, route="/", title="Memora | Context you can inspect")
-app.add_page(architecture, route="/architecture", title="Architecture | Memora")
-app.add_page(demo, route="/demo", title="Live demo | Memora")
-app.add_page(session, route="/session", title="BYOK session | Memora")
-app.add_page(benchmarks, route="/benchmarks", title="Benchmarks | Memora")
+app.add_page(index, route="/", title="Vexel | Context you can inspect")
+app.add_page(architecture, route="/architecture", title="Architecture | Vexel")
+app.add_page(demo, route="/demo", title="Live demo | Vexel")
+app.add_page(session, route="/session", title="BYOK session | Vexel")
+app.add_page(benchmarks, route="/benchmarks", title="Benchmarks | Vexel")

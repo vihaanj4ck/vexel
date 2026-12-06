@@ -78,7 +78,7 @@ class TurnTelemetry:
 
     @property
     def prompt_truncation_suspected(self) -> bool:
-        """Provider read far fewer prompt tokens than Memora sent (Ollama num_ctx overflow)."""
+        """Provider read far fewer prompt tokens than Vexel sent (Ollama num_ctx overflow)."""
         sent = self.prompt_tokens_sent
         read = self.main_input_tokens
         return read is not None and sent >= 1000 and read < 0.75 * sent

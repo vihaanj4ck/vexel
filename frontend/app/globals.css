@@ -1,25 +1,25 @@
 @import "tailwindcss";
 
 :root {
-  --memora-canvas: #050b09;
-  --memora-ink: #e6f2ec;
+  --memora-canvas: #090a0f;
+  --memora-ink: #e8eaf0;
 }
 
 @theme inline {
   --color-background: var(--memora-canvas);
   --color-foreground: var(--memora-ink);
-  --color-canvas: #050b09;
-  --color-surface: #0a1512;
-  --color-surface-2: #0f1d19;
+  --color-canvas: #090a0f;
+  --color-surface: #0c0e15;
+  --color-surface-2: #12151e;
   --color-line: rgb(255 255 255 / 0.08);
   --color-line-strong: rgb(255 255 255 / 0.14);
-  --color-ink: #e6f2ec;
-  --color-muted: #9bb0a8;
-  --color-subtle: #7d928b;
-  --color-primary: #22c55e;
-  --color-secondary: #14b8a6;
+  --color-ink: #e8eaf0;
+  --color-muted: #9aa1b2;
+  --color-subtle: #7b8294;
+  --color-primary: #f59e0b;
+  --color-secondary: #22d3ee;
   --color-warn: #f59e0b;
-  --color-danger: #f87171;
+  --color-danger: #ef4444;
   --font-sans: var(--font-ibm-plex-sans);
   --font-mono: var(--font-jetbrains-mono);
 }
@@ -55,5 +55,15 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+@keyframes vx-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgb(245 158 11 / 0);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgb(245 158 11 / 0.22);
   }
 }

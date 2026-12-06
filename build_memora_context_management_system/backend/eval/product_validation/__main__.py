@@ -25,7 +25,7 @@ from build_memora_context_management_system.backend.eval.product_validation.harn
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Memora hybrid product validation")
+    parser = argparse.ArgumentParser(description="Vexel hybrid product validation")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
         "--resume",

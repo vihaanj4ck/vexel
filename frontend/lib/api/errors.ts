@@ -20,7 +20,7 @@ export class MemoraApiError extends Error {
   }
 }
 
-/** Read Memora FastAPI `{ error: { code, message } }` responses. */
+/** Read Vexel FastAPI `{ error: { code, message } }` responses. */
 export function errorFromResponseBody(
   body: unknown,
   status: number,

@@ -93,8 +93,8 @@ export function DemoExperience() {
         <ChatShell
           messages={chat.messages}
           busy={chat.busy}
-          busyHint="Running baseline and Memora requests on the local model"
-          header={<ChatHeader title="MEMORA DEMO" provider={provider} model={model} />}
+          busyHint="Running baseline and Vexel requests on the local model"
+          header={<ChatHeader title="VEXEL DEMO" provider={provider} model={model} />}
           onSend={(text) => void chat.send(text, OPTIONS)}
         />
       }

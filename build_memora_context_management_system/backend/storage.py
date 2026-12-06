@@ -178,18 +178,18 @@ class SessionStore:
         self.client = None
         # In-process bounds. Supabase is the durable store: a persisted session
         # evicted from memory is reloaded on its next authenticated access.
-        self.max_sessions = env_int("MEMORA_MAX_SESSIONS", 500, 1, 100_000)
+        self.max_sessions = env_int("VEXEL_MAX_SESSIONS", 500, 1, 100_000)
         self.session_ttl = env_int(
-            "MEMORA_SESSION_TTL_SECONDS", 21_600, 60, 30 * 86_400
+            "VEXEL_SESSION_TTL_SECONDS", 21_600, 60, 30 * 86_400
         )
         self.max_events = env_int(
-            "MEMORA_MAX_EVENTS_PER_SESSION", 5_000, 100, 100_000
+            "VEXEL_MAX_EVENTS_PER_SESSION", 5_000, 100, 100_000
         )
         self.max_metrics = env_int(
-            "MEMORA_MAX_METRICS_PER_SESSION", 1_000, 50, 100_000
+            "VEXEL_MAX_METRICS_PER_SESSION", 1_000, 50, 100_000
         )
         self.retry_seconds = env_int(
-            "MEMORA_PERSISTENCE_RETRY_SECONDS", 60, 1, 3_600
+            "VEXEL_PERSISTENCE_RETRY_SECONDS", 60, 1, 3_600
         )
         self._failed_at = 0.0
 

@@ -35,7 +35,7 @@ const FAILURE_COPY: Record<string, { title: string; detail: string }> = {
   timeout: {
     title: "Main LLM timed out",
     detail:
-      "The provider did not answer within Memora's timeout. Try again or use a shorter prompt.",
+      "The provider did not answer within Vexel's timeout. Try again or use a shorter prompt.",
   },
   invalid_request: {
     title: "Provider rejected the request",
@@ -103,7 +103,7 @@ export function formatRequestError(error: unknown): AssistantDisplay {
   }
   return {
     kind: "provider_failure",
-    title: "Cannot reach the Memora API",
+    title: "Cannot reach the Vexel API",
     detail: "Start the FastAPI backend on 127.0.0.1:8000, then try again.",
     status: "network_error",
   };

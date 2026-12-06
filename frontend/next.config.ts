@@ -2,12 +2,14 @@ import type { NextConfig } from "next";
 
 const dev = process.env.NODE_ENV !== "production";
 const apiOrigin = new URL(
-  process.env.NEXT_PUBLIC_MEMORA_API_URL ?? "http://127.0.0.1:8000",
+  process.env.NEXT_PUBLIC_VEXEL_API_URL ??
+    process.env.NEXT_PUBLIC_MEMORA_API_URL ??
+    "http://127.0.0.1:8000",
 ).origin;
 
 // Next injects inline bootstrap scripts, so without per-request nonces the
 // script policy needs 'unsafe-inline'. Everything else is locked to 'self' plus
-// the Memora API origin. Dev additionally needs eval + websocket for HMR.
+// the Vexel API origin. Dev additionally needs eval + websocket for HMR.
 const csp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""}`,

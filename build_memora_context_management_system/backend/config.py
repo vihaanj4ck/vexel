@@ -7,6 +7,10 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
+from build_memora_context_management_system.backend.provider_catalog import (
+    CHAT_PROVIDERS,
+)
+
 
 def load_local_env(path: Path | None = None) -> bool:
     """Load repository-root .env. Existing process variables stay in place."""
@@ -46,14 +50,22 @@ _ENV_CREDENTIALS = (
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+def env_get(name: str, default: str | None = None) -> str | None:
+    """Read an env var; ``VEXEL_*`` names fall back to legacy ``MEMORA_*``."""
+    value = os.getenv(name)
+    if value is None and name.startswith("VEXEL_"):
+        value = os.getenv("MEMORA_" + name[len("VEXEL_"):])
+    return default if value is None else value
+
+
 _ENVIRONMENTS = ("development", "production")
 
 
 def app_environment() -> str:
-    """MEMORA_ENV: "development" (default) or "production". Typos fail fast."""
-    value = (os.getenv("MEMORA_ENV") or "development").strip().lower()
+    """VEXEL_ENV: "development" (default) or "production". Typos fail fast."""
+    value = (env_get("VEXEL_ENV") or "development").strip().lower()
     if value not in _ENVIRONMENTS:
-        raise ValueError("MEMORA_ENV must be development or production")
+        raise ValueError("VEXEL_ENV must be development or production")
     return value
 
 
@@ -62,7 +74,7 @@ def is_production() -> bool:
 
 
 def env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
+    raw = env_get(name)
     if raw is None or not raw.strip():
         return default
     value = raw.strip().lower()
@@ -74,7 +86,7 @@ def env_bool(name: str, default: bool) -> bool:
 
 
 def env_int(name: str, default: int, minimum: int, maximum: int) -> int:
-    raw = os.getenv(name)
+    raw = env_get(name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -156,7 +168,7 @@ def _redact_argument(value: object) -> object:
         return [_redact_argument(item) for item in value]
     if isinstance(value, (int, float, bool)) or value is None:
         return value
-    return _redact_text(value)
+    return _redact_text(str(value))
 
 
 class _CredentialFilter(logging.Filter):
@@ -252,7 +264,7 @@ class Settings:
     main_model: str = field(default_factory=_active_main_model)
     analyzer_model: str = field(
         default_factory=lambda: (
-            os.getenv("MEMORA_ANALYZER_MODEL") or "gemini-3.5-flash-lite"
+            env_get("VEXEL_ANALYZER_MODEL") or "gemini-3.5-flash-lite"
         )
     )
     ollama_model: str = field(default_factory=_ollama_model_name)
@@ -261,25 +273,25 @@ class Settings:
     gemini_main_model: str = field(default_factory=_gemini_main_model_name)
     timeout_ms: int = field(
         default_factory=lambda: max(
-            10000, min(120000, int(os.getenv("MEMORA_TIMEOUT_MS", "45000")))
+            10000, min(120000, int(env_get("VEXEL_TIMEOUT_MS", "45000")))
         )
     )
     gemini_max_attempts: int = field(
         default_factory=lambda: min(
-            3, max(1, int(os.getenv("MEMORA_GEMINI_MAX_ATTEMPTS", "2")))
+            3, max(1, int(env_get("VEXEL_GEMINI_MAX_ATTEMPTS", "2")))
         )
     )
     roi_min_savings: int = max(
-        0, int(os.getenv("MEMORA_ROI_MIN_SAVINGS", "80"))
+        0, int(env_get("VEXEL_ROI_MIN_SAVINGS", "80"))
     )
     roi_min_ratio: float = max(
-        0.0, float(os.getenv("MEMORA_ROI_MIN_RATIO", "2.0"))
+        0.0, float(env_get("VEXEL_ROI_MIN_RATIO", "2.0"))
     )
     analyzer_estimated_tokens: int = max(
-        1, int(os.getenv("MEMORA_ANALYZER_ESTIMATED_TOKENS", "250"))
+        1, int(env_get("VEXEL_ANALYZER_ESTIMATED_TOKENS", "250"))
     )
     max_analyzer_calls: int = min(
-        5, max(0, int(os.getenv("MEMORA_MAX_ANALYZER_CALLS", "5")))
+        5, max(0, int(env_get("VEXEL_MAX_ANALYZER_CALLS", "5")))
     )
     main_input_price_per_million: float | None = None
     main_output_price_per_million: float | None = None
@@ -296,7 +308,7 @@ class Settings:
             max(1, min(3, self.gemini_max_attempts)),
         )
         provider = self.main_provider.strip().lower()
-        if provider not in {"ollama", "gemini"}:
+        if provider not in CHAT_PROVIDERS:
             raise ValueError("MAIN_LLM_PROVIDER must be ollama or gemini")
         main = self.main_model.strip()
         analyzer = self.analyzer_model.strip().lower()
@@ -349,9 +361,9 @@ def settings() -> Settings:
             "MAIN_LLM_OUTPUT_PRICE_PER_MILLION"
         ),
         analyzer_input_price_per_million=price(
-            "MEMORA_ANALYZER_INPUT_PRICE_PER_MILLION"
+            "VEXEL_ANALYZER_INPUT_PRICE_PER_MILLION"
         ),
         analyzer_output_price_per_million=price(
-            "MEMORA_ANALYZER_OUTPUT_PRICE_PER_MILLION"
+            "VEXEL_ANALYZER_OUTPUT_PRICE_PER_MILLION"
         ),
     )

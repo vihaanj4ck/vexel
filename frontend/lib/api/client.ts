@@ -1,5 +1,6 @@
 import { apiBaseUrl } from "./config";
 import { errorFromResponseBody } from "./errors";
+import type { ProviderId } from "@/lib/providerDetect";
 import type { ChatCompletionResponse, SessionCreated } from "./types";
 
 async function parseJson<T>(response: Response): Promise<T> {
@@ -29,7 +30,7 @@ export async function sendChat(payload: {
     kind?: string;
     step?: number;
   }[];
-  provider?: "ollama" | "gemini";
+  provider?: ProviderId;
   main_model?: string;
   api_key?: string;
   comparison_enabled?: boolean;
@@ -42,6 +43,36 @@ export async function sendChat(payload: {
       "X-Session-Token": session_token,
     },
     body: JSON.stringify(body),
+  });
+  return parseJson(response);
+}
+
+export type ProviderProbe = {
+  provider: string;
+  label: string;
+  /** true: verified, false: rejected by the provider, null: could not verify. */
+  valid: boolean | null;
+  default_model: string | null;
+  models: string[];
+  source: "live" | "curated";
+  candidates: { provider: string; label: string }[];
+  message: string | null;
+};
+
+export async function probeProviderKey(
+  apiKey: string,
+  providerOverride?: string | null,
+  signal?: AbortSignal,
+): Promise<ProviderProbe> {
+  const response = await fetch(`${apiBaseUrl()}/v1/providers/detect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      api_key: apiKey,
+      ...(providerOverride ? { provider_override: providerOverride } : {}),
+    }),
+    cache: "no-store",
+    signal,
   });
   return parseJson(response);
 }

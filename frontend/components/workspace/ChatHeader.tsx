@@ -1,6 +1,9 @@
 export function providerLabel(provider: string | undefined | null): string {
   if (provider === "ollama") return "Local Ollama";
   if (provider === "gemini") return "Gemini";
+  if (provider === "openai") return "OpenAI";
+  if (provider === "anthropic") return "Anthropic";
+  if (provider === "groq") return "Groq";
   return provider || "—";
 }
 

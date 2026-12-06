@@ -5,7 +5,7 @@ Runs a LABELLED SYNTHETIC 110-turn coding conversation through the real engine
 and compares four arms:
 
   A  raw conversation        (A_full: unbounded, A_win: the app's 80-item window)
-  B  current Memora optimizer (A_win -> KEEP/DROP/COMPRESS, no analyzer)
+  B  current Vexel optimizer (A_win -> KEEP/DROP/COMPRESS, no analyzer)
   C  progress memory only    (last 12 items + retrieved memory)
   D  hybrid                  (B + retrieved memory)
 

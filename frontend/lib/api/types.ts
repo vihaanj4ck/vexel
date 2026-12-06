@@ -7,7 +7,7 @@ export type PromptSavingsTelemetry = {
   cumulative_input_tokens_saved?: number | null;
   output_tokens_baseline?: number | null;
   output_tokens_memora?: number | null;
-  /** Provider baseline vs Memora total tokens (comparison mode). */
+  /** Provider baseline vs Vexel total tokens (comparison mode). */
   saved_tokens?: number | null;
   savings_percent?: number | null;
   cumulative_saved_tokens?: number | null;
