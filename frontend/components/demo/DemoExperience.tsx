@@ -2,19 +2,19 @@
 
 import { useState } from "react";
 import { useHealth } from "@/lib/api/health";
-import { useMemoraChat } from "@/lib/chat/useMemoraChat";
+import { useVexelChat } from "@/lib/chat/useVexelChat";
 import { DEMO_STEPS, DEMO_SYSTEM_ITEMS } from "@/lib/demo/narrative";
 import { WorkspaceLayout } from "@/components/workspace/WorkspaceLayout";
 import { ChatHeader, providerLabel } from "@/components/workspace/ChatHeader";
 import { ChatShell } from "@/components/chat/ChatShell";
-import { MemoraInsightsColumn } from "@/components/memora/MemoraInsightsColumn";
+import { VexelInsightsColumn } from "@/components/vexel/VexelInsightsColumn";
 import { LivePrunePanel } from "@/components/demo/LivePrunePanel";
 
 const OPTIONS = { comparison_enabled: true } as const;
 
 export function DemoExperience() {
   const { health, state } = useHealth();
-  const chat = useMemoraChat({ sessionLabel: "Demo", systemItems: DEMO_SYSTEM_ITEMS });
+  const chat = useVexelChat({ sessionLabel: "Demo", systemItems: DEMO_SYSTEM_ITEMS });
   const [stepsDone, setStepsDone] = useState(0);
 
   const provider = providerLabel(health?.main_provider ?? "ollama");
@@ -110,7 +110,7 @@ export function DemoExperience() {
           <div className="px-3 pt-3">
             <LivePrunePanel items={liveItems} />
           </div>
-          <MemoraInsightsColumn
+          <VexelInsightsColumn
             savings={chat.savings}
             comparisonEnabled={chat.lastComparison ?? true}
             decisions={chat.decisions}

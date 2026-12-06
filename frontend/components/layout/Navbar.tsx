@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { MemoraLogo } from "@/components/brand/MemoraLogo";
+import { VexelLogo } from "@/components/brand/VexelLogo";
 
 const SECTIONS = [
   { hash: "how-it-works", label: "How it works" },
@@ -12,7 +12,7 @@ const SECTIONS = [
 export function Brand() {
   return (
     <Link href="/" className="flex shrink-0 items-center gap-2 text-ink" aria-label="Vexel home">
-      <MemoraLogo className="text-primary" />
+      <VexelLogo className="text-primary" />
       <span className="font-mono text-[13px] font-semibold tracking-[0.18em]">VEXEL</span>
     </Link>
   );

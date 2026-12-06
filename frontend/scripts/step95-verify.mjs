@@ -10,7 +10,7 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
+const BASE = process.env.VEXEL_FRONTEND_URL || "http://localhost:3000";
 const which = process.argv[2] || "all";
 const outDir = "frontend/scripts/screens/flow";
 fs.mkdirSync(outDir, { recursive: true });

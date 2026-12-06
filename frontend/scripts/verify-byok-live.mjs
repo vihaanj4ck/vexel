@@ -8,7 +8,7 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://127.0.0.1:3001";
+const BASE = process.env.VEXEL_FRONTEND_URL || "http://127.0.0.1:3001";
 
 const report = {
   pageLoaded: false,

@@ -5,8 +5,8 @@ import { livePrune, type LivePruneResponse } from "@/lib/api/client";
 import { apiBaseUrl } from "@/lib/api/config";
 import type { ContextItemInput } from "@/lib/api/types";
 import { BorderGlow } from "@/components/effects/BorderGlow";
-import { fmtPct, fmtTokens } from "@/components/memora/format";
-import { PanelHeading } from "@/components/memora/PanelHeading";
+import { fmtPct, fmtTokens } from "@/components/vexel/format";
+import { PanelHeading } from "@/components/vexel/PanelHeading";
 
 type Measured = LivePruneResponse & { roundTripMs: number };
 

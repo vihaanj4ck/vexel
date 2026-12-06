@@ -6,7 +6,7 @@ export type PromptSavingsTelemetry = {
   input_reduction_pct?: number | null;
   cumulative_input_tokens_saved?: number | null;
   output_tokens_baseline?: number | null;
-  output_tokens_memora?: number | null;
+  output_tokens_vexel?: number | null;
   /** Provider baseline vs Vexel total tokens (comparison mode). */
   saved_tokens?: number | null;
   savings_percent?: number | null;
@@ -16,11 +16,11 @@ export type PromptSavingsTelemetry = {
   estimated_after_tokens?: number | null;
   estimated_context_reduction?: number | null;
   baseline_output_tokens?: number | null;
-  memora_output_tokens?: number | null;
+  vexel_output_tokens?: number | null;
   baseline_input_tokens?: number | null;
   baseline_total_tokens?: number | null;
-  memora_input_tokens?: number | null;
-  memora_total_tokens?: number | null;
+  vexel_input_tokens?: number | null;
+  vexel_total_tokens?: number | null;
   provider_comparison?: {
     enabled?: boolean;
     provider_usage_available?: boolean;
@@ -29,7 +29,7 @@ export type PromptSavingsTelemetry = {
       output_tokens?: number | null;
       total_tokens?: number | null;
     };
-    memora?: {
+    vexel?: {
       input_tokens?: number | null;
       output_tokens?: number | null;
       total_tokens?: number | null;
@@ -61,7 +61,7 @@ export type ContextItemInput = {
   step?: number;
 };
 
-export type MemoraDecision = {
+export type VexelDecision = {
   id: string;
   action: "KEEP" | "COMPRESS" | "DROP";
   reason: string;
@@ -79,13 +79,13 @@ export type ChatCompletionResponse = {
   comparison?: {
     enabled: boolean;
     baseline_status: string;
-    memora_status: string;
+    vexel_status: string;
   };
   prompt_savings: PromptSavingsTelemetry;
   optimization: {
     before_tokens: number;
     after_tokens: number;
-    decisions: MemoraDecision[];
+    decisions: VexelDecision[];
   };
   usage?: {
     main_total_tokens?: number | null;

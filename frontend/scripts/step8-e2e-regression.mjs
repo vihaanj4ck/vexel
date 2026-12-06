@@ -8,8 +8,8 @@ import fs from "fs";
 const EDGE =
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const BASE = (process.env.VEXEL_FRONTEND_URL || process.env.MEMORA_FRONTEND_URL) || "http://localhost:3000";
-const API = (process.env.VEXEL_API_URL || process.env.MEMORA_API_URL) || "http://127.0.0.1:8000";
+const BASE = process.env.VEXEL_FRONTEND_URL || "http://localhost:3000";
+const API = process.env.VEXEL_API_URL || "http://127.0.0.1:8000";
 /** Fail fast on stale UI selectors instead of waiting 420s on network. */
 const CLICK_TIMEOUT = 15000;
 
@@ -237,9 +237,9 @@ report.comparison = {
     output: ps2?.analyzer_output_tokens,
     status: ps2?.analyzer_usage_status,
   },
-  memora_main_only:
-    ps2?.provider_comparison?.memora?.input_tokens != null
-      ? "check totals exclude analyzer in provider_comparison.memora"
+  vexel_main_only:
+    ps2?.provider_comparison?.vexel?.input_tokens != null
+      ? "check totals exclude analyzer in provider_comparison.vexel"
       : null,
 };
 

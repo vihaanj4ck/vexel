@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const dev = process.env.NODE_ENV !== "production";
 const apiOrigin = new URL(
   process.env.NEXT_PUBLIC_VEXEL_API_URL ??
-    process.env.NEXT_PUBLIC_MEMORA_API_URL ??
+    process.env.NEXT_PUBLIC_VEXEL_API_URL ??
     "http://127.0.0.1:8000",
 ).origin;
 

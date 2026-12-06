@@ -1,6 +1,6 @@
 """Pure deterministic pruning logic — Python standard library only.
 
-Ported from build_memora_context_management_system/backend/optimizer.py without
+Ported from backend/optimizer.py without
 FastAPI, Pydantic, tiktoken, or any third-party import.
 """
 

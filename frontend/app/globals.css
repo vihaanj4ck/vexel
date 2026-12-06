@@ -1,13 +1,13 @@
 @import "tailwindcss";
 
 :root {
-  --memora-canvas: #090a0f;
-  --memora-ink: #e8eaf0;
+  --vexel-canvas: #090a0f;
+  --vexel-ink: #e8eaf0;
 }
 
 @theme inline {
-  --color-background: var(--memora-canvas);
-  --color-foreground: var(--memora-ink);
+  --color-background: var(--vexel-canvas);
+  --color-foreground: var(--vexel-ink);
   --color-canvas: #090a0f;
   --color-surface: #0c0e15;
   --color-surface-2: #12151e;
@@ -30,8 +30,8 @@ html {
 }
 
 body {
-  background-color: var(--memora-canvas);
-  color: var(--memora-ink);
+  background-color: var(--vexel-canvas);
+  color: var(--vexel-ink);
   font-family: var(--font-ibm-plex-sans), system-ui, sans-serif;
   min-height: 100dvh;
 }

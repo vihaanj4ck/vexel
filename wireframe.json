@@ -1,6 +1,6 @@
 {
   "version": 4,
-  "app_title": "Memora Plan",
+  "app_title": "Vexel Plan",
   "nav": {
     "placement": "none",
     "items": []
@@ -19,7 +19,7 @@
           "id": "landing-nav",
           "type": "nav",
           "label": "Top navigation",
-          "hint": "Memora brand; Demo, Session, Benchmarks, Architecture links",
+          "hint": "Vexel brand; Demo, Session, Benchmarks, Architecture links",
           "x": 0,
           "y": 0,
           "w": 12,
@@ -79,7 +79,7 @@
           "id": "landing-evaluation",
           "type": "text",
           "label": "Evaluation methodology",
-          "hint": "Baseline vs Memora and realistic limitations",
+          "hint": "Baseline vs Vexel and realistic limitations",
           "x": 6,
           "y": 8,
           "w": 6,
@@ -193,7 +193,7 @@
           "id": "demo-controls",
           "type": "hero",
           "label": "Controlled demo controls",
-          "hint": "Run identical baseline and Memora debugging-agent task; loading and error state",
+          "hint": "Run identical baseline and Vexel debugging-agent task; loading and error state",
           "x": 0,
           "y": 1,
           "w": 12,
@@ -238,7 +238,7 @@
           "id": "demo-chart",
           "type": "chart_bar",
           "label": "Token comparison",
-          "hint": "Visible baseline and Memora token bars from backend execution",
+          "hint": "Visible baseline and Vexel token bars from backend execution",
           "x": 0,
           "y": 8,
           "w": 7,
@@ -396,7 +396,7 @@
         {
           "id": "bench-chart",
           "type": "chart_bar",
-          "label": "Baseline versus Memora",
+          "label": "Baseline versus Vexel",
           "hint": "Visible token and cost comparison bars across real run results",
           "x": 0,
           "y": 3,

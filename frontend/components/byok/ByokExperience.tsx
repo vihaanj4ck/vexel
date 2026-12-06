@@ -4,11 +4,11 @@ import { useEffect, useState } from "react";
 import { probeProviderKey, type ProviderProbe } from "@/lib/api/client";
 import { useHealth } from "@/lib/api/health";
 import { detectProvider, isKeyed } from "@/lib/providerDetect";
-import { useMemoraChat } from "@/lib/chat/useMemoraChat";
+import { useVexelChat } from "@/lib/chat/useVexelChat";
 import { WorkspaceLayout } from "@/components/workspace/WorkspaceLayout";
 import { ChatHeader, providerLabel } from "@/components/workspace/ChatHeader";
 import { ChatShell } from "@/components/chat/ChatShell";
-import { MemoraInsightsColumn } from "@/components/memora/MemoraInsightsColumn";
+import { VexelInsightsColumn } from "@/components/vexel/VexelInsightsColumn";
 
 const fieldClass =
   "h-9 rounded-md border border-line-strong bg-canvas/70 px-2.5 text-[13px] text-ink placeholder:text-subtle focus:border-primary/50 focus:outline-none";
@@ -17,7 +17,7 @@ type Probe = { key: string; result: ProviderProbe };
 
 export function ByokExperience() {
   const { state } = useHealth();
-  const chat = useMemoraChat({ sessionLabel: "BYOK" });
+  const chat = useVexelChat({ sessionLabel: "BYOK" });
   const [model, setModel] = useState(detectProvider("").defaultModel ?? "");
   const [apiKey, setApiKey] = useState("");
   const [probe, setProbe] = useState<Probe | null>(null);
@@ -108,7 +108,7 @@ export function ByokExperience() {
         <span className="text-[11px] text-subtle">
           Used for one request, never logged or stored.{" "}
           <a
-            href="https://github.com/vihaanj4ck/vexel/blob/main/build_memora_context_management_system/backend/api.py"
+            href="https://github.com/vihaanj4ck/vexel/blob/main/backend/api.py"
             target="_blank"
             rel="noreferrer noopener"
             className="underline underline-offset-2 hover:text-ink"
@@ -239,7 +239,7 @@ export function ByokExperience() {
         />
       }
       insights={
-        <MemoraInsightsColumn
+        <VexelInsightsColumn
           savings={chat.savings}
           comparisonEnabled={chat.lastComparison ?? comparisonOn}
           decisions={chat.decisions}

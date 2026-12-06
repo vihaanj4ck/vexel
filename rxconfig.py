@@ -2,7 +2,7 @@ import reflex as rx
 import reflex_xy
 
 config = rx.Config(
-    app_name="build_memora_context_management_system",
+    app_name="vexel_app",
     plugins=[
         rx.plugins.SitemapPlugin(),
         rx.plugins.TailwindV4Plugin(),

@@ -1,4 +1,4 @@
-import { DecisionBadge } from "@/components/memora/DecisionStream";
+import { DecisionBadge } from "@/components/vexel/DecisionStream";
 
 type Row = {
   turn: string;

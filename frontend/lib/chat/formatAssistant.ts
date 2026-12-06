@@ -1,5 +1,5 @@
 import type { ChatCompletionResponse } from "@/lib/api/types";
-import { MemoraApiError } from "@/lib/api/errors";
+import { VexelApiError } from "@/lib/api/errors";
 
 export type AssistantDisplay =
   | { kind: "text"; content: string }
@@ -87,7 +87,7 @@ export function formatAssistantMessage(
 }
 
 export function formatRequestError(error: unknown): AssistantDisplay {
-  if (error instanceof MemoraApiError) {
+  if (error instanceof VexelApiError) {
     const title =
       error.provider === "ollama"
         ? error.code === "model_not_found"

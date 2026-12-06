@@ -24,8 +24,8 @@ export function normalizePromptSavings(
   const cumulativeInput = raw.cumulative_input_tokens_saved ?? null;
   const baselineOut =
     raw.output_tokens_baseline ?? raw.baseline_output_tokens ?? null;
-  const memoraOut =
-    raw.output_tokens_memora ?? raw.memora_output_tokens ?? null;
+  const vexelOut =
+    raw.output_tokens_vexel ?? raw.vexel_output_tokens ?? null;
   return {
     ...raw,
     input_tokens_original: original,
@@ -34,7 +34,7 @@ export function normalizePromptSavings(
     input_reduction_pct: reductionPct,
     cumulative_input_tokens_saved: cumulativeInput,
     output_tokens_baseline: baselineOut,
-    output_tokens_memora: memoraOut,
+    output_tokens_vexel: vexelOut,
   };
 }
 
@@ -60,8 +60,8 @@ export function formatSavingsSubLabel(
   const normalized = normalizePromptSavings(savings);
   const inputSaved = normalized?.input_tokens_saved ?? 0;
   const baseline = normalized?.output_tokens_baseline;
-  const memora = normalized?.output_tokens_memora;
+  const vexel = normalized?.output_tokens_vexel;
   const outputVar =
-    baseline != null && memora != null ? Math.abs(baseline - memora) : 0;
+    baseline != null && vexel != null ? Math.abs(baseline - vexel) : 0;
   return `Input Saved: ${inputSaved} tok | Output Var: ${outputVar} tok`;
 }
