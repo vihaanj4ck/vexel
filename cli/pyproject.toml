@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vexel-cli"
+version = "0.1.0"
+description = "Deterministic context pruning for LLM agent loops — zero API dependencies"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+vexel = "vexel_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
