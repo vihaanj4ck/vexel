@@ -293,6 +293,16 @@ class Settings:
     max_analyzer_calls: int = min(
         5, max(0, int(env_get("VEXEL_MAX_ANALYZER_CALLS", "5")))
     )
+    # Tail tokens per compaction epoch. 0 = triage the whole tail every turn
+    # (legacy behavior); >0 = only the part of the tail below the last epoch
+    # boundary is triaged, so earlier output stays byte-stable between epochs.
+    epoch_token_threshold: int = max(
+        0, int(env_get("VEXEL_EPOCH_TOKEN_THRESHOLD", "0"))
+    )
+    # Turns shorter than this are never collapsed by fuzzy (signature) dedup.
+    dedup_min_tokens: int = max(
+        0, int(env_get("VEXEL_DEDUP_MIN_TOKENS", "40"))
+    )
     main_input_price_per_million: float | None = None
     main_output_price_per_million: float | None = None
     analyzer_input_price_per_million: float | None = None

@@ -45,6 +45,14 @@ class Optimization(BaseModel):
     analyzer_diagnostic: dict[str, str | int | float | None] | None = None
     roi_eligible: bool = False
     roi_status: str = "not_evaluated"
+    # Cache-aware partitioning telemetry.
+    prefix_items: int = 0
+    # Every prefix item was kept with its (redacted) content unchanged.
+    prefix_preserved: bool = True
+    # Tail mutations are deterministic and confined to epoch boundaries, so a
+    # provider prefix cache over earlier output stays valid between epochs.
+    cache_safe: bool = False
+    epoch_pending_items: int = 0
     status: str
 
 

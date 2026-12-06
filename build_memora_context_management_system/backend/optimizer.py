@@ -89,14 +89,77 @@ def compress(text: str) -> str:
     return sentences[0][:400].strip() if sentences else clean[:400]
 
 
+_CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+_PY_FRAME = re.compile(r'File "([^"]+)", line (\d+)')
+_FILE_LINE = re.compile(r"([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)(?::(\d+))?")
+_EXCEPTION = re.compile(
+    r"\b((?:[A-Za-z_][\w.]*)?(?:Error|Exception|Exit|Interrupt|Fault))\b[:(]\s*([^\n]*)"
+)
+
+
+def structural_anchors(text: str) -> list[str]:
+    """Unmasked file:line frames, exception type+message and code-block bodies.
+
+    Digit masking in tool_signature would otherwise collapse two different
+    stack traces (or code blocks) that differ only in line numbers/values.
+    """
+    anchors: list[str] = []
+    for path, line in _PY_FRAME.findall(text):
+        anchors.append(f"{path}:{line}")
+    for path, line, col in _FILE_LINE.findall(text):
+        anchors.append(f"{path}:{line}:{col}" if col else f"{path}:{line}")
+    for kind, message in _EXCEPTION.findall(text):
+        anchors.append(f"{kind}:{' '.join(message.split())}")
+    for body in _CODE_BLOCK.findall(text):
+        anchors.append("code:" + " ".join(body.split()))
+    return list(dict.fromkeys(anchors))
+
+
 def tool_signature(text: str) -> str:
-    """Stable signature for long tool logs; masks retry counters and timings."""
+    """Stable signature for long tool logs; masks retry counters and timings
+    but keeps stack-trace / code structural anchors verbatim."""
     clean = redact(text)
     if len(clean.strip()) < _TOOL_SIGNATURE_MIN_CHARS:
         return ""
     masked = _TOOL_SIG_HEX.sub("#", clean.lower())
     masked = _TOOL_SIG_DIGITS.sub("#", masked)
-    return " ".join(WORDS.findall(masked))
+    signature = " ".join(WORDS.findall(masked))
+    anchors = structural_anchors(clean)
+    return signature + ("\x00" + "\x1f".join(anchors) if anchors else "")
+
+
+PREFIX_ROLES = ("system", "developer")
+
+
+def prefix_length(items: list[ContextItem]) -> int:
+    """Leading run of system/developer turns and pinned constraints: the
+    immutable prefix zone that must stay byte-stable for provider caching."""
+    count = 0
+    for item in items:
+        if item.role not in PREFIX_ROLES and item.kind != "constraint":
+            break
+        count += 1
+    return count
+
+
+def epoch_triage_count(tail: list[ContextItem], threshold: int) -> int:
+    """How many leading tail items are eligible for triage.
+
+    Stateless: the boundary is the last multiple of `threshold` tail tokens, so
+    for an append-only history it only advances when the tail grows by another
+    `threshold` tokens. Items past the boundary are kept verbatim.
+    """
+    if threshold <= 0:
+        return len(tail)
+    sizes = [tokens(i.content) for i in tail]
+    limit = (sum(sizes) // threshold) * threshold
+    running = count = 0
+    for size in sizes:
+        running += size
+        if running > limit:
+            break
+        count += 1
+    return count
 
 
 def _progress_memory_enabled() -> bool:
@@ -224,6 +287,9 @@ def keep_all(
         after_tokens=sum(tokens(i.content) for i in safe),
         analyzer_calls=calls,
         **usage,
+        prefix_items=prefix_length(items),
+        prefix_preserved=True,
+        cache_safe=True,
         status=status,
     )
 
@@ -328,13 +394,26 @@ def optimize(
     output: list[ContextItem] = []
     decisions: list[Decision] = []
     latest = max((i.step for i in items), default=0)
-    total_items = len(items)
     recency_tail = 4
+    n_prefix = prefix_length(items)
+    # Items before triage_end are eligible for KEEP/COMPRESS/DROP; everything
+    # after it is the not-yet-due part of the current epoch and is kept as-is.
+    # Decisions only look at items[:triage_end], so the compacted region is a
+    # deterministic function of that slice and stays byte-stable within an epoch.
+    triage_end = n_prefix + epoch_triage_count(
+        items[n_prefix:], config.epoch_token_threshold
+    )
+    triage_items = items[:triage_end]
     for idx, item in enumerate(items):
         normalized = normalize(item.content)
         duplicate = bool(normalized) and normalized in seen
         seen.add(normalized)
-        tool_sig = tool_signature(item.content) if item.role == "tool" else ""
+        tool_sig = (
+            tool_signature(item.content)
+            if item.role == "tool"
+            and tokens(item.content) >= config.dedup_min_tokens
+            else ""
+        )
         retry_duplicate = (
             item.role == "tool"
             and bool(tool_sig)
@@ -345,7 +424,13 @@ def optimize(
         is_protected = protected(item)
         action = "KEEP"
         reason = "protected" if is_protected else "conservative_keep"
-        if item.role in ("assistant", "tool"):
+        if idx < n_prefix:
+            reason = "immutable_prefix"
+        elif idx >= triage_end:
+            reason = "epoch_pending"
+            if tool_sig:
+                seen_tool_sigs.add(tool_sig)
+        elif item.role in ("assistant", "tool"):
             if duplicate or retry_duplicate:
                 action, reason = "DROP", "exact_duplicate"
             elif not is_protected:
@@ -355,11 +440,11 @@ def optimize(
                     action, reason = "COMPRESS", "analyzer_suggested"
                 elif suggested.get(item.id) == "DROP":
                     action, reason = "KEEP", "unverified_drop_prevented"
-                elif item.id not in suggested and idx < total_items - recency_tail:
+                elif item.id not in suggested and idx < triage_end - recency_tail:
                     redacted = redact(item.content)
                     min_source_tokens = 100 if item.role == "assistant" else 0
                     worth_compressing = (
-                        _deterministic_compress_role(item, items)
+                        _deterministic_compress_role(item, triage_items)
                         and tokens(redacted) >= min_source_tokens
                         and (
                             item.role == "assistant"
@@ -386,6 +471,19 @@ def optimize(
                 resulting_tokens=tokens(clean) if action != "DROP" else 0,
             )
         )
+    prefix_preserved = all(
+        d.action == "KEEP" for d in decisions[:n_prefix]
+    ) and all(
+        out.id == src.id and out.content == redact(src.content)
+        for out, src in zip(output[:n_prefix], items[:n_prefix])
+    )
+    tail_mutated = any(d.action != "KEEP" for d in decisions[n_prefix:])
+    analyzer_applied = any(d.reason == "analyzer_suggested" for d in decisions)
+    cache_safe = (
+        prefix_preserved
+        and not analyzer_applied
+        and (config.epoch_token_threshold > 0 or not tail_mutated)
+    )
     return Optimization(
         items=output,
         decisions=decisions,
@@ -400,5 +498,9 @@ def optimize(
         analyzer_usage_status=usage_status,
         roi_eligible=eligible if provider is not None else False,
         roi_status=roi_status,
+        prefix_items=n_prefix,
+        prefix_preserved=prefix_preserved,
+        cache_safe=cache_safe,
+        epoch_pending_items=len(items) - triage_end,
         status="optimized" if output else "empty",
     )
