@@ -189,17 +189,19 @@ class TestCLIEntryPoint:
         assert "hookSpecificOutput" in data
         assert "updatedToolOutput" in data["hookSpecificOutput"]
 
-    def test_install_creates_files(self, tmp_path):
+    def test_install_creates_files(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
-
-        with mock.patch("vexel_cli.cli.Path") as MockPath:
-            pass
-        # Use actual path
-        from vexel_cli.cli import main as real_main
         import io
 
+        # Never touch the developer's real ~/.cursor or ~/.claude.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            real_main(["install", "--target", "all", "--global"])
+            main(["install", "--target", "all", "--global"])
+        assert "Cursor" in out.getvalue() and "Claude Code" in out.getvalue()
+        assert (tmp_path / ".cursor" / "hooks.json").exists()
+        assert (tmp_path / ".claude" / "settings.json").exists()
 
     def test_install_cursor_only(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main

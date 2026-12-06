@@ -21,7 +21,7 @@ Vexel prevents context window bloat and accuracy degradation in extended LLM con
 * **3-Way Context Triage (`Keep` / `Compress` / `Drop`):**
   * **Keep:** Preserves high-signal instructions, active constraints, recent turns, and critical code/state verbatim.
   * **Compress:** Condenses verbose tool outputs, stack traces, and historical reasoning into compact structured summaries.
-  * **Drop:** Eliminates duplicate file reads, stale boilerplate, and near-duplicate context using MinHash Locality-Sensitive Hashing (LSH) and semantic scoring.
+  * **Drop:** Eliminates duplicate file reads, stale boilerplate, and near-duplicate context using exact-match and **Structural-Anchor Signature Deduplication** (digit-masked signatures plus unmasked file:line frames, exception messages and code bodies, so different errors are never merged) and importance scoring.
 * **ROI-Gated Execution:** Evaluates token savings against compression overhead before invoking analyzer models, ensuring compression only runs when net token reduction is positive.
 * **Interactive Web Platform (`/`, `/demo`, `/byok`):**
   * **Interactive Sandbox (`/demo`):** Explore real-time context trees, inspect per-turn Keep/Compress/Drop decisions, and measure token savings without setup.
@@ -35,11 +35,12 @@ Vexel prevents context window bloat and accuracy degradation in extended LLM con
 Install the CLI globally from PyPI using `uv` (recommended) or `pip`:
 
 ```bash
-uv tool install vexel-cli
+uv tool install vexel-cli            # core CLI, Python standard library only
+uv tool install "vexel-cli[proxy]"   # adds `vexel proxy` (httpx, starlette, uvicorn)
 
 ```
 
-*(Or with pip: `pip install vexel-cli`)*
+*(Or with pip: `pip install vexel-cli` / `pip install "vexel-cli[proxy]"`)*
 
 Verify the installation:
 
@@ -55,6 +56,7 @@ vexel --version
 | `vexel install` | Configures Vexel hooks and context-pruning integration in your current project workspace. |
 | `vexel prune` | Compresses and deduplicates files, logs, or pasted context from the terminal before feeding an LLM. |
 | `vexel wrap` | Wraps an existing CLI command or prompt pipeline with automatic Vexel context optimization. |
+| `vexel proxy --target <url>` | Local OpenAI-compatible proxy (needs the `[proxy]` extra): prunes `messages` with cache-aware pruning (default `--epoch-threshold 500`), forwards your `Authorization` header to OpenAI, OpenRouter, Groq or Ollama, and relays SSE streams untouched. |
 | `vexel stats` | Displays cumulative tokens saved, compression ratios, and Keep/Compress/Drop breakdowns. |
 
 ### Basic CLI Usage
@@ -65,6 +67,10 @@ vexel install
 
 # Prune verbose context or logs before sending to an agent
 vexel prune path/to/context.txt
+
+# Run a local pruning proxy in front of any OpenAI-compatible API,
+# then point your client at http://127.0.0.1:4000/v1
+vexel proxy --target https://api.openai.com/v1
 
 # Inspect token savings across sessions
 vexel stats
@@ -78,7 +84,7 @@ vexel stats
 ```text
 ┌──────────────────────┐      ┌────────────────────────────────────────┐
 │   Vexel CLI / Web    │─────▶│           FastAPI Backend              │
-│  (Next.js / Typer)   │      │  • MinHash LSH Deduplication           │
+│  (Next.js / argparse)│      │  • Structural-Anchor Deduplication     │
 └──────────────────────┘      │  • Keep / Compress / Drop Scorer       │
                               │  • ROI Gate & Telemetry Engine         │
                               └───────────────┬────────────────────────┘
@@ -93,8 +99,39 @@ vexel stats
 ```
 
 * **Frontend (`frontend/`):** Next.js 16, React, TypeScript, and Tailwind CSS featuring an interactive context tree visualizer and live token telemetry.
-* **Backend (`build_memora_context_management_system/`):** Python 3.11+, FastAPI, Uvicorn, MinHash LSH deduplication, ROI-gated compression policies, and Supabase session storage.
-* **CLI (`cli/`):** Lightweight Python CLI distributed on PyPI as `vexel-cli` with automated Trusted Publisher CI/CD via GitHub Actions.
+* **Backend (`build_memora_context_management_system/`):** Python 3.11+, FastAPI, Uvicorn, structural-anchor signature deduplication, ROI-gated compression policies, and Supabase session storage.
+* **CLI (`cli/`):** Lightweight Python CLI distributed on PyPI as `vexel-cli` with automated Trusted Publisher CI/CD via GitHub Actions. `vexel prune` and `vexel proxy` run the deterministic pipeline entirely locally (no backend calls): immutable prefix zone, epoch-gated compaction and structural-anchor deduplication.
+
+---
+
+## Benchmarks
+
+Ten synthetic but realistic multi-turn debugging traces (repeated stack traces, verbose build/test output, file reads, tool-call pairs, early constraints recalled on the last turn) replayed as an agent loop through `vexel_cli.core.prune_messages` with `epoch_token_threshold=500`, fully offline. Tokens use Vexel's approximate counter on both sides; cost simulates provider prefix caching (75% discount on the unchanged prefix) so pruning that rewrites earlier turns pays for the cache it breaks. These are synthetic traces, not a measurement of your workload.
+
+| Trace | Raw tokens | Vexel tokens | Reduction | Constraints kept | Cost raw | Cost Vexel | Cost saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| payments-timeout | 12,570 | 6,914 | 45.0% | 3/3 | 41,251 | 31,458 | 23.7% |
+| auth-token-expiry | 12,424 | 7,484 | 39.8% | 3/3 | 40,763 | 31,578 | 22.5% |
+| inventory-cache | 12,949 | 7,301 | 43.6% | 3/3 | 42,702 | 31,964 | 25.1% |
+| etl-null-config | 12,412 | 8,050 | 35.1% | 3/3 | 41,082 | 33,040 | 19.6% |
+| search-ranking | 12,474 | 7,520 | 39.7% | 3/3 | 41,138 | 31,639 | 23.1% |
+| billing-rounding | 12,655 | 7,571 | 40.2% | 3/3 | 41,690 | 32,040 | 23.1% |
+| scheduler-deadlock | 12,735 | 7,135 | 44.0% | 3/3 | 41,358 | 30,908 | 25.3% |
+| upload-validation | 12,659 | 7,005 | 44.7% | 3/3 | 41,828 | 31,052 | 25.8% |
+| webhook-retries | 12,871 | 8,529 | 33.7% | 3/3 | 42,058 | 33,514 | 20.3% |
+| migration-failure | 12,746 | 7,138 | 44.0% | 3/3 | 42,188 | 31,748 | 24.7% |
+| **All 10 traces** | **126,495** | **74,647** | **41.0%** | **100.0%** | **416,058** | **318,941** | **23.3%** |
+
+Prune latency over 200 requests (warm, ongoing conversations): median 0.254 ms, p95 1.243 ms.
+Cost is in input-token equivalents with a 75% discount on the cached prefix (epoch_token_threshold=500, recency_tail=4).
+
+Latency is machine-dependent and varies between runs. Reproduce (no API keys needed):
+
+```bash
+python benchmarks/run_benchmark.py
+```
+
+Traces live in `benchmarks/traces/` and are regenerated deterministically by `benchmarks/generate_traces.py`.
 
 ---
 
