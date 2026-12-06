@@ -16,7 +16,7 @@ const MODES = [
     tag: "CLOUD",
     title: "BYOK Cloud Workspace",
     route: "/byok",
-    text: "Bring your own Gemini key. It is used for that request only and redacted from stored events.",
+    text: "Bring your own API key. It is used for that request only and redacted from stored events.",
     cta: "Open workspace",
     href: "/byok",
   },
@@ -66,7 +66,7 @@ export default function Home() {
             </Link>
           </div>
           <div className="mt-3">
-            <CopyInstallPill command='uv tool install "git+https://github.com/vihaanj4ck/vexel#subdirectory=cli"' />
+            <CopyInstallPill command="uv tool install vexel-cli" />
           </div>
 
           <p className="mt-10 border-t border-white/[0.08] pt-4 font-mono text-[12px] tracking-wide text-white/50">

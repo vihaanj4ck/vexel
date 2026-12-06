@@ -5,7 +5,7 @@ Deterministic context pruning for LLM agent loops — zero API dependencies.
 ## Install
 
 ```bash
-uv tool install "git+https://github.com/vihaanj4ck/vexel#subdirectory=cli"
+uv tool install vexel-cli
 ```
 
 ## Commands
