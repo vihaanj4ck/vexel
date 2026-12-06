@@ -7,6 +7,7 @@ from build_memora_context_management_system.backend.provider import (
     ProviderFailure,
     ProviderResult,
 )
+from build_memora_context_management_system.backend.config import Settings
 from build_memora_context_management_system.backend.storage import SessionStore
 
 
@@ -213,8 +214,11 @@ def test_chat_use_analyzer_false_reports_not_attempted(monkeypatch):
 
 def test_chat_analyzer_fallback_still_returns_telemetry(monkeypatch):
     api_module = _isolated(monkeypatch)
-    monkeypatch.setenv("ROI_MIN_SAVINGS", "0")
-    monkeypatch.setenv("ROI_MIN_RATIO", "0")
+    monkeypatch.setattr(
+        api_module,
+        "settings",
+        lambda: Settings(roi_min_savings=0, roi_min_ratio=0),
+    )
 
     class FailingAnalyzer:
         def complete(self, prompt, api_key=None, json_mode=False):

@@ -555,7 +555,7 @@ class SessionStore:
         ]
         return sorted(
             {r["id"]: r for r in [*remote, *local]}.values(),
-            key=lambda r: (r["created_at"], r["id"]),
+            key=lambda r: r["created_at"],
         )
 
     def get_metrics(self, sid: str) -> list[dict]:
@@ -579,7 +579,7 @@ class SessionStore:
         ]
         return sorted(
             {r["id"]: r for r in [*remote, *local]}.values(),
-            key=lambda r: (r["created_at"], r["id"]),
+            key=lambda r: r["created_at"],
         )
 
 
