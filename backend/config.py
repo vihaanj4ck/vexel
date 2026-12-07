@@ -303,6 +303,9 @@ class Settings:
     dedup_min_tokens: int = max(
         0, int(env_get("VEXEL_DEDUP_MIN_TOKENS", "40"))
     )
+    # Request-scoped config for a caller's own key: the main model may equal the
+    # analyzer model there (both are paid by the caller).
+    byok: bool = False
     main_input_price_per_million: float | None = None
     main_output_price_per_million: float | None = None
     analyzer_input_price_per_million: float | None = None
@@ -324,11 +327,9 @@ class Settings:
         analyzer = self.analyzer_model.strip().lower()
         if not main:
             raise ValueError("Main model must be nonempty")
-        if provider == "gemini" and "flash-lite" in main.lower():
-            raise ValueError("Main model must be nonempty and not Flash-Lite")
         if not analyzer or "flash" not in analyzer:
             raise ValueError("Analyzer model must be a Flash model")
-        if main.lower() == analyzer:
+        if main.lower() == analyzer and not self.byok:
             raise ValueError("Main and analyzer models must differ")
         object.__setattr__(self, "main_provider", provider)
         object.__setattr__(self, "main_model", main)

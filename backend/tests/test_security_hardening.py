@@ -284,7 +284,7 @@ def test_arbitrary_gemini_model_rejected_before_any_provider_call(monkeypatch):
     assert response.json()["error"]["code"] == "model_not_allowed"
     assert tracker.main_calls == [] and tracker.analyzer_calls == []
     assert GEMINI_KEY not in response.text
-    for model in ("gemini-3.8-flash", "gemini-3-flash-preview"):
+    for model in ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-neon"):
         assert (
             _chat(
                 client, session, headers, provider="gemini",
@@ -489,7 +489,7 @@ def test_cors_allows_local_frontend_and_rejects_foreign_origin(monkeypatch):
 def test_oversized_request_rejected_by_header_and_by_streamed_body(monkeypatch):
     api_module = _isolated(monkeypatch)
     client = TestClient(api_module.api)
-    big = b"{" + b" " * 300_000 + b"}"
+    big = b"{" + b" " * 2_100_000 + b"}"
     declared = client.post(
         "/v1/sessions", content=big, headers={"Content-Type": "application/json"}
     )
@@ -497,7 +497,7 @@ def test_oversized_request_rejected_by_header_and_by_streamed_body(monkeypatch):
     assert declared.json()["error"]["code"] == "request_too_large"
 
     def chunks():  # no Content-Length: chunked transfer
-        for _ in range(40):
+        for _ in range(250):
             yield b" " * 10_000
 
     streamed = client.post(

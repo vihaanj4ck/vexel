@@ -39,7 +39,14 @@ _SPECS = (
     ProviderSpec(
         "gemini",
         "Gemini",
-        ("gemini-3.8-flash", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-pro"),
+        (
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+        ),
         "gemini",
         models_url="https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
     ),

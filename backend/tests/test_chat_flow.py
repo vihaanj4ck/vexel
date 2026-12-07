@@ -101,10 +101,10 @@ def test_demo_and_byok_share_chat_and_select_the_main_provider(monkeypatch):
     assert demo["prompt_savings"]["baseline_total_tokens"] == 12
     assert demo["prompt_savings"]["saved_tokens"] == 0
     assert byok["provider"] == "gemini"
-    assert byok["main_model"] == "gemini-3.8-flash"
+    assert byok["main_model"] == "gemini-3.5-flash-lite"
     assert byok["answer"] == "byok-answer"
     assert captured["api_key"] == "byok-user-key"
-    assert captured["model"] == "gemini-3.8-flash"
+    assert captured["model"] == "gemini-3.5-flash-lite"
     assert byok["usage"]["main_input_tokens"] == 12
     assert byok["usage"]["main_output_tokens"] == 7
     assert byok["usage"]["main_total_tokens"] == 19

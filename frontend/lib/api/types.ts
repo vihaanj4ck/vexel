@@ -75,6 +75,12 @@ export type ChatCompletionResponse = {
   provider?: string;
   main_model?: string;
   provider_status?: string;
+  /** Sanitized hosted-provider failure (status + hint); never raw provider text. */
+  upstream_error?: {
+    message: string;
+    upstream_status: number;
+    category: string;
+  };
   comparison_enabled: boolean;
   comparison?: {
     enabled: boolean;
@@ -91,5 +97,8 @@ export type ChatCompletionResponse = {
     main_total_tokens?: number | null;
     main_input_tokens?: number | null;
     main_output_tokens?: number | null;
+    /** Provider-reported prompt-cache hits; absent/null when not reported. */
+    main_cached_input_tokens?: number | null;
+    main_cache_creation_tokens?: number | null;
   } | null;
 };

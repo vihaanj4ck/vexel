@@ -672,6 +672,15 @@ def main_usage_fields(
     )
 
 
+def main_cache_fields(
+    main_usage: ProviderResult | None,
+) -> tuple[int | None, int | None]:
+    """Provider-reported (cached input, cache creation) tokens, if any."""
+    if main_usage is None:
+        return None, None
+    return main_usage.cached_input_tokens, main_usage.cache_creation_tokens
+
+
 def invoke_main_llm(
     provider: LLMProvider,
     prompt: str,
@@ -693,7 +702,6 @@ def invoke_main_llm(
         answer = reply.text
         main_usage = reply
     except ProviderFailure as e:
-        logging.exception("Unexpected error")
         status = f"failed:{safe_failure_category(e.category)}"
         main_usage = e.usage
         main_diagnostic = e.diagnostic.to_dict() if e.diagnostic else None

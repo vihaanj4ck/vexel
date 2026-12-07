@@ -74,7 +74,9 @@ def allowed_models(provider: str, operator_default: str) -> tuple[str, ...]:
     """
     if provider == "gemini":
         name = "VEXEL_GEMINI_ALLOWED_MODELS"
-        configured = _env_list(name) or list(DEFAULT_GEMINI_MODELS)
+        # Additive, like every other provider: an operator env value extends
+        # the tested defaults instead of silently shrinking the dropdown.
+        configured = [*DEFAULT_GEMINI_MODELS, *_env_list(name)]
     elif provider in HTTP_PROVIDERS:
         name = f"VEXEL_{provider.upper()}_ALLOWED_MODELS"
         configured = [*CURATED_MODELS[provider], *_env_list(name)]
@@ -84,8 +86,6 @@ def allowed_models(provider: str, operator_default: str) -> tuple[str, ...]:
     for model in configured:
         if len(model) > 120 or not _MODEL.fullmatch(model):
             raise ValueError(f"{name} contains an invalid model name")
-        if provider == "gemini" and "flash-lite" in model.lower():
-            raise ValueError(f"{name} must not include Flash-Lite main models")
     return tuple(dict.fromkeys([operator_default, *configured]))
 
 

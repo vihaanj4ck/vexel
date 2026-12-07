@@ -39,6 +39,7 @@ from backend.engine import (
     cumulative_saved_tokens,
     cumulative_input_tokens_saved,
     invoke_main_llm,
+    main_cache_fields,
     main_usage_fields,
     prompt_savings_record,
     run_pair,
@@ -65,6 +66,7 @@ from backend.provider_catalog import (
 from backend.provider import (
     analyzer_llm_provider,
     chat_main_provider_http_error,
+    upstream_failure_error,
     main_llm_provider,
 )
 from backend.progress_memory import (
@@ -93,7 +95,7 @@ api = FastAPI(
 )
 
 rate_limiter = RateLimiter.from_env()
-MAX_REQUEST_BYTES = env_int("VEXEL_MAX_REQUEST_BYTES", 262_144, 1_024, 4_194_304)
+MAX_REQUEST_BYTES = env_int("VEXEL_MAX_REQUEST_BYTES", 2_097_152, 1_024, 16_777_216)
 # Starlette runs the LAST added middleware first (outermost). Order, outer to
 # inner: security headers -> CORS -> body limit -> rate limit -> app. CORS and
 # header coverage therefore also apply to 413/429 responses.
@@ -205,6 +207,12 @@ async def _persistence_status() -> str:
         return store.persistence_status
 
 
+@api.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+async def root():
+    """Cheap liveness answer for platform probes that hit the root path."""
+    return {"status": "ok", "service": "vexel-api", "health": "/v1/health"}
+
+
 @api.get("/v1/health")
 async def health():
     persistence = await _persistence_status()
@@ -310,7 +318,12 @@ def _default_model(base: Settings, provider: str) -> str:
     if provider == CUSTOM_PROVIDER:
         return ""  # the caller must name the model for their own endpoint
     if provider == "gemini":
-        return base.gemini_main_model
+        # Operator-run Gemini keeps its configured main model; BYOK callers get
+        # the first curated model (Flash-Lite) so free-tier keys are not
+        # trapped on an overloaded flagship.
+        if base.main_provider == "gemini":
+            return base.gemini_main_model
+        return CURATED_MODELS["gemini"][0]
     if provider == "ollama":
         return base.ollama_model
     return CURATED_MODELS[provider][0]
@@ -356,6 +369,7 @@ def _chat_config(
         main_provider=selected,
         main_model=model,
         custom_base_url=custom_base_url,
+        byok=True,
         analyzer_model=base.analyzer_model,
         ollama_base_url=base.ollama_base_url,
         ollama_reasoning_effort=base.ollama_reasoning_effort,
@@ -535,6 +549,8 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         main_diagnostic,
         main_latency,
     ) = await asyncio.to_thread(invoke_main_llm, provider, prompt, data.api_key)
+    if status != "success":
+        logging.warning("chat main provider %s", status)
     vexel_status_label = comparison_arm_status(status)
     analyzer_input = result.analyzer_input_tokens
     analyzer_output = result.analyzer_output_tokens
@@ -542,6 +558,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
     main_input, main_output, main_total, main_complete = main_usage_fields(
         main_usage
     )
+    main_cached, main_cache_created = main_cache_fields(main_usage)
     analyzer_complete = result.analyzer_usage_status in (
         "complete",
         "not_attempted",
@@ -584,6 +601,8 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             "main_output_tokens": main_output,
             "main_total_tokens": main_total,
             "main_cost_usd": main_cost,
+            "main_cached_input_tokens": main_cached,
+            "main_cache_creation_tokens": main_cache_created,
             "main_latency_ms": main_latency,
             "analyzer_input_tokens": analyzer_input,
             "analyzer_output_tokens": analyzer_output,
@@ -637,6 +656,8 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         "main_output_tokens": main_output,
         "main_total_tokens": main_total,
         "main_cost_usd": main_cost,
+        "main_cached_input_tokens": main_cached,
+        "main_cache_creation_tokens": main_cache_created,
         "analyzer_input_tokens": analyzer_input,
         "analyzer_output_tokens": analyzer_output,
         "analyzer_total_tokens": analyzer_total,
@@ -713,6 +734,11 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         "metrics": metric,
         "persistence": store.persistence_status,
     }
+    if status.startswith("failed:") and config.main_provider != "ollama":
+        # Hosted-provider failure: fixed, sanitized "<status>: <hint>" only.
+        response["upstream_error"] = upstream_failure_error(
+            config, status.removeprefix("failed:"), main_diagnostic
+        )[1]
     if progress_memory is not None:
         response["progress_memory"] = progress_memory
     return response

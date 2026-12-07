@@ -335,7 +335,6 @@ def optimize(
             usage_status = "complete" if reply.usage_complete else "incomplete"
             suggested = _validate_analyzer(items, reply.text)
         except (ProviderFailure, ValueError, TypeError, KeyError) as e:
-            logging.exception("Unexpected error")
             logging.warning(
                 "analyzer fallback: %s",
                 "provider_failed"

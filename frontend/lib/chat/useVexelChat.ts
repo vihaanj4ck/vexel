@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from "react";
 import { createSession, fetchSessionLogs, sendChat } from "@/lib/api/client";
 import type {
+  ChatCompletionResponse,
   ContextItemInput,
   VexelDecision,
   PromptSavingsTelemetry,
@@ -42,6 +43,7 @@ export function useVexelChat({
     {},
   );
   const [lastModel, setLastModel] = useState<string | null>(null);
+  const [lastUsage, setLastUsage] = useState<ChatCompletionResponse["usage"]>(null);
   const [lastComparison, setLastComparison] = useState<boolean | null>(null);
   const [logsError, setLogsError] = useState<string | null>(null);
   const history = useRef<ContextItemInput[]>([]);
@@ -99,6 +101,7 @@ export function useVexelChat({
         }
         setItemsById(Object.fromEntries(items.map((item) => [item.id, item])));
         setLastModel(res.main_model ?? null);
+        setLastUsage(res.usage ?? null);
         setLastComparison(res.comparison_enabled);
         setSavings(normalizePromptSavings(res.prompt_savings));
         setDecisions(res.optimization.decisions);
@@ -125,6 +128,7 @@ export function useVexelChat({
     setItemsById({});
     setLastModel(null);
     setLastComparison(null);
+    setLastUsage(null);
     setLogsError(null);
   }, []);
 
@@ -158,6 +162,7 @@ export function useVexelChat({
     itemsById,
     lastModel,
     lastComparison,
+    lastUsage,
     logsError,
     hasRun: savings !== null,
     send,

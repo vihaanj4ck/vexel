@@ -60,11 +60,20 @@ export function formatAssistantMessage(
   if (status.startsWith("failed:")) {
     const category = status.slice("failed:".length);
     const copy = FAILURE_COPY[category] ?? FAILURE_COPY.provider_unavailable;
+    if (res.upstream_error) {
+      // Backend-sanitized "<status>: <hint>"; never a raw provider message.
+      return {
+        kind: "provider_failure",
+        status: `HTTP ${res.upstream_error.upstream_status} · ${category}`,
+        title: copy.title,
+        detail: res.upstream_error.message,
+      };
+    }
     if (category === "model_not_found" && res.main_model) {
       const fix =
         res.provider === "ollama"
           ? `Run \`ollama pull ${res.main_model}\` or pick an installed model.`
-          : "Choose a model your API key can access, for example gemini-3.8-flash.";
+          : "Choose a model your API key can access, for example gemini-3.5-flash-lite.";
       return {
         kind: "provider_failure",
         status,

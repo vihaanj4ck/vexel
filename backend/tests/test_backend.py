@@ -793,7 +793,7 @@ def test_api_validation_and_request_size():
     )
     assert response.status_code == 422
     assert "private-key" not in response.text
-    assert client.post("/v1/demo/run", content=b"x" * 262145).status_code == 413
+    assert client.post("/v1/demo/run", content=b"x" * 2_097_153).status_code == 413
     result = client.post(
         "/v1/benchmarks/run", json={"repeats": 3, "attempt_llm": False}
     )

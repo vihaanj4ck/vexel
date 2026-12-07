@@ -23,7 +23,7 @@ export function ByokExperience() {
   const [probe, setProbe] = useState<Probe | null>(null);
   // Chosen candidate for an ambiguous key format (null = the detected default).
   const [override, setOverride] = useState<string | null>(null);
-  const [comparisonOn, setComparisonOn] = useState(true);
+  const [comparisonOn, setComparisonOn] = useState(false);
   // Custom OpenAI-compatible endpoint: the user supplies base_url + key + model.
   const [customMode, setCustomMode] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
@@ -272,6 +272,11 @@ export function ByokExperience() {
             </button>
           ))}
         </div>
+        {comparisonOn && (
+          <span data-testid="byok-comparison-hint" className="max-w-56 text-[11px] leading-snug text-warn">
+            Sends a second unoptimized baseline call (2x upstream tokens) for provider-side verification.
+          </span>
+        )}
       </fieldset>
       <button
         type="button"
@@ -319,6 +324,7 @@ export function ByokExperience() {
           comparisonEnabled={chat.lastComparison ?? comparisonOn}
           decisions={chat.decisions}
           itemsById={chat.itemsById}
+          usage={chat.lastUsage}
         />
       }
     />

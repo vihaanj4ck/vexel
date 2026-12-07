@@ -25,7 +25,7 @@ GROQ_KEY = "gsk_" + "c" * 52
 
 def test_curated_defaults_match_contract():
     assert catalog.default_model("ollama") == "gpt-oss:20b"
-    assert catalog.default_model("gemini") == "gemini-3.8-flash"
+    assert catalog.default_model("gemini") == "gemini-3.5-flash-lite"
     assert catalog.default_model("anthropic") == "claude-sonnet-4-5"
     assert catalog.default_model("openai") == "gpt-4o-mini"
     assert catalog.default_model("groq") == "llama-3.3-70b-versatile"
@@ -71,14 +71,14 @@ def test_probe_anthropic_matches_dated_ids_and_gemini_strips_prefix():
                 200,
                 json={
                     "models": [
-                        {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-3.6-flash", "supportedGenerationMethods": ["generateContent"]},
                         {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
                     ]
                 },
             )
         ),
     )
-    assert gem.models == ("gemini-2.5-pro",)
+    assert gem.models == ("gemini-3.6-flash",)
 
 
 def test_probe_rejected_key_and_network_failures_fall_back_to_curated():

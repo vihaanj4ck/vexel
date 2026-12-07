@@ -75,6 +75,9 @@ class ProviderResult:
     # Provider-reported stop reason (e.g. "stop", "length"). Internal only:
     # not serialized into API responses or telemetry.
     finish_reason: str | None = None
+    # Provider-reported prompt-cache telemetry (None = not reported).
+    cached_input_tokens: int | None = None
+    cache_creation_tokens: int | None = None
 
 
 class ProviderFailure(Exception):
@@ -98,6 +101,58 @@ _OLLAMA_CHAT_HTTP_FAILURES = frozenset(
         "model_not_found",
     }
 )
+
+
+# category -> (our HTTP status, upstream status shown to the user, hint). The
+# hint is a fixed string: provider error bodies are never forwarded, so neither
+# keys nor stack traces can leak through it.
+_UPSTREAM_HINTS: dict[str, tuple[int, int, str]] = {
+    "authentication_failed": (401, 401, "invalid API key"),
+    "rate_limited": (429, 429, "rate limit or quota exceeded"),
+    "quota_exhausted": (429, 429, "rate limit or quota exceeded"),
+    "provider_unavailable": (
+        503,
+        503,
+        "model temporarily overloaded — try switching models",
+    ),
+    "timeout": (504, 504, "provider timed out — try again or switch models"),
+    "model_not_found": (
+        502,
+        404,
+        "model not available for this key — pick another model",
+    ),
+    "invalid_request": (502, 400, "provider rejected the request"),
+    "connection_failed": (502, 502, "could not reach the provider"),
+    "empty_response": (502, 502, "provider returned an empty response"),
+    "missing_api_key": (422, 401, "API key missing"),
+}
+
+
+def upstream_failure_error(
+    config: Settings,
+    category: str,
+    diagnostic: dict | None = None,
+) -> tuple[int, dict[str, str | int | None]]:
+    """Safe, structured error for a failed hosted-provider (BYOK) main call."""
+    category = safe_failure_category(category)
+    http_status, upstream, hint = _UPSTREAM_HINTS[category]
+    diag_status = (diagnostic or {}).get("http_status")
+    if type(diag_status) is int and 400 <= diag_status <= 599:
+        upstream = diag_status
+    label = (diagnostic or {}).get("provider_status")
+    if category == "provider_unavailable" and upstream == 503:
+        label = label if label in _STATUSES else "UNAVAILABLE"
+    else:
+        label = None
+    message = f"{upstream}{' ' + label if label else ''}: {hint}"
+    return http_status, {
+        "code": "upstream_error",
+        "message": message,
+        "provider": config.main_provider,
+        "model": _model_label(config.main_model),
+        "category": category,
+        "upstream_status": upstream,
+    }
 
 
 def chat_main_provider_http_error(
@@ -350,6 +405,9 @@ class GeminiProvider:
                         candidates_tokens=candidates,
                         thoughts_tokens=thoughts,
                         total_tokens=total,
+                        cached_input_tokens=_optional_int(
+                            getattr(usage, "cached_content_token_count", None)
+                        ),
                         usage_complete=bool(
                             attempt == 1
                             and usage
@@ -359,11 +417,9 @@ class GeminiProvider:
                         ),
                     )
                 except ProviderFailure:
-                    logging.exception("Unexpected error")
                     logging.warning("provider empty_response")
                     raise
                 except Exception as error:
-                    logging.exception("Unexpected error")
                     code, status, category = _classification(error)
                     delay = _retry_delay(error)
                     diagnostic = ProviderDiagnostic(
@@ -410,10 +466,8 @@ class GeminiProvider:
                     )
             raise ProviderFailure("provider_unavailable")
         except ProviderFailure:
-            logging.exception("Unexpected error")
             raise
         except Exception as error:
-            logging.exception("Unexpected error")
             code, status, category = _classification(error)
             diagnostic = ProviderDiagnostic(
                 role=self.role,
@@ -438,7 +492,6 @@ class GeminiProvider:
                     try:
                         close()
                     except Exception:
-                        logging.exception("Unexpected error")
                         logging.warning("provider client_close_failed")
 
 
@@ -682,11 +735,9 @@ class OllamaProvider:
                         )
                     return result
                 except ProviderFailure:
-                    logging.exception("Unexpected error")
                     logging.warning("provider empty_response")
                     raise
                 except Exception as error:
-                    logging.exception("Unexpected error")
                     code, status, category = _classification(error)
                     delay = _retry_delay(error)
                     diagnostic = ProviderDiagnostic(
@@ -731,10 +782,8 @@ class OllamaProvider:
                     )
             raise ProviderFailure("provider_unavailable")
         except ProviderFailure:
-            logging.exception("Unexpected error")
             raise
         except Exception as error:
-            logging.exception("Unexpected error")
             code, status, category = _classification(error)
             diagnostic = ProviderDiagnostic(
                 role=self.role,
@@ -755,7 +804,6 @@ class OllamaProvider:
                 try:
                     client.close()
                 except Exception:
-                    logging.exception("Unexpected error")
                     logging.warning("provider client_close_failed")
 
 
@@ -793,6 +841,10 @@ class _HttpChatProvider:
 
     def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
         raise NotImplementedError
+
+    def _cache_usage(self, body: dict) -> tuple[int | None, int | None]:
+        """(cached input tokens, cache-creation tokens) as the provider reports."""
+        return None, None
 
     def _post(
         self, client: "httpx.Client", headers: dict, payload: dict
@@ -832,9 +884,14 @@ class _HttpChatProvider:
                         and completion_tokens is not None
                         else None
                     )
+                    cached, created = self._cache_usage(
+                        body if isinstance(body, dict) else {}
+                    )
                     result = ProviderResult(
                         text=text,
                         attempts=attempt,
+                        cached_input_tokens=cached,
+                        cache_creation_tokens=created,
                         input_tokens=prompt_tokens or 0,
                         output_tokens=completion_tokens or 0,
                         candidates_tokens=completion_tokens,
@@ -996,6 +1053,15 @@ class OpenAICompatibleProvider(_HttpChatProvider):
             payload,
         )
 
+    def _cache_usage(self, body: dict) -> tuple[int | None, int | None]:
+        details = _usage_dict(body).get("prompt_tokens_details")
+        cached = (
+            _optional_int(details.get("cached_tokens"))
+            if isinstance(details, dict)
+            else None
+        )
+        return cached, None
+
     def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
         choices = body.get("choices")
         first = choices[0] if isinstance(choices, list) and choices else {}
@@ -1013,6 +1079,11 @@ class OpenAICompatibleProvider(_HttpChatProvider):
         )
 
 
+def _usage_dict(body: dict) -> dict:
+    usage = body.get("usage")
+    return usage if isinstance(usage, dict) else {}
+
+
 class AnthropicProvider(_HttpChatProvider):
     """Anthropic Messages API."""
 
@@ -1020,6 +1091,13 @@ class AnthropicProvider(_HttpChatProvider):
 
     def __init__(self, config: Settings, role: Literal["main", "analyzer"]):
         super().__init__(config, role, CHAT_URLS["anthropic"])
+
+    def _cache_usage(self, body: dict) -> tuple[int | None, int | None]:
+        usage = _usage_dict(body)
+        return (
+            _optional_int(usage.get("cache_read_input_tokens")),
+            _optional_int(usage.get("cache_creation_input_tokens")),
+        )
 
     def _request(self, prompt: str, key: str) -> tuple[dict, dict]:
         return (
