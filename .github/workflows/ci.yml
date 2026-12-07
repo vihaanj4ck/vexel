@@ -45,6 +45,9 @@ jobs:
       - name: Benchmark suite (offline)
         run: python benchmarks/run_benchmark.py
 
+      - name: Multi-turn agent benchmark (dry-run checks)
+        run: python benchmarks/run_agent_bench.py --mode dry-run --output "$RUNNER_TEMP/agent-bench.json"
+
   frontend:
     name: Frontend (build)
     runs-on: ubuntu-latest

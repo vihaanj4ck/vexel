@@ -170,18 +170,19 @@ def prune_text(text: str, *, max_lines: int = 80) -> dict[str, Any]:
             kept.append(line)
             i += 1
 
-    # 3. Preserve error headers, exit codes, file paths — always keep those lines.
-    # 4. Trim to max_lines from the tail (most recent), keeping the head error/exit/path lines.
-    if len(kept) > max_lines:
-        head_keep: list[int] = []
-        for idx, line in enumerate(kept):
-            if _has_error(line) or _EXIT_CODE.search(line) or _has_path(line):
-                head_keep.append(idx)
-        tail_start = max(0, len(kept) - max_lines)
-        preserved_head = [kept[idx] for idx in head_keep if idx < tail_start]
-        budget = max_lines - len(preserved_head)
-        tail = kept[-budget:] if budget > 0 else []
-        kept = preserved_head + tail
+    # 3. Preserve error headers, exit codes, file paths from the head.
+    # 4. Trim to max_lines: at most half the budget goes to those head lines
+    #    (errors / exit codes before paths), the rest to the most recent lines,
+    #    so a log where every line has a path still ends with its summary.
+    if len(kept) > max_lines > 0:
+        head_cap = max(1, max_lines // 2)
+        reserve_start = len(kept) - (max_lines - head_cap)
+        critical = [i for i in range(reserve_start) if _has_error(kept[i]) or _EXIT_CODE.search(kept[i])]
+        critical_set = set(critical)
+        pathy = [i for i in range(reserve_start) if i not in critical_set and _has_path(kept[i])]
+        head = sorted((critical + pathy)[:head_cap])
+        tail_start = max(len(kept) - (max_lines - len(head)), head[-1] + 1 if head else 0)
+        kept = [kept[i] for i in head] + kept[tail_start:]
 
     pruned = _redact("".join(kept))
     after_tokens = _approx_tokens(pruned)
@@ -610,4 +611,170 @@ def prune_anthropic(
         "prefix_preserved": prefix_preserved,
         "epoch_pending_items": len(messages) - triage_end,
         "cache_breakpoint": list(bp) if bp is not None else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Anthropic tail-only pruning (used by the proxy's prefix tracker)
+# ---------------------------------------------------------------------------
+
+# A tool_result text block must be at least this large to be log-pruned in the tail.
+TAIL_MIN_TOKENS = 400
+# Line budget for lossy trimming of a tail block; applied only when the original
+# is offloaded (recoverable). Without offloading, only near-lossless steps run.
+TAIL_MAX_LINES = 80
+# Rewrite a tail block only if that saves at least this share of its tokens.
+TAIL_MIN_SAVING = 0.10
+_NO_LINE_LIMIT = 1 << 30
+
+# One recorded rewrite of a message: ((block, sub_block, new_text), ...).
+# Empty means "sent unchanged".
+Patch = tuple[tuple[int, "int | None", str], ...]
+
+
+def uses_message_caching(body: dict[str, Any]) -> bool:
+    """True if the request caches part of `messages`: top-level (automatic)
+    cache_control or a breakpoint on any message block. Breakpoints on
+    `tools` / `system` alone do not count: they never cover a message."""
+    return body.get("cache_control") is not None or cache_breakpoint(body) is not None
+
+
+def message_patch(raw: dict[str, Any], sent: dict[str, Any]) -> Patch | None:
+    """The text rewrites that turn `raw` into `sent`, or None if the two do not
+    line up block for block (then the message cannot be replayed)."""
+    raw_units, sent_units = _anthropic_units(raw), _anthropic_units(sent)
+    if len(raw_units) != len(sent_units):
+        return None
+    patch = []
+    for (block, sub, _, _, text), (s_block, s_sub, _, _, s_text) in zip(raw_units, sent_units):
+        if (block, sub) != (s_block, s_sub):
+            return None
+        if text != s_text:
+            patch.append((block, sub, s_text))
+    return tuple(patch)
+
+
+def apply_patch(msg: dict[str, Any], patch: Patch) -> dict[str, Any]:
+    """Re-apply recorded rewrites to the current copy of a message. Everything
+    the patch does not name (cache_control markers, tool_use, thinking, images)
+    is taken from `msg` as the client sent it this turn."""
+    if not patch:
+        return msg
+    out = dict(msg)
+    for block, sub, text in patch:
+        _with_text(out, block, sub, text)
+    return out
+
+
+def prune_anthropic_tail(
+    body: dict[str, Any],
+    replay: list[Patch],
+    *,
+    offload: Any = None,
+    dedup_min_tokens: int = 40,
+    tail_min_tokens: int = TAIL_MIN_TOKENS,
+    tail_max_lines: int = TAIL_MAX_LINES,
+) -> dict[str, Any]:
+    """Replay a known prefix exactly as it was sent before; prune only the tail.
+
+    The first `len(replay)` messages are the prefix the proxy already sent
+    upstream on an earlier turn; each is rebuilt from the client's current copy
+    plus the recorded rewrites, so its content is identical to last turn's
+    request and Anthropic's cache lookup hits. Messages after it are new and
+    uncached, and are pruned once, here, whatever `cache_control` they carry:
+
+    * a non-error `tool_result` text that repeats an earlier tool result exactly
+      becomes a stub (or an offload pointer);
+    * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
+      with `prune_text`: repeated lines and stack frames collapse. Trimming to
+      `tail_max_lines` (keeping error / exit-code / path lines) only happens
+      when `offload` is set, and then the original is saved and its pointer
+      appended, so nothing is lost.
+
+    User and assistant text, `tool_use`, `thinking`, images, `is_error` results,
+    `tools` and `system` are never changed, and `cache_control` fields stay on
+    the blocks that carry them.
+    """
+    messages: list[dict[str, Any]] = body["messages"]
+    n_replay = min(len(replay), len(messages))
+    system_tokens = _anthropic_system_tokens(body.get("system"))
+    before_tokens = after_tokens = system_tokens
+    tail_before = tail_after = 0
+    seen: set[str] = set()  # normalized tool results already in the history
+    decisions: list[dict[str, Any]] = []
+    output: list[dict[str, Any]] = []
+    line_budget = tail_max_lines if offload is not None else _NO_LINE_LIMIT
+
+    for i, msg in enumerate(messages):
+        units = _anthropic_units(msg)
+        if i < n_replay:
+            out_msg = apply_patch(msg, replay[i])
+            for (block, _, role, _, text), out_unit in zip(units, _anthropic_units(out_msg)):
+                tokens, result_tokens = _approx_tokens(text), _approx_tokens(out_unit[4])
+                before_tokens += tokens
+                after_tokens += result_tokens
+                if role == "tool":
+                    seen.add(_normalize(text))
+                decisions.append({
+                    "role": role, "action": "KEEP", "reason": "prefix_replay",
+                    "original_tokens": tokens, "resulting_tokens": result_tokens,
+                    "message_index": i, "block_index": block,
+                })
+            output.append(out_msg)
+            continue
+
+        out_msg = msg
+        for block, sub, role, kind, text in units:
+            tokens = _approx_tokens(text)
+            action, reason, rendered, pointer = "KEEP", "tail_keep", text, None
+            if role == "tool" and kind != "error":
+                normalized = _normalize(text)
+                if tokens >= dedup_min_tokens and normalized and normalized in seen:
+                    action, reason, rendered, pointer = _apply_offload(
+                        offload, "COMPRESS", "duplicate_stubbed", DUPLICATE_STUB, text, tokens
+                    )
+                elif tokens >= tail_min_tokens:
+                    pruned = prune_text(text, max_lines=line_budget)
+                    if pruned["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
+                        action, reason, rendered = "COMPRESS", "tail_log_prune", pruned["pruned"]
+                        if offload is not None:
+                            pointer = offload.offload(text, tokens)
+                            if pointer:
+                                reason = "offloaded"
+                                rendered = rendered.rstrip("\n") + "\n" + pointer
+                if normalized:
+                    seen.add(normalized)
+            if rendered != text:
+                if out_msg is msg:
+                    out_msg = dict(msg)
+                _with_text(out_msg, block, sub, rendered)
+            result_tokens = _approx_tokens(rendered)
+            before_tokens += tokens
+            after_tokens += result_tokens
+            tail_before += tokens
+            tail_after += result_tokens
+            decision = {
+                "role": role, "action": action, "reason": reason,
+                "original_tokens": tokens, "resulting_tokens": result_tokens,
+                "message_index": i, "block_index": block,
+            }
+            if pointer:
+                decision["pointer"] = pointer
+            decisions.append(decision)
+        output.append(out_msg)
+
+    bp = cache_breakpoint(body)
+    return {
+        "body": {**body, "messages": output},
+        "messages": output,
+        **_summarize(decisions, before_tokens, after_tokens, True, False, 1),
+        "prefix_items": n_replay,
+        "prefix_preserved": True,
+        "epoch_pending_items": 0,
+        "cache_breakpoint": list(bp) if bp is not None else None,
+        "mode": "tail",
+        "prefix_replayed": n_replay,
+        "tail_messages": len(messages) - n_replay,
+        "tail_before_tokens": tail_before,
+        "tail_after_tokens": tail_after,
     }

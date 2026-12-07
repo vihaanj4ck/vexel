@@ -3,7 +3,9 @@
 Routes:
   POST /v1/chat/completions  OpenAI-compatible, forwarded to `--target`
   POST /v1/messages          native Anthropic, forwarded to `--upstream`
-                             (cache_control-aware: the cached prefix is never touched)
+                             (cache_control-aware: the cached prefix is never touched;
+                             with prefix tracking, a prefix sent on an earlier turn is
+                             replayed exactly and only the new tail is pruned)
   everything else under /v1  relayed unchanged (Anthropic-looking requests go
                              to `--upstream`, the rest to `--target`)
 
@@ -29,6 +31,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from vexel_cli.core import prune_anthropic, prune_messages
+from vexel_cli.prefix_cache import DEFAULT_MAX_CONVERSATIONS, DEFAULT_TTL_SECONDS, PrefixTracker
 
 DEFAULT_EPOCH_THRESHOLD = 500
 DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
@@ -159,6 +162,15 @@ def format_log_line(
 ) -> str:
     saved = result["before_tokens"] - result["after_tokens"]
     extras = ""
+    mode = result.get("mode")
+    if mode == "tail":
+        extras += (
+            f"prefix kept={result['prefix_replayed']} msg (byte-identical)  "
+            f"tail {result['tail_messages']} msg {result['tail_before_tokens']:,} -> "
+            f"{result['tail_after_tokens']:,} tok  "
+        )
+    elif mode == "new":
+        extras += "prefix new  "
     if result.get("offloaded_blocks"):
         extras += f"offloaded={result['offloaded_blocks']}  "
     if usage:
@@ -195,8 +207,14 @@ def create_app(
     offload: Any = None,
     client: httpx.AsyncClient | None = None,
     log: Callable[[str], None] | None = None,
+    prefix_tracker: PrefixTracker | None | bool = True,
 ) -> Starlette:
+    """`prefix_tracker`: True (default) for a fresh in-memory `PrefixTracker`,
+    a tracker instance to share one, or False / None for stateless pruning."""
     base = target.rstrip("/") if target else None
+    if prefix_tracker is True:
+        prefix_tracker = PrefixTracker()
+    tracker = prefix_tracker if isinstance(prefix_tracker, PrefixTracker) else None
     anthropic_base = _anthropic_base(upstream)
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
     emit = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -265,9 +283,11 @@ def create_app(
         start = time.perf_counter()
         try:
             if anthropic:
-                result = prune_anthropic(
-                    body, epoch_token_threshold=epoch_threshold, recency_tail=RECENCY_TAIL, offload=offload
-                )
+                options = {"epoch_token_threshold": epoch_threshold, "recency_tail": RECENCY_TAIL, "offload": offload}
+                if tracker is not None:
+                    result = tracker.prune(body, **options)
+                else:
+                    result = prune_anthropic(body, **options)
                 pruned = result["body"]
             else:
                 result = prune_messages(
@@ -340,25 +360,32 @@ def serve(
     epoch_threshold: int,
     upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
     offload_dir: str | None = None,
+    prefix_cache: int = DEFAULT_MAX_CONVERSATIONS,
+    prefix_ttl: float = DEFAULT_TTL_SECONDS,
 ) -> None:
     import uvicorn
 
     from vexel_cli.offload import Offloader
 
     offload = Offloader(offload_dir) if offload_dir else None
+    tracker = PrefixTracker(max_conversations=prefix_cache, ttl_seconds=prefix_ttl) if prefix_cache > 0 else None
     routes = []
     if target:
         routes.append(f"chat/completions -> {target.rstrip('/')}")
     routes.append(f"messages -> {_anthropic_base(upstream)}")
     print(
         f"vexel proxy  http://{host}:{port}/v1  ({'; '.join(routes)})  "
-        f"epoch_threshold={epoch_threshold}"
+        f"epoch_threshold={epoch_threshold}  "
+        + (f"prefix_tracking={prefix_cache} conv / {prefix_ttl:g}s" if tracker is not None else "prefix_tracking=off")
         + (f"  offload_dir={offload.directory}" if offload else ""),
         file=sys.stderr,
         flush=True,
     )
     uvicorn.run(
-        create_app(target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload),
+        create_app(
+            target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload,
+            prefix_tracker=tracker if tracker is not None else False,
+        ),
         host=host,
         port=port,
         access_log=False,  # one Vexel line per request instead

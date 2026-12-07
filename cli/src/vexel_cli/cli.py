@@ -292,6 +292,8 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         args.epoch_threshold,
         upstream=args.upstream,
         offload_dir=args.offload_dir,
+        prefix_cache=args.prefix_cache,
+        prefix_ttl=args.prefix_ttl,
     )
 
 
@@ -339,6 +341,12 @@ def main(argv: list[str] | None = None) -> None:
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_proxy.add_argument("--epoch-threshold", type=int, default=500,
                          help="Tail tokens per compaction epoch (default: 500)")
+    p_proxy.add_argument("--prefix-cache", type=int, default=128, metavar="N",
+                         help="Anthropic tail-only prefix tracking: remember what was sent for up to N conversations "
+                              "(in memory, LRU) so cached prefixes are replayed exactly and only new messages are "
+                              "pruned. 0 disables it (default: 128)")
+    p_proxy.add_argument("--prefix-ttl", type=float, default=3600.0, metavar="SECONDS",
+                         help="Forget a tracked conversation after this many idle seconds (default: 3600)")
 
     p_wrap = sub.add_parser("wrap", help="Run a command and prune its output")
     p_wrap.add_argument("--max-lines", type=int, default=80, help="Max output lines")

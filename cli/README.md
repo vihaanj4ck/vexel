@@ -17,7 +17,7 @@ to the upstream you point it at.
 | Command | Description |
 |---------|-------------|
 | `vexel prune [file]` | Prune text, a message array or a chat request body from file or stdin |
-| `vexel proxy [--target <url>]` | Local proxy: OpenAI `/v1/chat/completions` and native Anthropic `/v1/messages`, pruned before forwarding |
+| `vexel proxy [--target <url>]` | Local proxy: OpenAI `/v1/chat/completions` and native Anthropic `/v1/messages` (Claude Code), pruned before forwarding |
 | `vexel wrap -- <cmd>` | Run a command and prune its output |
 | `vexel hook-post-tool` | PostToolUse hook (reads JSON from stdin) |
 | `vexel install [--target cursor\|claude\|all]` | Install IDE configs |
@@ -84,33 +84,77 @@ vexel  3,655 -> 315 tok (91.4% saved, -3,340)  prune 0.07 ms  cache_safe=yes  st
 
 API keys are never logged or stored.
 
-### Anthropic `/v1/messages` (Claude Code, Anthropic SDK)
+### Claude Code quickstart
 
 ```bash
-vexel proxy                                   # Anthropic only: -> https://api.anthropic.com
-vexel proxy --upstream https://my-gateway     # or any Anthropic-compatible gateway
-vexel proxy --target https://api.openai.com/v1   # both routes at once
-export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+# terminal 1: the proxy (Anthropic route -> https://api.anthropic.com)
+vexel proxy --offload-dir .vexel/offload
+
+# terminal 2: Claude Code, pointed at the proxy
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude
 ```
+
+```powershell
+# Windows PowerShell, terminal 2
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
+```
+
+`--offload-dir` is optional (see below); add `.vexel/` to your `.gitignore` if you
+keep it inside a repository. Other options: `--upstream https://my-gateway` for any
+Anthropic-compatible gateway, `--target https://api.openai.com/v1` to serve the
+OpenAI route at the same time.
+
+### Anthropic `/v1/messages` (Claude Code, Anthropic SDK)
 
 `POST /v1/messages` is forwarded with `x-api-key`, `authorization`,
 `anthropic-version` and `anthropic-beta` preserved; streaming (SSE) and plain
 responses are relayed unchanged. `/v1/messages/count_tokens` and other
-Anthropic-looking `/v1/*` calls pass through unpruned.
+Anthropic-looking `/v1/*` calls pass through unpruned. `tools` and `system` are
+never modified, messages are never removed (duplicates become stubs), and
+`tool_use`, `thinking`, image and `is_error` blocks pass through untouched.
 
-Pruning is **`cache_control`-aware**: the last `cache_control` breakpoint across
-`messages` marks Anthropic's cached prefix, and every block at or before it is
-forwarded unchanged. `tools` and `system` are never modified, messages are never
-removed (duplicates become stubs), and `tool_use`, `thinking` and non-text blocks
-pass through untouched. A top-level (automatic) `cache_control` freezes the whole
-history. Note that agents which move a breakpoint onto the newest message each
-turn (Claude Code does) leave nothing after it to prune: that is the cache
-discount being preserved, by design.
+#### Tail-only prefix tracking (new in 0.3.0)
 
-Each request logs what the upstream reported about caching:
+Claude Code re-sends the whole conversation every turn with either top-level
+(automatic) `cache_control` or a breakpoint moved onto the newest message. Anthropic
+bills the part of a request that matches an earlier cached request at **10%** of the
+input price (a cache read) and the rest at 125% (a cache write). A stateless pruner
+can only keep that discount by freezing everything up to the breakpoint, which here
+means the whole history: in 0.2.x nothing was pruned for Claude Code.
+
+0.3.0 keeps a small in-memory record, per conversation, of exactly what it sent:
+
+1. A conversation is keyed by a hash of `(tools, system, first message)`; each
+   message is chained to the ones before it, so a rewind or edit matches only the
+   shared part. `cache_control` markers are ignored when matching, because Claude
+   Code moves them every turn.
+2. The longest prefix that matches the previous turn is **replayed with the same
+   content Vexel sent last time**, so Anthropic's prefix lookup still hits and you
+   keep the 90% cache-read discount. The `cache_control` markers are always the
+   client's current ones, never stripped or moved.
+3. Only the **newly appended tail** (the messages Anthropic has never seen) is
+   pruned, once, even when it carries the trailing breakpoint:
+   - a non-error `tool_result` that repeats an earlier one becomes a stub (or an
+     offload pointer);
+   - a large non-error `tool_result` (>= 400 tokens) is log-pruned: repeated lines
+     and stack frames collapse. With `--offload-dir`, it is also trimmed to 80 lines
+     (error, exit-code and path lines plus the newest output) and the original is
+     saved with a pointer appended, so nothing is lost.
+   Because what Vexel sends for a message becomes the cached prefix of every later
+   turn, the pruned tail is also what Anthropic writes to the cache: smaller cache
+   writes now, cheaper cache reads afterwards.
+4. Memory stays bounded: at most `--prefix-cache` conversations (default 128, LRU)
+   that expire after `--prefix-ttl` idle seconds (default 3600). `--prefix-cache 0`
+   restores the stateless 0.2 behaviour. The record lives only in proxy RAM; after
+   a proxy restart the first request of an ongoing conversation is forwarded
+   unpruned (one cache miss) and tracking resumes from there.
+
+Requests that cache no message (no top-level or message-level `cache_control`) are
+pruned statelessly as before. Each request logs the split plus what the upstream
+reported about caching:
 
 ```
-vexel  9,120 -> 4,310 tok (52.7% saved, -4,810)  prune 0.4 ms  cache_safe=yes  usage in=12 out=340 cache_read=4,321 cache_write=567  json -> 200
+vexel  5,382 -> 2,764 tok (48.6% saved, -2,618)  prune 0.2 ms  cache_safe=yes  prefix kept=3 msg (byte-identical)  tail 2 msg 2,697 -> 79 tok  offloaded=1  usage in=12 out=340 cache_read=2,685 cache_write=79  json -> 200
 ```
 
 Anthropic `in` excludes cached tokens; `cache_read` / `cache_write` are
@@ -139,3 +183,24 @@ stay stable) and are the **raw, unredacted** original, so treat the directory li
 any other local agent log. Text mode (`vexel prune build.log`) keeps the pruned
 view and appends the pointer as its last line. Offloading exists only in the CLI;
 the stateless web API never writes payloads to disk.
+
+## Multi-turn agent benchmark
+
+From a clone of the repository:
+
+```bash
+# offline and deterministic (what CI runs): token savings, cache-prefix stability, pointer checks
+python benchmarks/run_agent_bench.py --mode dry-run
+
+# real completions on local Ollama (default http://localhost:11434/v1, qwen2.5:7b)
+ollama pull qwen2.5:7b
+python benchmarks/run_agent_bench.py --mode live
+python benchmarks/run_agent_bench.py --mode live --model gpt-oss:20b --final-only   # faster
+```
+
+Six scripted coding tasks (traceback debugging, multi-file navigation, noisy pytest
+and build logs, repeated file reads, a regression hunt) run as Baseline (unpruned),
+`vexel-chat` (the `/v1/chat/completions` route) and `vexel-messages` (the Claude Code
+route with prefix tracking). Live mode grades every final answer with exact regexes
+and reports pass rate, total input tokens, token reduction, median prune latency and
+offload recoveries. The JSON report goes to `benchmarks/results/latest.json`.

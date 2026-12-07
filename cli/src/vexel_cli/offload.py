@@ -53,6 +53,12 @@ class Offloader:
         return f"[Vexel offloaded {tokens} tokens -> {path}]"
 
 
+def find_pointers(text: str) -> list[str]:
+    """Every pointer line inside `text` (e.g. a log-pruned block that ends
+    with the pointer to its original)."""
+    return [line.strip() for line in text.splitlines() if _POINTER.match(line.strip())]
+
+
 def read_pointer(pointer: str) -> str | None:
     """Recover the original text behind a pointer line (None if it is not one,
     or the file is gone)."""

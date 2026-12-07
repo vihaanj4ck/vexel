@@ -84,3 +84,5 @@ backend/tests/.pytest_basetemp/
 .cursor/hooks.json
 .cursor/rules/vexel.mdc
 .cursor/skills/vexel/
+
+benchmarks/results/latest.json
