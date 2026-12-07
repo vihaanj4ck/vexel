@@ -563,3 +563,304 @@ def test_store_bounds_sessions_events_and_metrics(monkeypatch):
         store.add_metric(sid, {"step": i})
     assert len(store.events[sid]) == 100
     assert len(store.metrics[sid]) == 50
+
+
+# ---- Custom OpenAI-compatible endpoint: SSRF protection ----------------------
+
+from backend.security import (  # noqa: E402
+    UnsafeBaseUrl,
+    is_public_address,
+    parse_custom_base_url,
+    pinned_custom_target,
+    resolve_public_addresses,
+    validate_custom_base_url,
+)
+
+
+def _resolver(*addresses):
+    return lambda host, port, **kw: [(2, 1, 6, "", (a, port)) for a in addresses]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1",
+        "http://127.0.0.1:8000/v1",
+        "http://169.254.169.254",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://llm.example.com/v1",  # plain http, even for a public host
+        "ftp://llm.example.com/v1",
+        "//llm.example.com/v1",
+        "llm.example.com/v1",
+        "https://user:pass@llm.example.com/v1",
+        "https://llm.example.com:8443/v1",
+        "https://llm.example.com/v1?key=1",
+        "https://llm.example.com/v1#frag",
+        "https://llm.example.com/../admin",
+        "https://2130706433/v1",  # 127.0.0.1 as an integer
+        "https://0x7f.1/v1",
+        "https://017700000001/v1",
+        "https://127.1/v1",
+        "https://",
+        "",
+    ],
+)
+def test_custom_base_url_syntax_is_rejected(url):
+    with pytest.raises(UnsafeBaseUrl):
+        validate_custom_base_url(url, resolver=_resolver("93.184.216.34"))
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1", "127.255.255.254", "0.0.0.0",  # loopback / unspecified
+        "169.254.169.254", "169.254.0.1",  # link-local, cloud metadata
+        "10.0.0.1", "10.255.255.255",  # RFC1918
+        "172.16.0.1", "172.31.255.255",
+        "192.168.0.1", "192.168.255.255",
+        "100.64.0.1",  # CGNAT
+        "224.0.0.1", "255.255.255.255",  # multicast / broadcast
+        "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1",  # v6 loopback/link-local/ULA
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",  # v4-mapped
+        "2002:7f00:1::1",  # 6to4 wrapping 127.0.0.1
+        "64:ff9b::7f00:1",  # NAT64 wrapping 127.0.0.1
+        "not-an-ip",
+    ],
+)
+def test_non_public_addresses_are_never_public(address):
+    assert is_public_address(address) is False
+
+
+@pytest.mark.parametrize("address", ["93.184.216.34", "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"])
+def test_public_addresses_are_allowed(address):
+    assert is_public_address(address) is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://127.0.0.1/v1",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.1.2.3/v1",
+        "https://172.16.5.5/v1",
+        "https://192.168.1.10/v1",
+        "https://[::1]/v1",
+        "https://[::ffff:127.0.0.1]/v1",
+        "https://[fd00::1]/v1",
+    ],
+)
+def test_https_ip_literals_in_private_ranges_are_blocked(url):
+    # Real resolver on purpose: IP literals resolve to themselves, no network.
+    with pytest.raises(UnsafeBaseUrl, match="public host"):
+        validate_custom_base_url(url)
+
+
+@pytest.mark.parametrize("name", ["localhost", "LOCALHOST", "localhost."])
+def test_localhost_by_name_is_blocked(name):
+    with pytest.raises(UnsafeBaseUrl):
+        validate_custom_base_url(f"https://{name}/v1")
+
+
+def test_a_hostname_resolving_to_a_private_address_is_blocked():
+    for bad in ("127.0.0.1", "169.254.169.254", "10.0.0.7", "192.168.0.9", "::1"):
+        with pytest.raises(UnsafeBaseUrl, match="public host"):
+            validate_custom_base_url("https://evil.example.com/v1", resolver=_resolver(bad))
+
+
+def test_one_private_answer_among_public_ones_blocks_the_host():
+    # The record set a DNS-rebinding attacker serves: public + internal.
+    with pytest.raises(UnsafeBaseUrl, match="public host"):
+        validate_custom_base_url(
+            "https://evil.example.com/v1", resolver=_resolver("93.184.216.34", "127.0.0.1")
+        )
+
+
+def test_unresolvable_host_is_rejected_without_leaking_resolver_details():
+    def boom(host, port, **kw):
+        raise OSError("[Errno -2] Name or service not known: secret-internal-dns.corp")
+
+    with pytest.raises(UnsafeBaseUrl) as error:
+        validate_custom_base_url("https://nope.example.com/v1", resolver=boom)
+    assert "secret-internal-dns" not in str(error.value)
+
+
+def test_public_https_base_url_is_accepted_and_normalized():
+    ok = validate_custom_base_url(
+        "  HTTPS://LLM.Example.com/openai/v1/  ", resolver=_resolver("93.184.216.34")
+    )
+    assert ok.base_url == "https://llm.example.com/openai/v1"
+    assert ok.host == "llm.example.com" and ok.path == "/openai/v1"
+    assert parse_custom_base_url("https://llm.example.com:443/v1").base_url == "https://llm.example.com/v1"
+
+
+def test_error_messages_never_reveal_the_resolved_address():
+    with pytest.raises(UnsafeBaseUrl) as error:
+        validate_custom_base_url("https://evil.example.com/v1", resolver=_resolver("10.9.8.7"))
+    assert "10.9.8.7" not in str(error.value)
+
+
+def test_pinned_target_reresolves_and_checks_every_call():
+    endpoint = parse_custom_base_url("https://llm.example.com/v1")
+    assert pinned_custom_target(endpoint, resolver=_resolver("93.184.216.34")) == (
+        "93.184.216.34",
+        "llm.example.com",
+    )
+    with pytest.raises(UnsafeBaseUrl):
+        pinned_custom_target(endpoint, resolver=_resolver("127.0.0.1"))
+    assert resolve_public_addresses(
+        "llm.example.com", resolver=_resolver("93.184.216.34", "93.184.216.34")
+    ) == ["93.184.216.34"]
+
+
+# ---- Custom provider through the chat API ------------------------------------
+
+
+def _custom_body(session, **extra):
+    body = {
+        "session_id": session["id"],
+        "items": [{"id": "task", "role": "user", "content": "Explain lists."}],
+        "provider": "custom",
+        "api_key": "byok-secret-token-123",
+        "main_model": "my-model",
+        "base_url": "https://llm.example.com/v1",
+        "comparison_enabled": False,
+    }
+    body.update(extra)
+    return body
+
+
+def _post_custom(client, session, headers, **extra):
+    return client.post("/v1/chat/completions", json=_custom_body(session, **extra), headers=headers)
+
+
+@pytest.fixture
+def custom_api(monkeypatch):
+    api_module = _isolated(monkeypatch)
+    constructed = []
+
+    def no_provider(config):
+        constructed.append(config)
+        raise AssertionError("provider must not be built for a rejected request")
+
+    monkeypatch.setattr(api_module, "main_llm_provider", no_provider)
+    client = TestClient(api_module.api)
+    session, headers = _session(client)
+    return api_module, client, session, headers, constructed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1",
+        "http://169.254.169.254",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/v1",
+        "https://169.254.169.254/v1",
+        "https://10.0.0.5/v1",
+        "https://192.168.1.1/v1",
+        "https://localhost/v1",
+        "https://[::1]/v1",
+    ],
+)
+def test_chat_rejects_ssrf_targets_before_any_provider_is_built(custom_api, url):
+    _, client, session, headers, constructed = custom_api
+    response = _post_custom(client, session, headers, base_url=url)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_base_url"
+    assert "invalid_base_url" in response.text
+    assert constructed == []
+    assert "byok-secret-token-123" not in response.text
+
+
+def test_chat_custom_requires_key_model_and_base_url(custom_api):
+    _, client, session, headers, constructed = custom_api
+    assert "api_key_required" in _post_custom(client, session, headers, api_key=None).text
+    assert "model_required" in _post_custom(client, session, headers, main_model=None).text
+    assert "invalid_base_url" in _post_custom(client, session, headers, base_url=None).text
+    assert constructed == []
+
+
+def test_chat_base_url_is_only_accepted_for_the_custom_provider(custom_api):
+    _, client, session, headers, constructed = custom_api
+    response = _post_custom(client, session, headers, provider="openai")
+    assert response.status_code == 422 and "base_url_not_allowed" in response.text
+    assert constructed == []
+
+
+def test_chat_custom_routes_through_the_validated_base_url_without_leaking_the_key(
+    monkeypatch,
+):
+    import backend.security as security
+    from backend.provider import OpenAICompatibleProvider
+
+    api_module = _isolated(monkeypatch)
+    monkeypatch.setattr(
+        security.socket, "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
+    sent = []
+
+    class FakeHttp:
+        def __init__(self, **kwargs):
+            pass
+
+        def post(self, url, headers=None, json=None, **kwargs):
+            sent.append((url, headers, json, kwargs))
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "custom-answer"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+                },
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("backend.provider.httpx.Client", FakeHttp)
+    built = []
+    real_factory = api_module.main_llm_provider
+
+    def spy(config):
+        provider = real_factory(config)
+        built.append((config, provider))
+        return provider
+
+    monkeypatch.setattr(api_module, "main_llm_provider", spy)
+    client = TestClient(api_module.api)
+    session, headers = _session(client)
+    response = _post_custom(client, session, headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["provider"] == "custom" and body["main_model"] == "my-model"
+    assert body["answer"] == "custom-answer"
+    config, provider = built[0]
+    assert isinstance(provider, OpenAICompatibleProvider) and provider.kind == "custom"
+    assert config.custom_base_url == "https://llm.example.com/v1"
+    url, request_headers, payload, kwargs = sent[0]
+    assert url == "https://93.184.216.34/v1/chat/completions"
+    assert request_headers["Authorization"] == "Bearer byok-secret-token-123"
+    assert request_headers["Host"] == "llm.example.com"
+    assert kwargs["extensions"] == {"sni_hostname": "llm.example.com"}
+    # The key appears nowhere in the response or in what the server stored.
+    stored = json.dumps(
+        {
+            "events": api_module.store.get_events(session["id"]),
+            "metrics": api_module.store.get_metrics(session["id"]),
+        },
+        default=str,
+    )
+    assert "byok-secret-token-123" not in response.text
+    assert "byok-secret-token-123" not in stored
+
+
+def test_custom_provider_is_not_offered_a_server_side_model_allowlist():
+    from fastapi import HTTPException
+
+    from backend.security import check_model_allowed
+
+    check_model_allowed("custom", "any-org/Any_Model:1b", "")
+    with pytest.raises(HTTPException):
+        check_model_allowed("custom", "bad model!", "")

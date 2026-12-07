@@ -115,12 +115,17 @@ _SPECS = (
 
 REGISTRY: dict[str, ProviderSpec] = {s.id: s for s in _SPECS}
 
-CHAT_PROVIDERS = tuple(REGISTRY)
+# User-supplied OpenAI-compatible endpoint (base_url + key + model). It is not a
+# registry entry: it has no fixed host, so every request is SSRF-checked in
+# security.validate_custom_base_url and pinned to the validated address.
+CUSTOM_PROVIDER = "custom"
+
+CHAT_PROVIDERS = (*REGISTRY, CUSTOM_PROVIDER)
 KEYED_PROVIDERS = tuple(p for p in REGISTRY if p != "ollama")
 # Served by OpenAICompatibleProvider (any OpenAI-dialect host in the registry).
 OPENAI_COMPATIBLE = tuple(s.id for s in _SPECS if s.dialect == "openai")
 # Everything chat can reach over the generic HTTP adapters.
-HTTP_PROVIDERS = (*OPENAI_COMPATIBLE, "anthropic")
+HTTP_PROVIDERS = (*OPENAI_COMPATIBLE, "anthropic", CUSTOM_PROVIDER)
 
 CURATED_MODELS: dict[str, tuple[str, ...]] = {s.id: s.models for s in _SPECS}
 CHAT_URLS: dict[str, str] = {
@@ -130,6 +135,7 @@ CHAT_URLS: dict[str, str] = {
 }
 
 LABELS = {s.id: s.label for s in _SPECS}
+LABELS[CUSTOM_PROVIDER] = "Custom OpenAI-compatible"
 LABELS["unknown"] = "Unrecognized key format"
 LABELS["unsupported"] = "Unsupported for chat"
 
@@ -147,6 +153,7 @@ _DISTINCT: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("openai", r"sk-(?:proj|svcacct|admin)-[a-zA-Z0-9_-]{32,}"),
         ("openai", r"sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}"),
         ("gemini", r"AIza[0-9A-Za-z_-]{35}"),
+        ("gemini", r"AQ\.[0-9A-Za-z._-]{20,}"),
         ("groq", r"gsk_[a-zA-Z0-9]{48,56}"),
         ("openrouter", r"sk-or-v1-[a-f0-9]{64}"),
         ("xai", r"xai-[a-zA-Z0-9]{48,}"),

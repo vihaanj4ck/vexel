@@ -19,6 +19,8 @@ export type SendOptions = {
   provider?: ProviderId;
   main_model?: string;
   api_key?: string;
+  /** Only with provider "custom": the https:// OpenAI-compatible endpoint. */
+  base_url?: string;
   comparison_enabled: boolean;
 };
 

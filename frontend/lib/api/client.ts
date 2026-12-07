@@ -33,6 +33,7 @@ export async function sendChat(payload: {
   provider?: ProviderId;
   main_model?: string;
   api_key?: string;
+  base_url?: string;
   comparison_enabled?: boolean;
 }): Promise<ChatCompletionResponse> {
   const { session_token, ...body } = payload;

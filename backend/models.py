@@ -70,6 +70,9 @@ class ChatRequest(BaseModel):
     api_key: str | None = Field(
         default=None, min_length=8, max_length=512, exclude=True
     )
+    # Only for provider "custom": the caller's OpenAI-compatible endpoint. It is
+    # SSRF-validated (https, public address) before any request is made.
+    base_url: str | None = Field(default=None, max_length=300)
     comparison_enabled: bool | None = None
     # Must also be on the server allowlist (security.check_model_allowed).
     main_model: str | None = Field(

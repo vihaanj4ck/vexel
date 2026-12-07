@@ -35,6 +35,8 @@ const SPECS = {
   mistral: { label: "Mistral AI", models: ["mistral-small-latest", "mistral-large-latest", "codestral-latest"] },
   cohere: { label: "Cohere", models: ["command-r-plus", "command-r"] },
   sambanova: { label: "SambaNova Cloud", models: ["Meta-Llama-3.3-70B-Instruct", "DeepSeek-R1"] },
+  // Never auto-detected: the user supplies base_url + key + model (see /byok).
+  custom: { label: "Custom OpenAI-compatible", models: [] },
 } satisfies Record<string, Spec>;
 
 export type ProviderId = keyof typeof SPECS;
@@ -56,6 +58,7 @@ const DISTINCT: [ProviderId, RegExp][] = [
   ["openai", /^sk-(?:proj|svcacct|admin)-[a-zA-Z0-9_-]{32,}$/],
   ["openai", /^sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}$/],
   ["gemini", /^AIza[0-9A-Za-z_-]{35}$/],
+  ["gemini", /^AQ\.[0-9A-Za-z._-]{20,}$/],
   ["groq", /^gsk_[a-zA-Z0-9]{48,56}$/],
   ["openrouter", /^sk-or-v1-[a-f0-9]{64}$/],
   ["xai", /^xai-[a-zA-Z0-9]{48,}$/],
@@ -87,7 +90,7 @@ function known(provider: ProviderId, candidates: ProviderId[] = []): ProviderInf
   return {
     provider,
     label: spec.label,
-    defaultModel: spec.models[0],
+    defaultModel: spec.models[0] ?? null,
     models: [...spec.models],
     candidates: candidates.length > 1 ? candidates.map((p) => ({ provider: p, label: SPECS[p].label })) : [],
     message: null,

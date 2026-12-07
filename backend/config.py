@@ -265,6 +265,8 @@ class Settings:
             env_get("VEXEL_ANALYZER_MODEL") or "gemini-3.5-flash-lite"
         )
     )
+    # Caller-supplied endpoint for provider "custom" (already SSRF-validated).
+    custom_base_url: str | None = None
     ollama_model: str = field(default_factory=_ollama_model_name)
     ollama_base_url: str = field(default_factory=_ollama_base_url)
     ollama_reasoning_effort: str = field(default_factory=_ollama_reasoning_effort)

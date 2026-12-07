@@ -6,9 +6,11 @@ reverse proxy / API gateway in front that enforces TLS, request size and rate
 limits (see DEPLOYMENT.md).
 """
 
+import ipaddress
 import math
 import os
 import re
+import socket
 import threading
 import time
 from collections import deque
@@ -23,6 +25,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.provider_catalog import (
     CURATED_MODELS,
+    CUSTOM_PROVIDER,
     HTTP_PROVIDERS,
 )
 from backend.config import (
@@ -89,6 +92,19 @@ def allowed_models(provider: str, operator_default: str) -> tuple[str, ...]:
 def check_model_allowed(
     provider: str, model: str, operator_default: str
 ) -> None:
+    if provider == CUSTOM_PROVIDER:
+        # The caller names their own endpoint, so there is no server-side model
+        # list to enforce. The name is still shape-checked.
+        if len(model) > 120 or not _MODEL.fullmatch(model):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "model_not_allowed",
+                    "message": "Model name has an invalid format.",
+                    "provider": provider,
+                },
+            )
+        return
     allowed = allowed_models(provider, operator_default)
     if model not in allowed:
         raise HTTPException(
@@ -102,6 +118,172 @@ def check_model_allowed(
                 "provider": provider,
             },
         )
+
+
+# --------------------------------------------------------------------------
+# Custom OpenAI-compatible endpoint (SSRF protection)
+# --------------------------------------------------------------------------
+#
+# The backend makes the outbound request for a caller-supplied URL, so without
+# these checks it would be an open proxy into whatever network it runs in
+# (cloud metadata at 169.254.169.254, localhost admin ports, RFC1918 services).
+#
+#   1. Syntax: https only, no credentials/query/fragment, default port only.
+#   2. Every address the host resolves to must be globally routable.
+#   3. The request is then pinned to one of those addresses (see
+#      pinned_custom_target), so a DNS answer that changes between this check
+#      and the connection (DNS rebinding) cannot redirect it.
+#   4. Redirects are never followed (provider._HttpChatProvider).
+
+CUSTOM_BASE_URL_MAX_LENGTH = 300
+_CUSTOM_PORT = 443
+
+
+class UnsafeBaseUrl(ValueError):
+    """The custom base_url is malformed or points somewhere not allowed.
+
+    The message is safe to show to the caller (no resolved addresses).
+    """
+
+
+@dataclass(frozen=True)
+class CustomEndpoint:
+    base_url: str  # normalized, no trailing slash
+    host: str  # lower-case ASCII (IDNA) hostname or IP literal
+    path: str  # "" or "/v1"-style prefix; chat is {path}/chat/completions
+
+
+def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """IPv4 address hidden inside an IPv6 one (mapped, 6to4, NAT64)."""
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in ipaddress.IPv6Network("2002::/16"):  # 6to4
+        return ipaddress.IPv4Address((int(ip) >> 80) & 0xFFFFFFFF)
+    if ip in ipaddress.IPv6Network("64:ff9b::/96"):  # NAT64
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
+def is_public_address(value: str) -> bool:
+    """True only for a globally routable unicast address.
+
+    Rejects loopback, link-local (169.254.0.0/16, fe80::/10), RFC1918 and ULA
+    private ranges, CGNAT, multicast, unspecified and reserved space, including
+    when an IPv4 address is wrapped in an IPv6 one.
+    """
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        inner = _embedded_ipv4(ip)
+        if inner is not None and not is_public_address(str(inner)):
+            return False
+    return ip.is_global and not ip.is_multicast
+
+
+_NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)", re.IGNORECASE)
+
+
+def _is_numeric_host(host: str) -> bool:
+    """Integer/hex/octal spellings of an IPv4 address ("2130706433", "0x7f.1",
+    "017700000001", "127.1") that resolvers expand to a real address. Only a
+    canonical dotted-quad or IPv6 literal is accepted as an IP host."""
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    return all(_NUMERIC_LABEL.fullmatch(label) for label in host.split("."))
+
+
+def parse_custom_base_url(raw: str) -> CustomEndpoint:
+    """Syntax checks only (no DNS)."""
+    value = (raw or "").strip()
+    if not value:
+        raise UnsafeBaseUrl("base_url is required for a custom provider.")
+    if len(value) > CUSTOM_BASE_URL_MAX_LENGTH or any(
+        ord(c) < 33 or ord(c) == 127 for c in value
+    ):
+        raise UnsafeBaseUrl("base_url is too long or contains invalid characters.")
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError:
+        raise UnsafeBaseUrl("base_url is not a valid URL.") from None
+    if parsed.scheme != "https":
+        raise UnsafeBaseUrl("base_url must use https://.")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise UnsafeBaseUrl("base_url must not contain credentials.")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise UnsafeBaseUrl("base_url must not contain a query or fragment.")
+    if port not in (None, _CUSTOM_PORT):
+        raise UnsafeBaseUrl("base_url must use the default https port (443).")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise UnsafeBaseUrl("base_url must include a host.")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise UnsafeBaseUrl("base_url host is not valid.") from None
+    if _is_numeric_host(host):
+        raise UnsafeBaseUrl("base_url host is not valid.")
+    path = parsed.path.rstrip("/")
+    if "//" in path or any(seg in (".", "..") for seg in path.split("/")):
+        raise UnsafeBaseUrl("base_url path is not valid.")
+    shown_host = f"[{host}]" if ":" in host else host
+    return CustomEndpoint(f"https://{shown_host}{path}", host, path)
+
+
+def resolve_public_addresses(
+    host: str,
+    *,
+    resolver: Callable[..., list] | None = None,
+) -> list[str]:
+    """Resolve ``host`` and require EVERY address to be public.
+
+    One private answer fails the whole host: a record set mixing public and
+    internal addresses is exactly what a rebinding attack serves.
+    """
+    try:
+        infos = (resolver or socket.getaddrinfo)(
+            host, _CUSTOM_PORT, type=socket.SOCK_STREAM
+        )
+    except (OSError, UnicodeError):
+        raise UnsafeBaseUrl("base_url host could not be resolved.") from None
+    addresses = list(dict.fromkeys(info[4][0] for info in infos))
+    if not addresses:
+        raise UnsafeBaseUrl("base_url host could not be resolved.")
+    if not all(is_public_address(a) for a in addresses):
+        raise UnsafeBaseUrl(
+            "base_url must point to a public host, not a loopback, link-local "
+            "or private network address."
+        )
+    return addresses
+
+
+def validate_custom_base_url(
+    raw: str, *, resolver: Callable[..., list] | None = None
+) -> CustomEndpoint:
+    """Full check used at the API boundary (syntax + DNS). Blocking: call it
+    from a worker thread."""
+    endpoint = parse_custom_base_url(raw)
+    resolve_public_addresses(endpoint.host, resolver=resolver)
+    return endpoint
+
+
+def pinned_custom_target(
+    endpoint: CustomEndpoint,
+    *,
+    resolver: Callable[..., list] | None = None,
+) -> tuple[str, str]:
+    """Re-resolve right before connecting and return ``(address, host)``.
+
+    The caller connects to ``address`` and sends ``host`` as Host/SNI, so the
+    connection goes to an address that was just verified as public.
+    """
+    address = resolve_public_addresses(endpoint.host, resolver=resolver)[0]
+    return address, endpoint.host
 
 
 # --------------------------------------------------------------------------

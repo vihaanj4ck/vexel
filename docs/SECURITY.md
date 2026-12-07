@@ -66,6 +66,10 @@ Provider failures are categorized (missing key, empty response, timeout, model n
 
 Persistence status is process-wide. A database rejecting one row's data does not disable persistence; a real outage does, is reported by `/v1/health`, and is re-checked automatically every `VEXEL_PERSISTENCE_RETRY_SECONDS`.
 
+## Custom OpenAI-compatible endpoint (SSRF)
+
+`provider: "custom"` lets a caller name their own endpoint (`base_url` + key + model), so the backend makes an outbound request to a caller-chosen URL. Controls (`backend/security.py`): `https://` only on port 443; no credentials, query or fragment; integer/hex/octal IP spellings rejected; the host is resolved and **every** returned address must be globally routable (loopback, link-local such as `169.254.169.254`, RFC1918, ULA, CGNAT, multicast and IPv4 wrapped in IPv6 are refused); the connection is then pinned to a freshly re-verified address with the real hostname as Host/SNI, so a DNS answer that changes between check and connect (DNS rebinding) cannot reach an internal address; redirects are never followed. Error messages never include the resolved address. The key is sent only as the `Authorization` header of that request and is never logged or stored. Model names for `custom` are shape-checked only, there is no server-side allowlist.
+
 ## Repository hygiene
 
 `.env` and `.env.*` are git-ignored (except `.env.example`); generated E2E reports/console logs are ignored because they can contain local session tokens. If this folder is turned into a git repository, scan history for previously committed secrets before publishing, and rotate any key that may ever have been shared. Rotate keys immediately if one is exposed.

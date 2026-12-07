@@ -13,7 +13,14 @@ from google.genai import types
 
 from backend.provider_catalog import (
     CHAT_URLS,
+    CUSTOM_PROVIDER,
     OPENAI_COMPATIBLE,
+)
+from backend.security import (
+    CustomEndpoint,
+    UnsafeBaseUrl,
+    parse_custom_base_url,
+    pinned_custom_target,
 )
 from backend.config import (
     OLLAMA_REASONING_EFFORTS,
@@ -787,6 +794,11 @@ class _HttpChatProvider:
     def _parse(self, body: dict) -> tuple[str, int | None, int | None, str | None]:
         raise NotImplementedError
 
+    def _post(
+        self, client: "httpx.Client", headers: dict, payload: dict
+    ) -> "httpx.Response":
+        return client.post(self.url, headers=headers, json=payload)
+
     # -------------------------------------------------------------------
     def complete(
         self, prompt: str, api_key: str | None = None, json_mode: bool = False
@@ -801,12 +813,13 @@ class _HttpChatProvider:
         client = httpx.Client(
             timeout=httpx.Timeout(self.config.timeout_ms / 1000),
             trust_env=False,
+            follow_redirects=False,
         )
         try:
             for attempt in range(1, self.config.gemini_max_attempts + 1):
                 call_started = time.perf_counter()
                 try:
-                    response = client.post(self.url, headers=headers, json=payload)
+                    response = self._post(client, headers, payload)
                     if response.status_code >= 400:
                         raise self._status_error(response)
                     body = response.json()
@@ -911,7 +924,14 @@ class _HttpChatProvider:
 class OpenAICompatibleProvider(_HttpChatProvider):
     """Every OpenAI-dialect host in the catalog (OpenAI, Groq, OpenRouter, xAI,
     Perplexity, Hugging Face, Fireworks, NVIDIA, Cerebras, Together, DeepSeek,
-    Moonshot, DashScope, MiniMax, SiliconFlow, Mistral, Cohere, SambaNova)."""
+    Moonshot, DashScope, MiniMax, SiliconFlow, Mistral, Cohere, SambaNova) plus
+    the caller-supplied "custom" endpoint.
+
+    For "custom" the base URL was validated at the API boundary; it is parsed
+    again here and the connection is pinned to a freshly verified public
+    address on every attempt (SSRF / DNS-rebinding protection). The Bearer key
+    only ever goes in the request header.
+    """
 
     def __init__(
         self,
@@ -920,11 +940,39 @@ class OpenAICompatibleProvider(_HttpChatProvider):
         kind: str | None = None,
     ):
         kind = kind or config.main_provider
-        if kind not in OPENAI_COMPATIBLE:
+        self._endpoint: CustomEndpoint | None = None
+        if kind == CUSTOM_PROVIDER:
+            try:
+                self._endpoint = parse_custom_base_url(config.custom_base_url or "")
+            except UnsafeBaseUrl:
+                raise ValueError("Custom provider needs a valid https base_url") from None
+            url = f"{self._endpoint.base_url}/chat/completions"
+        elif kind in OPENAI_COMPATIBLE:
+            url = CHAT_URLS[kind]
+        else:
             raise ValueError("Provider is not OpenAI-compatible")
-        super().__init__(config, role, CHAT_URLS[kind])
+        super().__init__(config, role, url)
         self.kind = kind
         self.endpoint_label = f"{kind} chat completions"
+
+    def _post(
+        self, client: "httpx.Client", headers: dict, payload: dict
+    ) -> "httpx.Response":
+        if self._endpoint is None:
+            return super()._post(client, headers, payload)
+        try:
+            address, host = pinned_custom_target(self._endpoint)
+        except UnsafeBaseUrl:
+            raise ProviderFailure("invalid_request") from None
+        literal = f"[{address}]" if ":" in address else address
+        # Connect to the verified address; Host and SNI keep the real name so
+        # TLS certificate validation still applies to the intended host.
+        return client.post(
+            f"https://{literal}{self._endpoint.path}/chat/completions",
+            headers={**headers, "Host": host},
+            json=payload,
+            extensions={"sni_hostname": host},
+        )
 
     def _request(self, prompt: str, key: str) -> tuple[dict, dict]:
         payload: dict[str, object] = {
@@ -1013,7 +1061,7 @@ def main_llm_provider(config: Settings) -> LLMProvider:
         return GeminiProvider(config, "main")
     if config.main_provider == "ollama":
         return OllamaProvider(config, "main")
-    if config.main_provider in OPENAI_COMPATIBLE:
+    if config.main_provider in OPENAI_COMPATIBLE or config.main_provider == CUSTOM_PROVIDER:
         return OpenAICompatibleProvider(config, "main")
     if config.main_provider == "anthropic":
         return AnthropicProvider(config, "main")

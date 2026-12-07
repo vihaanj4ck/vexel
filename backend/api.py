@@ -22,12 +22,14 @@ from backend.security import (
     RateLimiter,
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
+    UnsafeBaseUrl,
     allowed_models,
     check_model_allowed,
     cors_origins,
     heavy_limits,
     require_enabled,
     require_within,
+    validate_custom_base_url,
 )
 from backend.engine import (
     benchmark,
@@ -55,6 +57,7 @@ from backend.models import (
 from backend.optimizer import AnalyzerBudget, keep_all, optimize
 from backend.provider_catalog import (
     CURATED_MODELS,
+    CUSTOM_PROVIDER,
     HTTP_PROVIDERS,
     KEYED_PROVIDERS,
     probe as probe_provider,
@@ -304,6 +307,8 @@ async def get_metrics(session_id: SessionId, x_session_token: SessionToken = Non
 
 
 def _default_model(base: Settings, provider: str) -> str:
+    if provider == CUSTOM_PROVIDER:
+        return ""  # the caller must name the model for their own endpoint
     if provider == "gemini":
         return base.gemini_main_model
     if provider == "ollama":
@@ -337,7 +342,10 @@ async def detect_provider_endpoint(data: ProviderDetectRequest):
 
 
 def _chat_config(
-    base: Settings, requested: str | None, main_model: str | None = None
+    base: Settings,
+    requested: str | None,
+    main_model: str | None = None,
+    custom_base_url: str | None = None,
 ) -> Settings:
     selected = requested or base.main_provider
     default_model = _default_model(base, selected)
@@ -347,6 +355,7 @@ def _chat_config(
     return Settings(
         main_provider=selected,
         main_model=model,
+        custom_base_url=custom_base_url,
         analyzer_model=base.analyzer_model,
         ollama_base_url=base.ollama_base_url,
         ollama_reasoning_effort=base.ollama_reasoning_effort,
@@ -369,6 +378,51 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
     base = settings()
     # Validate provider/model/key policy BEFORE any provider is constructed.
     selected = data.provider or base.main_provider
+    custom_base_url: str | None = None
+    if selected == CUSTOM_PROVIDER:
+        # Cheap checks first: no DNS lookup for a request that cannot succeed.
+        if not data.api_key:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "api_key_required",
+                    "message": "An API key is required for custom requests.",
+                    "provider": selected,
+                },
+            )
+        if not (data.main_model or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "model_required",
+                    "message": "A model name is required for a custom provider.",
+                    "provider": selected,
+                },
+            )
+        try:
+            # DNS lookup: keep it off the event loop.
+            endpoint = await asyncio.to_thread(
+                validate_custom_base_url, data.base_url or ""
+            )
+        except UnsafeBaseUrl as error:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "invalid_base_url",
+                    "message": str(error),
+                    "provider": selected,
+                },
+            ) from None
+        custom_base_url = endpoint.base_url
+    elif data.base_url:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "base_url_not_allowed",
+                "message": "base_url is only accepted with provider 'custom'.",
+                "provider": selected,
+            },
+        )
     default_model = _default_model(base, selected)
     check_model_allowed(
         selected, (data.main_model or "").strip() or default_model, default_model
@@ -391,7 +445,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
                 "provider": selected,
             },
         )
-    config = _chat_config(base, data.provider, data.main_model)
+    config = _chat_config(base, data.provider, data.main_model, custom_base_url)
     provider = main_llm_provider(config)
     analyzer_provider = analyzer_llm_provider(config)
     # The analyzer is a Gemini model. A caller's OpenAI/Anthropic/Groq key

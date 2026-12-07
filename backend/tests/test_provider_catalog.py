@@ -268,3 +268,186 @@ def test_alias_matching_only_accepts_dated_snapshots():
     assert c._available("claude-sonnet-4-5", ["claude-sonnet-4-5-20250929"])
     assert not c._available("gpt-4o", ["gpt-4o-mini"])
     assert not c._available("o4-mini", ["o4-mini-high"])
+
+
+# ---- Gemini "AQ." keys + the custom OpenAI-compatible provider ---------------
+
+AQ_KEY = "AQ.Ab8RN6Jexample-Key_value.0123456789abcdefXYZ"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [AQ_KEY, "AQ." + "a" * 20, "AQ." + "Z0._-" * 12, "AIza" + "B" * 35],
+)
+def test_gemini_accepts_both_aiza_and_aq_key_formats(key):
+    assert c.detect_provider(key) == "gemini"
+    assert c.match_key(key).candidates == ()
+
+
+@pytest.mark.parametrize("key", ["AQ.short", "AQ." + "a" * 19, "AQ" + "a" * 30, "aq." + "a" * 30])
+def test_malformed_aq_keys_are_not_gemini(key):
+    assert c.detect_provider(key) != "gemini"
+
+
+def test_aq_key_is_probed_with_x_goog_api_key_on_the_native_gemini_host():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = c.probe(AQ_KEY, client=client)
+    assert result.provider == "gemini" and result.valid is True
+    request = seen[0]
+    assert request.url.host == "generativelanguage.googleapis.com"
+    assert request.url.path == "/v1beta/models"
+    assert request.headers["x-goog-api-key"] == AQ_KEY
+    assert "authorization" not in request.headers  # not the OpenAI-compat dialect
+    assert AQ_KEY not in str(request.url)  # never in the URL/query string
+
+
+def test_gemini_chat_uses_the_native_sdk_with_x_goog_api_key_for_aq_keys():
+    from google import genai
+
+    client = genai.Client(api_key=AQ_KEY)
+    api = client._api_client
+    assert api.vertexai in (None, False)
+    assert api._http_options.base_url.startswith("https://generativelanguage.googleapis.com")
+    assert dict(api._http_options.headers)["x-goog-api-key"] == AQ_KEY
+    # Gemini is served by the native adapter, never the OpenAI-compatible one.
+    assert "gemini" not in c.OPENAI_COMPATIBLE and "gemini" not in c.CHAT_URLS
+
+
+@pytest.mark.parametrize(
+    "provider,key",
+    [
+        ("groq", "gsk_" + "a" * 48),
+        ("xai", "xai-" + "a" * 48),
+        ("fireworks", "fw_" + "a" * 24),
+        ("perplexity", "pplx-" + "a" * 48),
+        ("huggingface", "hf_" + "a" * 34),
+        ("nvidia", "nvapi-" + "a" * 64),
+    ],
+)
+def test_distinct_prefix_openai_compatible_providers_are_registered(provider, key):
+    assert c.detect_provider(key) == provider
+    assert provider in c.OPENAI_COMPATIBLE
+    assert c.CHAT_URLS[provider].startswith("https://")
+
+
+def test_custom_provider_is_chat_selectable_but_never_auto_detected():
+    assert c.CUSTOM_PROVIDER == "custom"
+    assert "custom" in c.CHAT_PROVIDERS and "custom" in c.HTTP_PROVIDERS
+    assert "custom" not in c.REGISTRY and "custom" not in c.OPENAI_COMPATIBLE
+    assert "custom" not in c.CHAT_URLS  # no fixed host to point at
+    for key in ("", "not-a-known-format", "sk-" + "a" * 20, AQ_KEY):
+        assert c.detect_provider(key) != "custom"
+
+
+def _custom_settings(base_url="https://llm.example.com/v1", **kw):
+    return Settings(
+        main_provider="custom", main_model="my-model", custom_base_url=base_url, **kw
+    )
+
+
+def _public_dns(monkeypatch, address="93.184.216.34"):
+    from backend import security
+
+    monkeypatch.setattr(
+        security.socket,
+        "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", (address, port))],
+    )
+
+
+class _RecordingClient:
+    posts: list = []
+    inits: list = []
+
+    def __init__(self, **kwargs):
+        type(self).inits.append(kwargs)
+
+    def post(self, url, headers=None, json=None, **kwargs):
+        type(self).posts.append({"url": url, "headers": headers, "json": json, **kwargs})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+        )
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def recording_client(monkeypatch):
+    _RecordingClient.posts, _RecordingClient.inits = [], []
+    monkeypatch.setattr("backend.provider.httpx.Client", _RecordingClient)
+    return _RecordingClient
+
+
+def test_custom_requests_use_the_validated_base_url_bearer_key_and_pinned_address(
+    monkeypatch, recording_client
+):
+    _public_dns(monkeypatch)
+    provider = main_llm_provider(_custom_settings())
+    assert isinstance(provider, OpenAICompatibleProvider) and provider.kind == "custom"
+    result = provider.complete("hi", api_key="byok-secret-token-123")
+    assert result.text == "hello"
+    post = recording_client.posts[0]
+    # Connects to the verified address; the real name travels as Host + SNI.
+    assert post["url"] == "https://93.184.216.34/v1/chat/completions"
+    assert post["headers"]["Authorization"] == "Bearer byok-secret-token-123"
+    assert post["headers"]["Host"] == "llm.example.com"
+    assert post["extensions"] == {"sni_hostname": "llm.example.com"}
+    assert post["json"]["model"] == "my-model"
+    assert recording_client.inits[0]["follow_redirects"] is False
+    assert recording_client.inits[0]["trust_env"] is False
+
+
+def test_custom_key_is_never_logged_or_kept_on_the_provider(monkeypatch, recording_client, caplog):
+    _public_dns(monkeypatch)
+    provider = main_llm_provider(_custom_settings())
+    with caplog.at_level("DEBUG"):
+        provider.complete("hi", api_key="byok-secret-token-123")
+    assert "byok-secret-token-123" not in caplog.text
+    assert "byok-secret-token-123" not in repr(vars(provider))
+
+
+def test_custom_ipv6_address_is_bracketed_in_the_pinned_url(monkeypatch, recording_client):
+    _public_dns(monkeypatch, "2606:4700:4700::1111")
+    main_llm_provider(_custom_settings()).complete("hi", api_key="k" * 12)
+    assert recording_client.posts[0]["url"] == "https://[2606:4700:4700::1111]/v1/chat/completions"
+
+
+def test_custom_dns_rebinding_to_a_private_address_is_refused_at_connect_time(
+    monkeypatch, recording_client
+):
+    from backend import security
+    from backend.provider import ProviderFailure
+
+    # The API-boundary check saw a public address; by connect time the name
+    # points at the cloud metadata service.
+    _public_dns(monkeypatch)
+    provider = main_llm_provider(_custom_settings())
+    monkeypatch.setattr(
+        security.socket, "getaddrinfo",
+        lambda host, port, **kw: [(2, 1, 6, "", ("169.254.169.254", port))],
+    )
+    with pytest.raises(ProviderFailure) as failure:
+        provider.complete("hi", api_key="k" * 12)
+    assert failure.value.category == "invalid_request"
+    assert recording_client.posts == []  # nothing was sent anywhere
+
+
+@pytest.mark.parametrize("bad", [None, "", "http://llm.example.com/v1", "https://127.0.0.1/v1"])
+def test_custom_provider_refuses_to_construct_without_a_valid_https_base_url(bad):
+    if bad == "https://127.0.0.1/v1":
+        # Syntactically fine; the address check happens at request time.
+        main_llm_provider(_custom_settings(bad))
+        return
+    with pytest.raises(ValueError):
+        main_llm_provider(_custom_settings(bad))

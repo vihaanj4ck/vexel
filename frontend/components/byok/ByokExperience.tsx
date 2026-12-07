@@ -24,18 +24,39 @@ export function ByokExperience() {
   // Chosen candidate for an ambiguous key format (null = the detected default).
   const [override, setOverride] = useState<string | null>(null);
   const [comparisonOn, setComparisonOn] = useState(true);
+  // Custom OpenAI-compatible endpoint: the user supplies base_url + key + model.
+  const [customMode, setCustomMode] = useState(false);
+  const [baseUrl, setBaseUrl] = useState("");
 
   // The key's prefix decides the provider immediately; the backend probe then
   // verifies it and narrows the model list. The key lives in component state
   // only and goes nowhere except this app's own API.
   const trimmedKey = apiKey.trim();
   const detected = detectProvider(apiKey, override);
-  const provider = detected.provider;
+  const provider = customMode ? ("custom" as const) : detected.provider;
   const keyed = isKeyed(provider);
+  // Only catalog providers can be verified against a models list.
+  const probeable = keyed && !customMode;
   const verified = probe && probe.key === trimmedKey && probe.result.provider === provider ? probe.result : null;
-  const models = verified && verified.models.length > 0 ? verified.models : detected.models;
+  const models = customMode ? [] : verified && verified.models.length > 0 ? verified.models : detected.models;
+  const baseUrlValid = /^https:\/\/[^\s/]+/i.test(baseUrl.trim());
+
+  const enterCustom = () => {
+    setCustomMode(true);
+    setOverride(null);
+    setModel("");
+  };
+
+  const leaveCustom = () => {
+    setCustomMode(false);
+    setModel(detectProvider(apiKey).defaultModel ?? "");
+  };
 
   const onKeyChange = (value: string) => {
+    if (customMode) {
+      setApiKey(value);
+      return;
+    }
     const next = detectProvider(value);
     if (next.provider !== provider || override) setModel(next.defaultModel ?? "");
     setOverride(null);
@@ -48,7 +69,7 @@ export function ByokExperience() {
   };
 
   useEffect(() => {
-    if (!keyed || trimmedKey.length < 8) return;
+    if (!probeable || trimmedKey.length < 8) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       probeProviderKey(trimmedKey, override, controller.signal)
@@ -66,20 +87,30 @@ export function ByokExperience() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [keyed, trimmedKey, provider, override]);
+  }, [probeable, trimmedKey, provider, override]);
 
   const keyMissing = keyed && trimmedKey.length < 8;
-  const keyUnknown = provider === "unknown" || provider === "unsupported";
+  const keyUnknown = !customMode && (provider === "unknown" || provider === "unsupported");
   const modelMissing = !model.trim();
   const sendDisabledReason = keyUnknown
-    ? `${detected.message ?? "Unrecognized key format"}. Paste a supported chat API key, or clear the field for local Ollama`
-    : keyMissing
-      ? "That key looks too short. Paste your full API key, or clear it to use local Ollama"
-      : modelMissing
-        ? "Choose a model above to send"
-        : null;
+    ? `${detected.message ?? "Unrecognized key format"}. Paste a supported chat API key, use a custom endpoint, or clear the field for local Ollama`
+    : customMode && !baseUrlValid
+      ? "Enter your endpoint's https:// base URL (local and private addresses are blocked)"
+      : keyMissing
+        ? "That key looks too short. Paste your full API key, or clear it to use local Ollama"
+        : modelMissing
+          ? customMode
+            ? "Enter the model name your endpoint serves"
+            : "Choose a model above to send"
+          : null;
 
-  const activeProvider = keyUnknown ? "—" : provider === "ollama" ? providerLabel("ollama") : detected.label;
+  const activeProvider = customMode
+    ? "Custom"
+    : keyUnknown
+      ? "—"
+      : provider === "ollama"
+        ? providerLabel("ollama")
+        : detected.label;
   const activeModel = model.trim() || "—";
 
   const send = (text: string) => {
@@ -88,6 +119,7 @@ export function ByokExperience() {
       provider: provider as Exclude<typeof provider, "unknown" | "unsupported">,
       main_model: model.trim(),
       api_key: keyed ? trimmedKey : undefined,
+      base_url: customMode ? baseUrl.trim() : undefined,
       comparison_enabled: comparisonOn,
     });
   };
@@ -145,10 +177,37 @@ export function ByokExperience() {
                 keyUnknown ? "bg-danger" : verified?.valid === false ? "bg-primary" : keyed ? "bg-secondary" : "bg-primary"
               }`}
             />
-            {keyUnknown ? (detected.message ?? detected.label) : `Detected: ${detected.label}`}
+            {customMode
+              ? "Custom OpenAI-compatible"
+              : keyUnknown
+                ? (detected.message ?? detected.label)
+                : `Detected: ${detected.label}`}
             {keyed && verified?.valid === true && <span aria-label="verified">✓</span>}
             {keyed && verified?.valid === false && <span aria-label="key rejected">!</span>}
           </span>
+          {customMode ? (
+            <button
+              type="button"
+              onClick={leaveCustom}
+              data-testid="byok-use-detected"
+              className="text-[12px] text-muted underline underline-offset-2 hover:text-ink"
+            >
+              Use detected provider
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={enterCustom}
+              data-testid="byok-use-custom"
+              className={`rounded-md border px-2 py-1 text-[12px] transition-colors ${
+                keyUnknown
+                  ? "border-primary/50 bg-primary/10 text-primary hover:bg-primary/20"
+                  : "border-line text-muted hover:text-ink"
+              }`}
+            >
+              {keyUnknown ? "Use a custom endpoint →" : "Custom endpoint"}
+            </button>
+          )}
           {detected.candidates.length > 1 && (
             <select
               aria-label="Switch provider"
@@ -164,13 +223,29 @@ export function ByokExperience() {
               ))}
             </select>
           )}
+          {customMode && (
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              type="url"
+              inputMode="url"
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="Base URL"
+              data-testid="byok-base-url"
+              title="OpenAI-compatible base URL, e.g. https://api.example.com/v1. https only; localhost and private networks are blocked."
+              placeholder="https://api.example.com/v1"
+              className={`${fieldClass} w-64 font-mono`}
+            />
+          )}
           <input
             value={model}
             onChange={(e) => setModel(e.target.value)}
             list="byok-models"
             spellCheck={false}
             aria-label="Model"
-            title="Switch model for the detected provider"
+            placeholder={customMode ? "model name" : undefined}
+            title={customMode ? "Model name your endpoint serves" : "Switch model for the detected provider"}
             className={`${fieldClass} w-44 rounded-full font-mono text-primary`}
           />
           <datalist id="byok-models">
