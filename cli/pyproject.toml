@@ -5,14 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vexel-cli"
 version = "0.2.0"
-description = "Deterministic context pruning for LLM agent loops — zero API dependencies"
+description = "Deterministic context pruning for LLM agent loops — local-first, makes no API calls of its own"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = []
-
+dependencies = ["httpx>=0.27", "starlette>=0.37", "uvicorn>=0.29"]
+    
 [project.optional-dependencies]
-proxy = ["httpx>=0.27", "starlette>=0.37", "uvicorn>=0.29"]
+# Kept so older `vexel-cli[proxy]` install commands keep working; proxy deps are now core.
+proxy = []
 
 [project.scripts]
 vexel = "vexel_cli.cli:main"

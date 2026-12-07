@@ -13,6 +13,8 @@ import { VexelInsightsColumn } from "@/components/vexel/VexelInsightsColumn";
 const fieldClass =
   "h-9 rounded-md border border-line-strong bg-canvas/70 px-2.5 text-[13px] text-ink placeholder:text-subtle focus:border-primary/50 focus:outline-none";
 
+const OTHER_MODEL = "__other__";
+
 type Probe = { key: string; result: ProviderProbe };
 
 export function ByokExperience() {
@@ -27,6 +29,8 @@ export function ByokExperience() {
   // Custom OpenAI-compatible endpoint: the user supplies base_url + key + model.
   const [customMode, setCustomMode] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
+  // Ollama serves arbitrary local tags, so its picker offers a typed-tag escape hatch.
+  const [ollamaOther, setOllamaOther] = useState(false);
 
   // The key's prefix decides the provider immediately; the backend probe then
   // verifies it and narrows the model list. The key lives in component state
@@ -39,16 +43,22 @@ export function ByokExperience() {
   const probeable = keyed && !customMode;
   const verified = probe && probe.key === trimmedKey && probe.result.provider === provider ? probe.result : null;
   const models = customMode ? [] : verified && verified.models.length > 0 ? verified.models : detected.models;
+  // Free text only where the model list can't be known: custom endpoints and
+  // user-chosen Ollama tags. Everything else picks from the detected models.
+  const textModel = customMode || (provider === "ollama" && ollamaOther);
+  const modelOptions = model && !models.includes(model) ? [model, ...models] : models;
   const baseUrlValid = /^https:\/\/[^\s/]+/i.test(baseUrl.trim());
 
   const enterCustom = () => {
     setCustomMode(true);
+    setOllamaOther(false);
     setOverride(null);
     setModel("");
   };
 
   const leaveCustom = () => {
     setCustomMode(false);
+    setOllamaOther(false);
     setModel(detectProvider(apiKey).defaultModel ?? "");
   };
 
@@ -58,6 +68,7 @@ export function ByokExperience() {
       return;
     }
     const next = detectProvider(value);
+    setOllamaOther(false);
     if (next.provider !== provider || override) setModel(next.defaultModel ?? "");
     setOverride(null);
     setApiKey(value);
@@ -238,21 +249,62 @@ export function ByokExperience() {
               className={`${fieldClass} w-64 font-mono`}
             />
           )}
-          <input
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            list="byok-models"
-            spellCheck={false}
-            aria-label="Model"
-            placeholder={customMode ? "model name" : undefined}
-            title={customMode ? "Model name your endpoint serves" : "Switch model for the detected provider"}
-            className={`${fieldClass} w-44 rounded-full font-mono text-primary`}
-          />
-          <datalist id="byok-models">
-            {models.map((m) => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
+          {textModel ? (
+            <>
+              <input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                aria-label="Model"
+                data-testid="byok-model-input"
+                placeholder={customMode ? "model name" : "ollama tag, e.g. llama3.2:3b"}
+                title={customMode ? "Model name your endpoint serves" : "Any model tag pulled into your local Ollama"}
+                className={`${fieldClass} w-44 rounded-full font-mono text-primary`}
+              />
+              {!customMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOllamaOther(false);
+                    setModel(detected.defaultModel ?? "");
+                  }}
+                  className="text-[12px] text-muted underline underline-offset-2 hover:text-ink"
+                >
+                  Pick from list
+                </button>
+              )}
+            </>
+          ) : (
+            <select
+              value={model}
+              onChange={(e) => {
+                if (e.target.value === OTHER_MODEL) {
+                  setOllamaOther(true);
+                  setModel("");
+                } else {
+                  setModel(e.target.value);
+                }
+              }}
+              disabled={keyUnknown}
+              aria-label="Model"
+              data-testid="byok-model-select"
+              title="Switch model for the detected provider"
+              className={`${fieldClass} w-auto max-w-64 rounded-full pr-6 font-mono text-primary disabled:opacity-40`}
+            >
+              {modelOptions.length === 0 && <option value="">No models</option>}
+              {modelOptions.map((m) => (
+                <option key={m} value={m} className="bg-canvas text-ink">
+                  {m}
+                </option>
+              ))}
+              {provider === "ollama" && (
+                <option value={OTHER_MODEL} className="bg-canvas text-ink">
+                  Other tag…
+                </option>
+              )}
+            </select>
+          )}
         </div>
       </div>
       <fieldset className="flex flex-col gap-1">

@@ -1,23 +1,23 @@
 # vexel-cli
 
-Deterministic context pruning for LLM agent loops — fully local, zero API dependencies.
+Deterministic context pruning for LLM agent loops — fully local, makes no API calls of its own.
 
 ## Install
 
 ```bash
-uv tool install vexel-cli            # core: Python standard library only
-uv tool install "vexel-cli[proxy]"   # adds the local proxy (httpx, starlette, uvicorn)
+uv tool install vexel-cli    # includes the local proxy (httpx, starlette, uvicorn)
 ```
 
-Everything runs locally. No command needs a network call except `vexel proxy`,
-which talks only to the upstream you point it at.
+(`vexel-cli[proxy]` still installs; the extra is now a no-op.) Everything runs
+locally. No command needs a network call except `vexel proxy`, which talks only
+to the upstream you point it at.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | `vexel prune [file]` | Prune text, a message array or a chat request body from file or stdin |
-| `vexel proxy --target <url>` | OpenAI-compatible local proxy that prunes `messages` before forwarding |
+| `vexel proxy [--target <url>]` | Local proxy: OpenAI `/v1/chat/completions` and native Anthropic `/v1/messages`, pruned before forwarding |
 | `vexel wrap -- <cmd>` | Run a command and prune its output |
 | `vexel hook-post-tool` | PostToolUse hook (reads JSON from stdin) |
 | `vexel install [--target cursor\|claude\|all]` | Install IDE configs |
@@ -83,3 +83,59 @@ vexel  3,655 -> 315 tok (91.4% saved, -3,340)  prune 0.07 ms  cache_safe=yes  st
 ```
 
 API keys are never logged or stored.
+
+### Anthropic `/v1/messages` (Claude Code, Anthropic SDK)
+
+```bash
+vexel proxy                                   # Anthropic only: -> https://api.anthropic.com
+vexel proxy --upstream https://my-gateway     # or any Anthropic-compatible gateway
+vexel proxy --target https://api.openai.com/v1   # both routes at once
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+```
+
+`POST /v1/messages` is forwarded with `x-api-key`, `authorization`,
+`anthropic-version` and `anthropic-beta` preserved; streaming (SSE) and plain
+responses are relayed unchanged. `/v1/messages/count_tokens` and other
+Anthropic-looking `/v1/*` calls pass through unpruned.
+
+Pruning is **`cache_control`-aware**: the last `cache_control` breakpoint across
+`messages` marks Anthropic's cached prefix, and every block at or before it is
+forwarded unchanged. `tools` and `system` are never modified, messages are never
+removed (duplicates become stubs), and `tool_use`, `thinking` and non-text blocks
+pass through untouched. A top-level (automatic) `cache_control` freezes the whole
+history. Note that agents which move a breakpoint onto the newest message each
+turn (Claude Code does) leave nothing after it to prune: that is the cache
+discount being preserved, by design.
+
+Each request logs what the upstream reported about caching:
+
+```
+vexel  9,120 -> 4,310 tok (52.7% saved, -4,810)  prune 0.4 ms  cache_safe=yes  usage in=12 out=340 cache_read=4,321 cache_write=567  json -> 200
+```
+
+Anthropic `in` excludes cached tokens; `cache_read` / `cache_write` are
+`cache_read_input_tokens` / `cache_creation_input_tokens`. For OpenAI upstreams
+`in` is `prompt_tokens` and `cache_read` is `prompt_tokens_details.cached_tokens`
+(streams report usage only when the client asks for it with `stream_options`).
+
+## Reversible local offloading (opt-in)
+
+```bash
+vexel proxy --offload-dir ~/.vexel/offload
+vexel prune --offload-dir ~/.vexel/offload < payload.json     # or: export VEXEL_OFFLOAD_DIR=...
+```
+
+Off by default. When on, a block Vexel would drop or compress that is at least
+200 tokens is first written verbatim to `<dir>/<sha256[:12]>.txt` and replaced by
+a one-line pointer, so an agent can read the original instead of re-running the
+command:
+
+```
+[Vexel offloaded 1,840 tokens -> /home/me/.vexel/offload/3f9a1c2b7d40.txt]
+```
+
+Files are content-addressed (same text, same file and pointer, so provider caches
+stay stable) and are the **raw, unredacted** original, so treat the directory like
+any other local agent log. Text mode (`vexel prune build.log`) keeps the pruned
+view and appends the pointer as its last line. Offloading exists only in the CLI;
+the stateless web API never writes payloads to disk.

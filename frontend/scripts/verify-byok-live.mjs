@@ -57,7 +57,7 @@ report.pageLoaded = true;
 
 // Provider is auto-detected from the API key field: empty key means local Ollama.
 await page.getByTestId("byok-detected").filter({ hasText: "Ollama" }).waitFor();
-await page.locator('input[list="byok-models"]').fill("gpt-oss:20b");
+await page.getByTestId("byok-model-select").selectOption("gpt-oss:20b");
 const prompt =
   "Summarize in one sentence: why deduplicate repeated tool logs? " +
   "Context: Duplicate probe: identical cookie header in 4 tool dumps. " +

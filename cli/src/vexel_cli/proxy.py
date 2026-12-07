@@ -1,15 +1,22 @@
-"""OpenAI-compatible local proxy that prunes `messages` before forwarding.
+"""Local proxy that prunes `messages` before forwarding.
 
-Requires the optional extra: `uv tool install "vexel-cli[proxy]"`.
+Routes:
+  POST /v1/chat/completions  OpenAI-compatible, forwarded to `--target`
+  POST /v1/messages          native Anthropic, forwarded to `--upstream`
+                             (cache_control-aware: the cached prefix is never touched)
+  everything else under /v1  relayed unchanged (Anthropic-looking requests go
+                             to `--upstream`, the rest to `--target`)
 
 Privacy: request headers are forwarded to the upstream only and are never
 logged or persisted. The single log line per request carries token counts,
-prune latency and cache safety, nothing else.
+prune latency, cache safety and the upstream's cache usage, nothing else.
+With `--offload-dir`, pruned payloads are written to that local directory only.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 import time
 from typing import Any, AsyncIterator, Callable
@@ -21,9 +28,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from vexel_cli.core import prune_messages
+from vexel_cli.core import prune_anthropic, prune_messages
 
 DEFAULT_EPOCH_THRESHOLD = 500
+DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
 RECENCY_TAIL = 4
 
 # Only these request headers reach the upstream (lower-case).
@@ -37,6 +45,15 @@ FORWARD_HEADERS = (
     "http-referer",  # OpenRouter attribution
     "x-title",
 )
+ANTHROPIC_FORWARD_HEADERS = (
+    "x-api-key",
+    "authorization",  # OAuth / gateway bearer tokens
+    "anthropic-version",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+    "content-type",
+    "accept",
+)
 # Hop-by-hop / length headers that must not be copied back to the client.
 _DROP_RESPONSE_HEADERS = {
     "content-length",
@@ -45,10 +62,13 @@ _DROP_RESPONSE_HEADERS = {
     "connection",
     "keep-alive",
 }
+_EMPTY_RESULT: dict[str, Any] = {
+    "before_tokens": 0, "after_tokens": 0, "saved_pct": 0.0, "cache_safe": True, "offloaded_blocks": 0,
+}
 
 
-def _upstream_headers(request: Request) -> dict[str, str]:
-    headers = {k: v for k, v in request.headers.items() if k.lower() in FORWARD_HEADERS}
+def _upstream_headers(request: Request, allowed: tuple[str, ...] = FORWARD_HEADERS) -> dict[str, str]:
+    headers = {k: v for k, v in request.headers.items() if k.lower() in allowed}
     # Ask for identity so streamed bytes can be relayed exactly as received.
     headers["accept-encoding"] = "identity"
     return headers
@@ -58,98 +78,244 @@ def _response_headers(resp: httpx.Response) -> dict[str, str]:
     return {k: v for k, v in resp.headers.items() if k.lower() not in _DROP_RESPONSE_HEADERS}
 
 
-def format_log_line(result: dict[str, Any], prune_ms: float, status: int | str, stream: bool) -> str:
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def extract_usage(obj: Any) -> dict[str, int]:
+    """Normalized token usage from an Anthropic or OpenAI response / SSE event.
+
+    Keys (when present): in, out, cache_read, cache_write.
+    Anthropic: `in` is input_tokens, which EXCLUDES cached tokens;
+    cache_read / cache_write come from cache_read_input_tokens /
+    cache_creation_input_tokens. OpenAI: `in` is prompt_tokens (all input)
+    and cache_read is prompt_tokens_details.cached_tokens.
+    """
+    if not isinstance(obj, dict):
+        return {}
+    message = obj.get("message")  # Anthropic `message_start` event
+    for raw in (obj.get("usage"), message.get("usage") if isinstance(message, dict) else None):
+        if not isinstance(raw, dict):
+            continue
+        if "prompt_tokens" in raw or "completion_tokens" in raw:
+            details = raw.get("prompt_tokens_details")
+            found = {
+                "in": _int(raw.get("prompt_tokens")),
+                "out": _int(raw.get("completion_tokens")),
+                "cache_read": _int(details.get("cached_tokens")) if isinstance(details, dict) else None,
+            }
+        else:
+            details = raw.get("input_tokens_details")  # OpenAI Responses-style
+            found = {
+                "in": _int(raw.get("input_tokens")),
+                "out": _int(raw.get("output_tokens")),
+                "cache_read": _int(raw.get("cache_read_input_tokens"))
+                if "cache_read_input_tokens" in raw
+                else (_int(details.get("cached_tokens")) if isinstance(details, dict) else None),
+                "cache_write": _int(raw.get("cache_creation_input_tokens")),
+            }
+        found = {k: v for k, v in found.items() if v is not None}
+        if found:
+            return found
+    return {}
+
+
+class UsageTap:
+    """Reads usage out of an SSE stream without altering a single byte of it."""
+
+    _MAX_LINE = 1 << 20
+
+    def __init__(self) -> None:
+        self.usage: dict[str, int] = {}
+        self._buf = b""
+
+    def feed(self, chunk: bytes) -> None:
+        *lines, self._buf = (self._buf + chunk).split(b"\n")
+        if len(self._buf) > self._MAX_LINE:
+            self._buf = b""
+        for line in lines:
+            self._line(line)
+
+    def finish(self) -> None:
+        self._line(self._buf)
+        self._buf = b""
+
+    def _line(self, line: bytes) -> None:
+        line = line.strip()
+        if not line.startswith(b"data:") or b"usage" not in line:
+            return
+        try:
+            self.usage.update(extract_usage(json.loads(line[5:])))
+        except ValueError:
+            pass
+
+
+def format_log_line(
+    result: dict[str, Any],
+    prune_ms: float,
+    status: int | str,
+    stream: bool,
+    usage: dict[str, int] | None = None,
+) -> str:
     saved = result["before_tokens"] - result["after_tokens"]
+    extras = ""
+    if result.get("offloaded_blocks"):
+        extras += f"offloaded={result['offloaded_blocks']}  "
+    if usage:
+        shown = " ".join(f"{k}={usage[k]:,}" for k in ("in", "out", "cache_read", "cache_write") if k in usage)
+        extras += f"usage {shown}  "
     return (
         f"vexel  {result['before_tokens']:,} -> {result['after_tokens']:,} tok "
         f"({result['saved_pct']}% saved, -{saved:,})  "
         f"prune {prune_ms:.2f} ms  "
         f"cache_safe={'yes' if result['cache_safe'] else 'no'}  "
+        f"{extras}"
         f"{'stream' if stream else 'json'} -> {status}"
     )
 
 
+def _error(message: str, status: int, anthropic: bool) -> JSONResponse:
+    if anthropic:
+        payload = {"type": "error", "error": {"type": "api_error", "message": message}}
+    else:
+        payload = {"error": {"message": message}}
+    return JSONResponse(payload, status_code=status)
+
+
+def _anthropic_base(upstream: str) -> str:
+    base = upstream.rstrip("/")
+    return base[: -len("/v1")] if base.endswith("/v1") else base
+
+
 def create_app(
-    target: str,
+    target: str | None = None,
     *,
+    upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
     epoch_threshold: int = DEFAULT_EPOCH_THRESHOLD,
+    offload: Any = None,
     client: httpx.AsyncClient | None = None,
     log: Callable[[str], None] | None = None,
 ) -> Starlette:
-    base = target.rstrip("/")
+    base = target.rstrip("/") if target else None
+    anthropic_base = _anthropic_base(upstream)
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
     emit = log or (lambda line: print(line, file=sys.stderr, flush=True))
 
-    async def chat_completions(request: Request) -> Response:
+    async def read_body(request: Request, anthropic: bool) -> dict[str, Any] | JSONResponse:
         try:
             body = await request.json()
         except ValueError:
-            return JSONResponse({"error": {"message": "invalid JSON body"}}, status_code=400)
+            return _error("invalid JSON body", 400, anthropic)
         if not isinstance(body, dict):
-            return JSONResponse({"error": {"message": "body must be a JSON object"}}, status_code=400)
+            return _error("body must be a JSON object", 400, anthropic)
+        return body
 
-        messages = body.get("messages")
-        result: dict[str, Any] = {
-            "before_tokens": 0, "after_tokens": 0, "saved_pct": 0.0, "cache_safe": True,
-        }
-        prune_ms = 0.0
-        if isinstance(messages, list) and all(isinstance(m, dict) for m in messages):
-            start = time.perf_counter()
-            result = prune_messages(
-                messages,
-                epoch_token_threshold=epoch_threshold,
-                recency_tail=RECENCY_TAIL,
-            )
-            prune_ms = (time.perf_counter() - start) * 1000
-            body = {**body, "messages": result["messages"]}
-
+    async def forward(
+        url: str,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        result: dict[str, Any],
+        prune_ms: float,
+        anthropic: bool,
+    ) -> Response:
         stream = bool(body.get("stream"))
-        url = f"{base}/chat/completions"
-        headers = _upstream_headers(request)
         try:
             if stream:
-                upstream = await http.send(
+                resp = await http.send(
                     http.build_request("POST", url, json=body, headers=headers),
                     stream=True,
                 )
-                emit(format_log_line(result, prune_ms, upstream.status_code, True))
-                return StreamingResponse(
-                    upstream.aiter_raw(),
-                    status_code=upstream.status_code,
-                    headers=_response_headers(upstream),
-                    background=BackgroundTask(upstream.aclose),
-                )
-            upstream = await http.post(url, json=body, headers=headers)
+            else:
+                resp = await http.post(url, json=body, headers=headers)
         except httpx.HTTPError as exc:
             emit(format_log_line(result, prune_ms, f"upstream error ({type(exc).__name__})", stream))
-            return JSONResponse(
-                {"error": {"message": f"vexel proxy could not reach upstream: {type(exc).__name__}"}},
-                status_code=502,
-            )
-        emit(format_log_line(result, prune_ms, upstream.status_code, False))
-        return Response(
-            upstream.content,
-            status_code=upstream.status_code,
-            headers=_response_headers(upstream),
+            return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
+
+        if not stream:
+            usage: dict[str, int] = {}
+            if resp.status_code < 400:
+                with contextlib.suppress(ValueError):
+                    usage = extract_usage(resp.json())
+            emit(format_log_line(result, prune_ms, resp.status_code, False, usage))
+            return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
+
+        async def relay() -> AsyncIterator[bytes]:
+            tap = UsageTap()
+            try:
+                async for chunk in resp.aiter_raw():
+                    tap.feed(chunk)
+                    yield chunk  # relayed exactly as received
+            finally:
+                tap.finish()
+                emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
+
+        return StreamingResponse(
+            relay(),
+            status_code=resp.status_code,
+            headers=_response_headers(resp),
+            background=BackgroundTask(resp.aclose),
         )
 
-    async def passthrough(request: Request) -> Response:
-        """Other /v1 routes (e.g. /v1/models) are relayed without pruning."""
-        path = request.path_params["path"]
+    def prune(body: dict[str, Any], anthropic: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
+        """(possibly pruned body, telemetry, prune ms). Fails open: a body Vexel
+        cannot parse is forwarded untouched rather than rejected."""
+        messages = body.get("messages")
+        if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
+            return body, dict(_EMPTY_RESULT), 0.0
+        start = time.perf_counter()
         try:
-            upstream = await http.request(
+            if anthropic:
+                result = prune_anthropic(
+                    body, epoch_token_threshold=epoch_threshold, recency_tail=RECENCY_TAIL, offload=offload
+                )
+                pruned = result["body"]
+            else:
+                result = prune_messages(
+                    messages, epoch_token_threshold=epoch_threshold, recency_tail=RECENCY_TAIL, offload=offload
+                )
+                pruned = {**body, "messages": result["messages"]}
+        except Exception:  # noqa: BLE001 - never block a request on a pruning bug
+            return body, dict(_EMPTY_RESULT), 0.0
+        return pruned, result, (time.perf_counter() - start) * 1000
+
+    async def chat_completions(request: Request) -> Response:
+        if base is None:
+            return _error("vexel proxy has no --target configured for /v1/chat/completions", 404, False)
+        body = await read_body(request, False)
+        if isinstance(body, JSONResponse):
+            return body
+        body, result, prune_ms = prune(body, False)
+        return await forward(f"{base}/chat/completions", body, _upstream_headers(request), result, prune_ms, False)
+
+    async def anthropic_messages(request: Request) -> Response:
+        body = await read_body(request, True)
+        if isinstance(body, JSONResponse):
+            return body
+        body, result, prune_ms = prune(body, True)
+        headers = _upstream_headers(request, ANTHROPIC_FORWARD_HEADERS)
+        return await forward(f"{anthropic_base}/v1/messages", body, headers, result, prune_ms, True)
+
+    async def passthrough(request: Request) -> Response:
+        """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens) are relayed without pruning."""
+        path = request.path_params["path"]
+        anthropic = path == "messages" or path.startswith("messages/") or "anthropic-version" in request.headers
+        if anthropic:
+            url, allowed = f"{anthropic_base}/v1/{path}", ANTHROPIC_FORWARD_HEADERS
+        elif base is None:
+            return _error("vexel proxy has no --target configured", 404, False)
+        else:
+            url, allowed = f"{base}/{path}", FORWARD_HEADERS
+        try:
+            resp = await http.request(
                 request.method,
-                f"{base}/{path}",
+                url,
                 params=request.query_params,
                 content=await request.body(),
-                headers=_upstream_headers(request),
+                headers=_upstream_headers(request, allowed),
             )
         except httpx.HTTPError as exc:
-            return JSONResponse(
-                {"error": {"message": f"vexel proxy could not reach upstream: {type(exc).__name__}"}},
-                status_code=502,
-            )
-        return Response(upstream.content, status_code=upstream.status_code, headers=_response_headers(upstream))
+            return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
+        return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -160,23 +326,39 @@ def create_app(
     return Starlette(
         routes=[
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
+            Route("/v1/messages", anthropic_messages, methods=["POST"]),
             Route("/v1/{path:path}", passthrough, methods=["GET", "POST", "DELETE"]),
         ],
         lifespan=lifespan,
     )
 
 
-def serve(target: str, port: int, host: str, epoch_threshold: int) -> None:
+def serve(
+    target: str | None,
+    port: int,
+    host: str,
+    epoch_threshold: int,
+    upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
+    offload_dir: str | None = None,
+) -> None:
     import uvicorn
 
+    from vexel_cli.offload import Offloader
+
+    offload = Offloader(offload_dir) if offload_dir else None
+    routes = []
+    if target:
+        routes.append(f"chat/completions -> {target.rstrip('/')}")
+    routes.append(f"messages -> {_anthropic_base(upstream)}")
     print(
-        f"vexel proxy  http://{host}:{port}/v1  ->  {target.rstrip('/')}  "
-        f"(epoch_threshold={epoch_threshold})",
+        f"vexel proxy  http://{host}:{port}/v1  ({'; '.join(routes)})  "
+        f"epoch_threshold={epoch_threshold}"
+        + (f"  offload_dir={offload.directory}" if offload else ""),
         file=sys.stderr,
         flush=True,
     )
     uvicorn.run(
-        create_app(target, epoch_threshold=epoch_threshold),
+        create_app(target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload),
         host=host,
         port=port,
         access_log=False,  # one Vexel line per request instead

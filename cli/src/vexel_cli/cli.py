@@ -1,7 +1,8 @@
 """Vexel CLI — deterministic context pruning for LLM agent loops.
 
-Every command uses only the Python standard library and runs fully locally,
-except `vexel proxy`, which needs the optional `[proxy]` extra.
+Everything runs locally. `vexel prune` / `wrap` / hooks use only the standard
+library; `vexel proxy` additionally uses httpx, starlette and uvicorn (installed
+with the package) and talks only to the upstream you point it at.
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import sys
 from pathlib import Path
 
 from vexel_cli import __version__
-from vexel_cli.core import prune_messages, prune_text
+from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
+from vexel_cli.offload import Offloader
 
 STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
@@ -64,12 +66,22 @@ def _as_messages(text: str) -> tuple[list[dict], dict | None] | None:
     return None
 
 
+def _offloader(args: argparse.Namespace) -> Offloader | None:
+    return Offloader(args.offload_dir) if getattr(args, "offload_dir", None) else None
+
+
 def _prune_messages_cmd(args: argparse.Namespace, messages: list[dict], wrapper: dict | None) -> None:
-    result = prune_messages(
-        messages,
-        epoch_token_threshold=args.epoch_threshold,
-        recency_tail=args.recency_tail,
-    )
+    options = {
+        "epoch_token_threshold": args.epoch_threshold,
+        "recency_tail": args.recency_tail,
+        "offload": _offloader(args),
+    }
+    body = {**(wrapper or {}), "messages": messages}
+    if is_anthropic_body(body):
+        # Anthropic content blocks: honour cache_control, never touch tool_use/thinking.
+        result = prune_anthropic(body, **options)
+    else:
+        result = prune_messages(messages, **options)
     _record(result["before_tokens"], result["after_tokens"])
     if args.json:
         json.dump({k: v for k, v in result.items() if k != "messages"}, sys.stdout, indent=2)
@@ -97,6 +109,14 @@ def cmd_prune(args: argparse.Namespace) -> None:
 
     result = prune_text(text, max_lines=args.max_lines)
     _record(result["before_tokens"], result["after_tokens"])
+
+    # Text mode keeps the pruned view and appends a pointer to the full original.
+    offload = _offloader(args)
+    if offload is not None and result["after_tokens"] < result["before_tokens"]:
+        pointer = offload.offload(text, result["before_tokens"])
+        if pointer:
+            result["offloaded"] = pointer
+            result["pruned"] = result["pruned"].rstrip("\n") + "\n" + pointer + "\n"
 
     if args.json:
         json.dump(
@@ -261,11 +281,18 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         from vexel_cli.proxy import serve
     except ImportError:
         sys.stderr.write(
-            "vexel proxy needs extra dependencies. Install with:\n"
-            '  uv tool install "vexel-cli[proxy]"\n'
+            "vexel proxy could not import httpx / starlette / uvicorn. Reinstall with:\n"
+            "  uv tool install --reinstall vexel-cli\n"
         )
         sys.exit(1)
-    serve(args.target, args.port, args.host, args.epoch_threshold)
+    serve(
+        args.target,
+        args.port,
+        args.host,
+        args.epoch_threshold,
+        upstream=args.upstream,
+        offload_dir=args.offload_dir,
+    )
 
 
 # ── main ─────────────────────────────────────────────────────────────────
@@ -276,6 +303,11 @@ def main(argv: list[str] | None = None) -> None:
         description="Deterministic context pruning for LLM agent loops",
     )
     parser.add_argument("--version", action="version", version=f"vexel {__version__}")
+    offload_default = os.environ.get("VEXEL_OFFLOAD_DIR") or None
+    offload_help = (
+        "Opt-in: write large pruned blocks (>= 200 tokens) verbatim to <dir>/<sha256[:12]>.txt and leave a "
+        "one-line pointer so the original can be read back. Local disk only (default: off, or $VEXEL_OFFLOAD_DIR)"
+    )
     sub = parser.add_subparsers(dest="command")
 
     p_prune = sub.add_parser("prune", help="Prune text or a message array from file or stdin (fully local)")
@@ -286,15 +318,23 @@ def main(argv: list[str] | None = None) -> None:
         "--mode", choices=["auto", "text", "messages"], default="auto",
         help="auto: JSON message arrays / chat request bodies get message pruning, anything else text pruning",
     )
+    p_prune.add_argument("--offload-dir", default=offload_default, metavar="DIR", help=offload_help)
     p_prune.add_argument("--epoch-threshold", type=int, default=0,
                          help="Tail tokens per compaction epoch in messages mode (default: 0 = every call)")
     p_prune.add_argument("--recency-tail", type=int, default=4,
                          help="Most recent tail messages never compressed in messages mode (default: 4)")
 
-    p_proxy = sub.add_parser("proxy", help="OpenAI-compatible local proxy that prunes messages before forwarding")
-    p_proxy.add_argument("--target", required=True,
-                         help="Upstream base URL including /v1, e.g. https://api.openai.com/v1, "
-                              "https://openrouter.ai/api/v1, https://api.groq.com/openai/v1, http://localhost:11434/v1")
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Local proxy (OpenAI /v1/chat/completions + Anthropic /v1/messages) that prunes messages before forwarding",
+    )
+    p_proxy.add_argument("--target", default=None,
+                         help="OpenAI-compatible upstream base URL including /v1, e.g. https://api.openai.com/v1, "
+                              "https://openrouter.ai/api/v1, https://api.groq.com/openai/v1, http://localhost:11434/v1. "
+                              "Needed for /v1/chat/completions; omit when only proxying Anthropic")
+    p_proxy.add_argument("--upstream", default="https://api.anthropic.com",
+                         help="Anthropic upstream for /v1/messages (default: https://api.anthropic.com)")
+    p_proxy.add_argument("--offload-dir", default=offload_default, metavar="DIR", help=offload_help)
     p_proxy.add_argument("--port", type=int, default=4000, help="Local port (default: 4000)")
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_proxy.add_argument("--epoch-threshold", type=int, default=500,

@@ -89,14 +89,11 @@ python benchmarks/run_benchmark.py
 ### 1. Install
 
 ```bash
-# Core CLI only (zero external runtime dependencies)
+# CLI + local proxy (OpenAI-compatible and native Anthropic)
 uv tool install vexel-cli
 
-# CLI + Local OpenAI-compatible proxy (recommended)
-uv tool install "vexel-cli[proxy]"
-
 # Or with pip
-pip install "vexel-cli[proxy]"
+pip install vexel-cli
 
 ```
 
@@ -135,14 +132,15 @@ vexel  3,655 -> 315 tok (91.4% saved, -3,340)  prune 0.07 ms  cache_safe=yes  st
 ### 3. Provider & IDE Compatibility
 
 * **OpenAI-Compatible IDEs & Agents:** Works directly with Cursor, Cline, Roo Code, Continue, Windsurf, Aider, and custom OpenAI SDK apps by overriding the OpenAI Base URL.
-* **Claude Code / Native Anthropic API:** Anthropic's native `/v1/messages` format differs from OpenAI Chat Completions. Claude Code users can install Vexel context hooks via `vexel install`, or route through an OpenAI-compatible gateway such as OpenRouter or LiteLLM.
+* **Claude Code / Native Anthropic API:** `vexel proxy` also serves Anthropic's native `/v1/messages` (streaming included), forwarding to `https://api.anthropic.com` or `--upstream`. Pruning is `cache_control`-aware: nothing at or before your last cache breakpoint is touched, and the proxy logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`. Point Claude Code at it with `ANTHROPIC_BASE_URL=http://127.0.0.1:4000`. You can still install context hooks via `vexel install`.
+* **Reversible offloading (CLI only, opt-in):** `--offload-dir <path>` (or `VEXEL_OFFLOAD_DIR`) on `vexel proxy` / `vexel prune` saves large pruned blocks to `<path>/<sha256[:12]>.txt` and leaves a one-line pointer, so agents can read the original back. The hosted web API is stateless and never writes payloads to disk.
 
 ### 4. CLI Commands
 
 | Command | Description |
 | --- | --- |
-| `vexel proxy` | Start local OpenAI-compatible pruning proxy (`--port`, `--target`, `--epoch-threshold`, `--recency-tail`) |
-| `vexel prune` | Prune raw text, JSON message arrays, or chat payloads offline (`--mode`, `--epoch-threshold`, `--recency-tail`) |
+| `vexel proxy` | Start local pruning proxy for OpenAI-compatible and Anthropic `/v1/messages` (`--port`, `--target`, `--upstream`, `--epoch-threshold`, `--offload-dir`) |
+| `vexel prune` | Prune raw text, JSON message arrays, or chat/Anthropic payloads offline (`--mode`, `--epoch-threshold`, `--recency-tail`, `--offload-dir`) |
 | `vexel wrap` | Wrap a command and prune verbose stdout/stderr before passing to an LLM |
 | `vexel install` | Install Vexel context hooks into Cursor or Claude Code (`--global` or project-local) |
 
