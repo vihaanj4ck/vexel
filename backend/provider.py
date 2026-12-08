@@ -16,9 +16,18 @@ from backend.provider_catalog import (
     CUSTOM_PROVIDER,
     OPENAI_COMPATIBLE,
 )
+from backend.outbound import (
+    Deadline,
+    UpstreamDeadlineExceeded,
+    UpstreamResponseTooLarge,
+    capped_response_hook,
+    deadline_ms,
+    max_response_bytes,
+)
 from backend.security import (
     CustomEndpoint,
     UnsafeBaseUrl,
+    host_header,
     parse_custom_base_url,
     pinned_custom_target,
 )
@@ -862,15 +871,21 @@ class _HttpChatProvider:
             raise ProviderFailure("missing_api_key")
         started = time.perf_counter()
         headers, payload = self._request(prompt, key)
+        per_operation = self.config.timeout_ms / 1000
+        # One wall-clock budget for every attempt, backoff and body download;
+        # the hook caps each response body as it streams in (outbound.py).
+        deadline = Deadline(deadline_ms() / 1000)
         client = httpx.Client(
-            timeout=httpx.Timeout(self.config.timeout_ms / 1000),
+            timeout=httpx.Timeout(per_operation),
             trust_env=False,
             follow_redirects=False,
+            event_hooks={"response": [capped_response_hook(max_response_bytes(), deadline)]},
         )
         try:
             for attempt in range(1, self.config.gemini_max_attempts + 1):
                 call_started = time.perf_counter()
                 try:
+                    client.timeout = deadline.timeout(per_operation)
                     response = self._post(client, headers, payload)
                     if response.status_code >= 400:
                         raise self._status_error(response)
@@ -937,18 +952,23 @@ class _HttpChatProvider:
                         )
                         or category == "quota_exhausted"
                         or (delay is not None and delay > 5)
+                        or isinstance(error, UpstreamResponseTooLarge)
+                        or deadline.remaining() <= 0
                     ):
                         raise ProviderFailure(
                             category, diagnostic=diagnostic
                         ) from None
-                    time.sleep(
-                        delay
-                        if delay is not None
-                        else min(
-                            5.0,
-                            0.25 * 2 ** (attempt - 1) + random.uniform(0, 0.15),
+                    try:
+                        deadline.sleep(
+                            delay
+                            if delay is not None
+                            else min(
+                                5.0,
+                                0.25 * 2 ** (attempt - 1) + random.uniform(0, 0.15),
+                            )
                         )
-                    )
+                    except UpstreamDeadlineExceeded:
+                        raise ProviderFailure("timeout", diagnostic=diagnostic) from None
             raise ProviderFailure("provider_unavailable")
         finally:
             try:
@@ -1023,10 +1043,11 @@ class OpenAICompatibleProvider(_HttpChatProvider):
             raise ProviderFailure("invalid_request") from None
         literal = f"[{address}]" if ":" in address else address
         # Connect to the verified address; Host and SNI keep the real name so
-        # TLS certificate validation still applies to the intended host.
+        # TLS certificate validation still applies to the intended host. An
+        # IPv6 literal host is bracketed in Host, bare in SNI.
         return client.post(
             f"https://{literal}{self._endpoint.path}/chat/completions",
-            headers={**headers, "Host": host},
+            headers={**headers, "Host": host_header(host)},
             json=payload,
             extensions={"sni_hostname": host},
         )

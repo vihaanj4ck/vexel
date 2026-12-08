@@ -31,11 +31,24 @@ Defaults need no extra settings: `VEXEL_ENV=development`, Ollama (`gpt-oss:20b`)
    Startup fails if CORS is missing/invalid or if rate limiting is disabled in production. Demo and benchmark endpoints are off; enable deliberately with `VEXEL_ENABLE_DEMO=true` / `VEXEL_ENABLE_BENCHMARKS=true` (strict caps then apply: see `.env.example`). Gemini chat requests must carry the caller's own `api_key`.
 2. **Run a single worker** behind the proxy (see below). Rate limits, session bounds and heavy-run serialization are per process; multiple workers or instances multiply them and do not share session memory (persisted sessions reload from Supabase).
 
+   Your own reverse proxy on the same host:
+
    ```sh
    uvicorn backend.api:api \
      --host 127.0.0.1 --port 8000 --workers 1 \
      --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-server-header
    ```
+
+   Render (or a similar platform whose load balancer reaches the app over a private network and sets `X-Forwarded-For`):
+
+   ```sh
+   uvicorn backend.api:api \
+     --host 0.0.0.0 --port $PORT --workers 1 \
+     --proxy-headers --forwarded-allow-ips='10.0.0.0/8,172.16.0.0/12,192.168.0.0/16' \
+     --no-server-header
+   ```
+
+   With a list of trusted networks, uvicorn walks `X-Forwarded-For` from the right and uses the first address that is not trusted: the client as seen by the platform's proxy. Entries a client puts in the header itself sit further left and are ignored. **Never use `--forwarded-allow-ips='*'`:** uvicorn then takes the left-most entry, which the client controls, so any caller can pick a fresh rate-limit bucket per request. Confirm the proxy's peer address in your platform's logs and narrow the list if you can. This is the one production command; [SETUP.md](SETUP.md) points here.
 
 3. **Frontend:** `NEXT_PUBLIC_VEXEL_API_URL=https://api.example.com npm run build && npm run start`. The URL is baked in at build time and also added to the CSP `connect-src`.
 4. **Reverse proxy / gateway (strongly recommended).** Terminate TLS, redirect HTTP to HTTPS, and enforce request size, connection and rate limits in front of both apps. Set `X-Forwarded-For` from the real client address and trust only your proxy via `--forwarded-allow-ips`. Without trusted proxy headers all clients share the proxy's IP bucket. The in-app limiter is a backstop, not a substitute.
@@ -45,7 +58,7 @@ Defaults need no extra settings: `VEXEL_ENV=development`, Ollama (`gpt-oss:20b`)
 
 ## Settings reference
 
-Allowlists, rate limits, resource bounds and demo/benchmark caps are all documented in `.env.example`. In summary: `VEXEL_GEMINI_ALLOWED_MODELS`, `VEXEL_OLLAMA_ALLOWED_MODELS`, `VEXEL_RATE_LIMIT_{CHAT,SESSIONS,DEMO,BENCHMARK,HEALTH,READ}` (`requests/seconds`), `VEXEL_MAX_REQUEST_BYTES`, `VEXEL_MAX_SESSIONS`, `VEXEL_SESSION_TTL_SECONDS`, `VEXEL_MAX_EVENTS_PER_SESSION`, `VEXEL_MAX_METRICS_PER_SESSION`, `VEXEL_ENABLE_DEMO`, `VEXEL_ENABLE_BENCHMARKS`, `VEXEL_DEMO_MAX_STEPS`, `VEXEL_BENCHMARK_MAX_REPEATS`, `VEXEL_BENCHMARK_MAX_STEPS`, `VEXEL_MAX_CONCURRENT_HEAVY_RUNS`.
+Allowlists, rate limits, resource bounds and demo/benchmark caps are all documented in `.env.example`. In summary: `VEXEL_GEMINI_ALLOWED_MODELS`, `VEXEL_OLLAMA_ALLOWED_MODELS`, `VEXEL_RATE_LIMIT_{CHAT,SESSIONS,DEMO,BENCHMARK,HEALTH,READ}` (`requests/seconds`), `VEXEL_MAX_REQUEST_BYTES`, `VEXEL_MAX_SESSIONS`, `VEXEL_SESSION_TTL_SECONDS`, `VEXEL_MAX_EVENTS_PER_SESSION`, `VEXEL_MAX_METRICS_PER_SESSION`, `VEXEL_ENABLE_DEMO`, `VEXEL_ENABLE_BENCHMARKS`, `VEXEL_DEMO_MAX_STEPS`, `VEXEL_BENCHMARK_MAX_REPEATS`, `VEXEL_BENCHMARK_MAX_STEPS`, `VEXEL_MAX_CONCURRENT_HEAVY_RUNS`, and for outbound provider/probe/custom-endpoint calls `VEXEL_OUTBOUND_WORKERS` (own thread pool, default 8), `VEXEL_UPSTREAM_DEADLINE_MS` (wall-clock cap per call including retries, default 120000) and `VEXEL_UPSTREAM_MAX_BYTES` (response body cap, default 8 MiB).
 
 ## Supabase schema and durability
 

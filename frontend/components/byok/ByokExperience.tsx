@@ -170,7 +170,7 @@ export function ByokExperience() {
                 ? "The provider rejected a models request with this key. You can still try a chat."
                 : verified?.valid === true
                   ? "Key verified against the provider's models list"
-                  : undefined
+                  : (verified?.message ?? undefined)
             }
             className={`inline-flex min-h-9 max-w-md items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[12px] leading-snug ${
               keyUnknown

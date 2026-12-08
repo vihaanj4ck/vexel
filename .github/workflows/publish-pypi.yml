@@ -6,29 +6,82 @@ on:
       - "v*"
   workflow_dispatch:
 
+# Least privilege by default; only the publish job may mint an OIDC token.
+permissions:
+  contents: read
+
 jobs:
-  build:
+  test:
+    name: CLI tests before release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install the CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e cli pytest
+
+      - name: CLI tests
+        run: python -m pytest cli/tests -q
+
+  build:
+    name: Build sdist and wheel
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Tag must match the package version
+        if: startsWith(github.ref, 'refs/tags/')
+        working-directory: cli
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match cli/pyproject.toml version $version (expected v$version)"
+            exit 1
+          fi
+          echo "Tag $TAG matches version $version"
+
       - name: Build sdist and wheel
         working-directory: cli
-        run: uv build
-      - uses: actions/upload-artifact@v4
+        run: uv build --no-sources
+
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: cli/dist/
+          if-no-files-found: error
 
   publish:
+    name: Publish to PyPI
     needs: build
+    # A manual run builds and tests only; publishing needs a pushed v* tag.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
+
+      # skip-existing stays off: re-publishing an existing version must fail loudly.
       - uses: pypa/gh-action-pypi-publish@release/v1

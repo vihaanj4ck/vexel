@@ -25,8 +25,12 @@ SECRET = re.compile(
 PATH = re.compile(
     r"(?:^|\s)(?:[./~][\w./-]+|[\w.-]+/[\w./-]+\.(?:py|js|ts|json|yaml|yml))(?=\s|:|$)"
 )
+# Plain words case-insensitively, plus CamelCase exception names (KeyError,
+# AssertionError, RuntimeException) whose "Error" has no word boundary before
+# it. Kept in step with the CLI package's ERROR_RE.
 ERROR = re.compile(
-    r"(?i)\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b"
+    r"(?i:\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b)"
+    r"|[A-Za-z_]\w*(?:Error|Exception)\b"
 )
 CONSTRAINT = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"

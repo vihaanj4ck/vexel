@@ -13,7 +13,7 @@ import re
 import socket
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import urlparse
@@ -164,22 +164,44 @@ def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
     return None
 
 
+# IPv6 ranges that can reach IPv4 or local networks but that some Python
+# versions' `is_global` still reports as global. Always refused.
+_BLOCKED_V6 = tuple(
+    ipaddress.IPv6Network(net)
+    for net in (
+        "::/96",            # IPv4-compatible (deprecated): ::7f00:1 == 127.0.0.1
+        "::ffff:0:0/96",    # IPv4-mapped
+        "::ffff:0:0:0/96",  # IPv4-translated (SIIT, RFC 2765)
+        "64:ff9b:1::/48",   # local-use NAT64 (RFC 8215)
+        "fec0::/10",        # site-local (deprecated, RFC 3879)
+    )
+)
+
+
 def is_public_address(value: str) -> bool:
     """True only for a globally routable unicast address.
 
     Rejects loopback, link-local (169.254.0.0/16, fe80::/10), RFC1918 and ULA
     private ranges, CGNAT, multicast, unspecified and reserved space, including
-    when an IPv4 address is wrapped in an IPv6 one.
+    when an IPv4 address is wrapped in an IPv6 one, and IPv6 ranges that
+    translate to IPv4 or stay site-local (see _BLOCKED_V6).
     """
     try:
         ip = ipaddress.ip_address(value.split("%", 1)[0])
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in net for net in _BLOCKED_V6):
+            return False
         inner = _embedded_ipv4(ip)
         if inner is not None and not is_public_address(str(inner)):
             return False
     return ip.is_global and not ip.is_multicast
+
+
+def host_header(host: str) -> str:
+    """Host header value: an IPv6 literal must be bracketed (RFC 7230 §5.4)."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
 _NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)", re.IGNORECASE)
@@ -426,15 +448,31 @@ def bucket_for(method: str, path: str) -> str | None:
 
 
 class RateLimiter:
+    """Sliding-window limiter keyed by (bucket, client).
+
+    Keys live in an LRU-ordered dict capped at ``max_keys``: each check moves
+    its key to the end, drops at most a couple of expired keys from the front
+    and, past the cap, evicts the least recently used key. Per-request work is
+    O(1) however many clients are tracked (no full-table scan under the lock).
+    An evicted client merely starts a fresh window.
+    """
+
+    _EXPIRED_SWEEP_PER_CHECK = 2
+
     def __init__(
         self,
         rules: dict[str, tuple[int, int]],
         clock: Callable[[], float] = time.monotonic,
+        max_keys: int = _MAX_TRACKED_KEYS,
     ):
         self.rules = rules
         self.clock = clock
-        self._hits: dict[tuple[str, str], deque[float]] = {}
+        self.max_keys = max(1, max_keys)
+        self._hits: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
         self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._hits)
 
     @classmethod
     def from_env(cls) -> "RateLimiter":
@@ -463,25 +501,32 @@ class RateLimiter:
             return None
         limit, window = rule
         now = self.clock()
+        key = (bucket, client)
         with self._lock:
-            if len(self._hits) > _MAX_TRACKED_KEYS:
-                self._prune(now)
-            hits = self._hits.setdefault((bucket, client), deque())
+            hits = self._hits.get(key)
+            if hits is None:
+                hits = self._hits[key] = deque()
+            else:
+                self._hits.move_to_end(key)
             while hits and now - hits[0] >= window:
                 hits.popleft()
             if len(hits) >= limit:
                 return max(1, math.ceil(hits[0] + window - now))
             hits.append(now)
+            self._sweep(now)
             return None
 
-    def _prune(self, now: float) -> None:
-        for key in list(self._hits):
-            window = self.rules.get(key[0], (0, 0))[1]
-            hits = self._hits[key]
-            while hits and now - hits[0] >= window:
-                hits.popleft()
-            if not hits:
-                del self._hits[key]
+    def _sweep(self, now: float) -> None:
+        """Bounded housekeeping: drop up to a few expired keys from the LRU
+        end, then evict least recently used keys past the cap."""
+        for _ in range(self._EXPIRED_SWEEP_PER_CHECK):
+            oldest_key, oldest = next(iter(self._hits.items()))
+            window = self.rules.get(oldest_key[0], (0, 0))[1]
+            if oldest and now - oldest[-1] < window:
+                break
+            del self._hits[oldest_key]
+        while len(self._hits) > self.max_keys:
+            self._hits.popitem(last=False)
 
 
 def _client_ip(scope: Scope) -> str:

@@ -252,6 +252,7 @@ def test_chat_reports_vexel_usage_without_inventing_baseline(monkeypatch):
     headers = {"X-Session-Token": session["session_token"]}
     payload = {
         "session_id": session["id"],
+        "comparison_enabled": True,
         "items": [
             {"id": "task", "role": "user", "content": "Explain binary search."},
             {

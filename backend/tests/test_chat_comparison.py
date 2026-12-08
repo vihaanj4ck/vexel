@@ -32,9 +32,11 @@ def _session(client):
 
 
 def _chat(client, session, headers, **extra):
+    # The web UI always sends comparison_enabled; omitting it means off (S7).
     body = {
         "session_id": session["id"],
         "items": [{"id": "task", "role": "user", "content": "Explain lists."}],
+        "comparison_enabled": True,
     }
     body.update(extra)
     return client.post("/v1/chat/completions", json=body, headers=headers)
@@ -54,19 +56,30 @@ class TrackingProvider:
         return self.inner.complete(prompt, api_key, json_mode)
 
 
-def test_demo_defaults_comparison_enabled(monkeypatch):
+def test_api_defaults_comparison_off_when_omitted(monkeypatch):
+    # A direct API client that omits comparison_enabled must not pay for a
+    # second (baseline) provider call.
     api_module = _isolated(monkeypatch)
+    calls = []
 
     def complete(self, prompt, api_key=None, json_mode=False):
         # Never reach a real Ollama daemon (absent in CI).
+        calls.append(json_mode)
         return ProviderResult("stub-answer", 50, 10, total_tokens=60)
 
     monkeypatch.setattr(OllamaProvider, "complete", complete)
     client = TestClient(api_module.api)
     session, headers = _session(client)
-    response = _chat(client, session, headers).json()
-    assert response["comparison_enabled"] is True
-    assert response["comparison"]["enabled"] is True
+    body = {
+        "session_id": session["id"],
+        "items": [{"id": "task", "role": "user", "content": "Explain lists."}],
+    }
+    response = client.post("/v1/chat/completions", json=body, headers=headers).json()
+    assert response["comparison_enabled"] is False
+    assert response["comparison"]["enabled"] is False
+    assert calls.count(False) == 1  # one main call, no baseline arm
+    explicit = _chat(client, session, headers).json()
+    assert explicit["comparison_enabled"] is True and calls.count(False) == 3
 
 
 def test_demo_runs_baseline_and_vexel_with_same_provider(monkeypatch):

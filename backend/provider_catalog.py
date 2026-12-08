@@ -3,6 +3,12 @@
 One registry drives detection, the chat adapters and the model allowlists. The
 API key is only ever used as a request header for one models-list call; it is
 never logged, stored or echoed back.
+
+Only keys with an unambiguous vendor prefix (`AIza`, `AQ.`, `sk-ant-`,
+`sk-proj-`, `gsk_`, `sk-or-v1-`, `xai-`, ...) are probed automatically. A key
+whose format several vendors share (bare `sk-` + hex/alphanumerics, 64-char
+hex, UUIDs, prefixless alphanumerics) is never sent to a guessed vendor: it is
+probed only once the user explicitly picks the provider (`override`).
 """
 
 from __future__ import annotations
@@ -13,7 +19,11 @@ from dataclasses import dataclass
 
 import httpx
 
+from backend.outbound import Deadline, capped_response_hook
+
 PROBE_TIMEOUT_SECONDS = 4.0
+PROBE_DEADLINE_SECONDS = 10.0  # whole probe, however slowly the host answers
+PROBE_MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # models lists are well under this
 
 
 @dataclass(frozen=True)
@@ -170,20 +180,26 @@ _DISTINCT: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("nvidia", r"nvapi-[a-zA-Z0-9_-]{64}"),
         ("cerebras", r"csk-[a-zA-Z0-9]{48}"),
         ("together", r"tgp_v1_[a-zA-Z0-9_-]{32,}"),
-        ("together", r"[a-f0-9]{64}"),
     )
 )
 
-# (pattern, default, candidates). Candidates always include the default.
+# (pattern, default, candidates). Candidates always include the default. These
+# formats carry no vendor prefix, so the detected provider is only a guess and
+# the key is never probed until the user picks the provider explicitly.
 _AMBIGUOUS: tuple[tuple[re.Pattern[str], str, tuple[str, ...]], ...] = (
     (re.compile(r"sk-[a-f0-9]{32}"), "deepseek", ("deepseek", "moonshot", "dashscope", "minimax")),
     # Legacy OpenAI keys are also "sk-" + 48 alphanumerics, so OpenAI is offered too.
     (re.compile(r"sk-[a-zA-Z0-9]{48}"), "siliconflow", ("siliconflow", "moonshot", "openai")),
+    (re.compile(r"[a-f0-9]{64}"), "together", ("together",)),  # legacy Together; any 256-bit hex
     (re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), "sambanova", ("sambanova",)),
     (re.compile(r"[a-zA-Z0-9]{40}"), "cohere", ("cohere",)),
+    # Prefixless 32 alphanumerics (Mistral), but not pure hex (any MD5-like token).
+    (re.compile(r"(?![a-fA-F0-9]{32}$)[a-zA-Z0-9]{32}"), "mistral", ("mistral",)),
 )
-_MISTRAL = re.compile(r"[a-zA-Z0-9]{32}")
-_PURE_HEX = re.compile(r"[a-f0-9]{32}", re.IGNORECASE)
+AMBIGUOUS_MESSAGE = (
+    "This key format is shared by several providers, so it was not sent anywhere. "
+    "Choose the provider to verify it."
+)
 
 _UNSUPPORTED: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("elevenlabs", re.compile(r"sk_[a-f0-9]{48}")),
@@ -197,6 +213,9 @@ class Match:
     provider: str  # a registry id, "ollama", "unsupported" or "unknown"
     candidates: tuple[str, ...] = ()
     message: str | None = None
+    # No vendor prefix: `provider` is a guess unless the user chose it.
+    ambiguous: bool = False
+    chosen: bool = False  # the user explicitly selected `provider` (override)
 
 
 def match_key(api_key: str | None, override: str | None = None) -> Match:
@@ -209,10 +228,13 @@ def match_key(api_key: str | None, override: str | None = None) -> Match:
             return Match(pid)
     for rx, default, candidates in _AMBIGUOUS:
         if rx.fullmatch(key):
-            chosen = override if override in candidates else default
-            return Match(chosen, candidates if len(candidates) > 1 else ())
-    if _MISTRAL.fullmatch(key) and not _PURE_HEX.fullmatch(key):
-        return Match("mistral")
+            explicit = override in candidates
+            return Match(
+                override if explicit else default,
+                candidates if len(candidates) > 1 else (),
+                ambiguous=True,
+                chosen=explicit,
+            )
     for name, rx in _UNSUPPORTED:
         if rx.fullmatch(key):
             return Match("unsupported", message=UNSUPPORTED_MESSAGES[name])
@@ -332,9 +354,20 @@ def probe(
     key = (api_key or "").strip()
     pool = tuple(allowed.get(provider, ())) if allowed else ()
     candidates = pool or spec.models
+    if match.ambiguous and not match.chosen:
+        # Never leak a prefixless key to a vendor we only guessed.
+        return Detection(
+            match.provider, LABELS[match.provider], None,
+            candidates[0] if candidates else None, tuple(candidates), "curated",
+            match.candidates, AMBIGUOUS_MESSAGE,
+        )
     owned = client is None
     http = client or httpx.Client(
-        timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS), trust_env=False
+        timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS),
+        trust_env=False,
+        follow_redirects=False,
+        event_hooks={"response": [capped_response_hook(
+            PROBE_MAX_RESPONSE_BYTES, Deadline(PROBE_DEADLINE_SECONDS))]},
     )
     headers = _headers(provider, key)
 

@@ -68,13 +68,14 @@ const DISTINCT: [ProviderId, RegExp][] = [
   ["nvidia", /^nvapi-[a-zA-Z0-9_-]{64}$/],
   ["cerebras", /^csk-[a-zA-Z0-9]{48}$/],
   ["together", /^tgp_v1_[a-zA-Z0-9_-]{32,}$/],
-  ["together", /^[a-f0-9]{64}$/],
 ];
 
+// No vendor prefix: the backend never probes these until the user picks a provider.
 const AMBIGUOUS: [RegExp, ProviderId, ProviderId[]][] = [
   [/^sk-[a-f0-9]{32}$/, "deepseek", ["deepseek", "moonshot", "dashscope", "minimax"]],
   // Legacy OpenAI keys are also "sk-" + 48 alphanumerics, so OpenAI is offered too.
   [/^sk-[a-zA-Z0-9]{48}$/, "siliconflow", ["siliconflow", "moonshot", "openai"]],
+  [/^[a-f0-9]{64}$/, "together", ["together"]], // legacy Together; any 256-bit hex
   [/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, "sambanova", ["sambanova"]],
   [/^[a-zA-Z0-9]{40}$/, "cohere", ["cohere"]],
 ];

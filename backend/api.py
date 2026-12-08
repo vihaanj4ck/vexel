@@ -56,6 +56,7 @@ from backend.models import (
     SessionCreate,
 )
 from backend.optimizer import AnalyzerBudget, keep_all, optimize
+from backend.outbound import run_outbound
 from backend.provider_catalog import (
     CURATED_MODELS,
     CUSTOM_PROVIDER,
@@ -342,7 +343,7 @@ async def detect_provider_endpoint(data: ProviderDetectRequest):
         provider: allowed_models(provider, _default_model(base, provider))
         for provider in KEYED_PROVIDERS
     }
-    result = await asyncio.to_thread(
+    result = await run_outbound(
         probe_provider,
         data.api_key,
         allowed,
@@ -415,7 +416,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             )
         try:
             # DNS lookup: keep it off the event loop.
-            endpoint = await asyncio.to_thread(
+            endpoint = await run_outbound(
                 validate_custom_base_url, data.base_url or ""
             )
         except UnsafeBaseUrl as error:
@@ -465,9 +466,9 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
     # The analyzer is a Gemini model. A caller's OpenAI/Anthropic/Groq key
     # cannot pay for it, so those requests use deterministic pruning only.
     analyzer_allowed = selected in ("ollama", "gemini")
-    comparison_on = (
-        True if data.comparison_enabled is None else data.comparison_enabled
-    )
+    # Off unless asked for: a comparison runs the provider twice (2x tokens).
+    # The web UI always sends the field; direct API clients opt in explicitly.
+    comparison_on = bool(data.comparison_enabled)
     started = time.perf_counter_ns()
     baseline_status_label = "not_attempted"
     baseline_input = baseline_output = baseline_total = None
@@ -480,7 +481,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
             baseline_usage,
             _baseline_diagnostic,
             _baseline_latency,
-        ) = await asyncio.to_thread(
+        ) = await run_outbound(
             invoke_main_llm, provider, baseline_prompt, data.api_key
         )
         baseline_status_label = comparison_arm_status(baseline_status)
@@ -494,7 +495,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         item.id: item.model_copy(deep=True) for item in data.items
     }
     result = (
-        await asyncio.to_thread(
+        await run_outbound(  # may call the analyzer model
             optimize,
             data.items,
             config,
@@ -524,7 +525,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
     pm_config = progress_memory_config()
     if pm_config.enabled:
         # Runs beside the optimizer (never inside it) and never raises.
-        prompt_items, progress_memory = await asyncio.to_thread(
+        prompt_items, progress_memory = await run_outbound(
             run_progress_memory,
             store=progress_store,
             session_id=data.session_id,
@@ -548,7 +549,7 @@ async def chat(data: ChatRequest, x_session_token: SessionToken = None):
         main_usage,
         main_diagnostic,
         main_latency,
-    ) = await asyncio.to_thread(invoke_main_llm, provider, prompt, data.api_key)
+    ) = await run_outbound(invoke_main_llm, provider, prompt, data.api_key)
     if status != "success":
         logging.warning("chat main provider %s", status)
     vexel_status_label = comparison_arm_status(status)
@@ -763,7 +764,7 @@ async def _demo_run(data: DemoRequest):
     session = await asyncio.to_thread(store.create, f"Demo: {task[0]}")
     config = settings()
     if data.execution_mode == "llm":
-        result = await asyncio.to_thread(
+        result = await run_outbound(
             run_llm_pair,
             task,
             config,
@@ -776,7 +777,7 @@ async def _demo_run(data: DemoRequest):
             analyzer_llm_provider(config),
         )
     else:
-        result = await asyncio.to_thread(
+        result = await run_outbound(
             run_pair,
             task,
             config,
@@ -814,7 +815,7 @@ async def run_benchmarks(data: BenchmarkRequest):
 async def _run_benchmarks(data: BenchmarkRequest):
     config = settings()
     if data.execution_mode == "llm":
-        result = await asyncio.to_thread(
+        result = await run_outbound(
             run_llm_benchmark,
             data.repeats,
             config,
@@ -825,7 +826,7 @@ async def _run_benchmarks(data: BenchmarkRequest):
             analyzer_llm_provider(config),
         )
     else:
-        result = await asyncio.to_thread(
+        result = await run_outbound(
             benchmark,
             data.repeats,
             config,

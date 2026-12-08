@@ -21,6 +21,7 @@ ARM_KEYS = {
     "requests", "input_tokens", "input_tokens_approx", "token_reduction_pct", "cache_weighted_cost",
     "cost_reduction_pct", "prefix_rewrites", "median_prune_latency_ms", "offloaded_blocks",
     "offload_recoveries", "pointers_found", "pointers_verified", "evidence", "evidence_retained",
+    "evidence_visible", "evidence_via_pointer", "evidence_total",
 }
 
 
@@ -58,6 +59,26 @@ def test_dry_run_shows_tail_tracking_saves_where_stateless_cannot(dry_report):
     assert tracked["token_reduction_pct"] > 20 and tracked["cost_reduction_pct"] > 20
     assert stateless["token_reduction_pct"] == 0.0  # v0.2: the trailing breakpoint froze everything
     assert tracked["pointers_verified"].split("/")[0] == tracked["pointers_verified"].split("/")[1] != "0"
+
+
+def test_fixed_prefix_projection_charges_one_cache_write_then_reads():
+    entry = {"requests": 4, "input_tokens": 1000, "cache_weighted_cost": 500}
+    tokens, cost = bench.with_fixed_prefix(entry, prefix=10_000)
+    assert tokens == 1000 + 4 * 10_000
+    assert cost == pytest.approx(500 + 10_000 * bench.CACHE_WRITE + 3 * 10_000 * bench.CACHE_READ)
+
+
+def test_dry_run_reports_net_savings_with_the_fixed_prefix_and_evidence_split(dry_report):
+    _, report = dry_report
+    arms = report["summary"]["arms"]
+    assert report["config"]["fixed_prefix_tokens"] == bench.FIXED_PREFIX_TOKENS == 15_000
+    tail, net = arms["vexel-messages"], arms["vexel-messages"]["fixed_prefix_projection"]
+    # The unprunable prefix dilutes the tail savings but never reverses them.
+    assert 0 < net["token_reduction_pct"] < tail["token_reduction_pct"]
+    assert 0 < net["cost_reduction_pct"] < tail["cost_reduction_pct"]
+    assert arms["baseline"]["fixed_prefix_projection"]["token_reduction_pct"] == 0
+    for summary in arms.values():
+        assert summary["evidence_visible"] + summary["evidence_via_pointer"] == summary["evidence_facts"]
 
 
 def test_dry_run_is_deterministic_apart_from_timing(tmp_path):

@@ -33,9 +33,11 @@ def _session(client):
 
 
 def _chat(client, session, headers, content, item_id="task", **extra):
+    # Like the web UI, which always sends comparison_enabled (omitted = off).
     body = {
         "session_id": session["id"],
         "items": [{"id": item_id, "role": "user", "content": content}],
+        "comparison_enabled": True,
     }
     body.update(extra)
     return client.post("/v1/chat/completions", json=body, headers=headers)
@@ -306,6 +308,7 @@ def test_analyzer_failure_keeps_context_and_still_calls_main(monkeypatch):
         headers=headers,
         json={
             "session_id": session["id"],
+            "comparison_enabled": True,
             "items": [
                 {
                     "id": "note",

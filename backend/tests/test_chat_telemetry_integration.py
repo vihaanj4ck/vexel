@@ -31,6 +31,7 @@ def _session(client):
 def _duplicate_tool_payload(session_id: str):
     return {
         "session_id": session_id,
+        "comparison_enabled": True,
         "items": [
             {"id": "task", "role": "user", "content": "Explain binary search."},
             {
@@ -177,6 +178,7 @@ def test_chat_negative_provider_savings_not_clamped(monkeypatch):
         json={
             "session_id": session["id"],
             "items": [{"id": "u", "role": "user", "content": "Hello."}],
+            "comparison_enabled": True,
         },
         headers=headers,
     ).json()
