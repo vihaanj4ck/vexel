@@ -1,13 +1,14 @@
 """Vexel CLI — deterministic context pruning for LLM agent loops.
 
-Everything runs locally. `vexel prune` / `wrap` / hooks use only the standard
-library; `vexel proxy` additionally uses httpx, starlette and uvicorn (installed
-with the package) and talks only to the upstream you point it at.
+Everything runs locally. `vexel prune` / `wrap` use only the standard library;
+`vexel proxy` additionally uses httpx, starlette and uvicorn (installed with the
+package) and talks only to the upstream you point it at.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -20,6 +21,21 @@ from vexel_cli.offload import Offloader
 
 STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
+LEGACY_HOOK_COMMAND = "vexel hook-post-tool"
+PROXY_HINT = (
+    "  To prune tool output automatically, run `vexel proxy` and point the agent at it,\n"
+    "  e.g. ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude"
+)
+
+
+def _utf8_stdio() -> None:
+    """Make stdout / stdin UTF-8 when they are not already (Windows pipes default
+    to cp1252, which cannot encode most non-Latin text or the `[×N]` marker)."""
+    for stream, encoding in ((sys.stdout, "utf-8"), (sys.stdin, "utf-8-sig")):
+        current = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        if current != "utf8" and hasattr(stream, "reconfigure"):
+            with contextlib.suppress(ValueError, OSError, AttributeError):
+                stream.reconfigure(encoding=encoding, errors="replace")
 
 
 def _load_stats() -> dict:
@@ -93,6 +109,7 @@ def _prune_messages_cmd(args: argparse.Namespace, messages: list[dict], wrapper:
 
 def cmd_prune(args: argparse.Namespace) -> None:
     # Fully local: no network access on this path.
+    _utf8_stdio()
     if args.file and args.file != "-":
         text = Path(args.file).read_text(encoding="utf-8", errors="replace")
     else:
@@ -108,15 +125,18 @@ def cmd_prune(args: argparse.Namespace) -> None:
             sys.exit(2)
 
     result = prune_text(text, max_lines=args.max_lines)
-    _record(result["before_tokens"], result["after_tokens"])
 
     # Text mode keeps the pruned view and appends a pointer to the full original.
+    # With --offload-dir, lines are trimmed only once the original is on disk.
     offload = _offloader(args)
     if offload is not None and result["after_tokens"] < result["before_tokens"]:
         pointer = offload.offload(text, result["before_tokens"])
         if pointer:
             result["offloaded"] = pointer
             result["pruned"] = result["pruned"].rstrip("\n") + "\n" + pointer + "\n"
+        else:
+            result = prune_text(text, max_lines=0)
+    _record(result["before_tokens"], result["after_tokens"])
 
     if args.json:
         json.dump(
@@ -135,80 +155,67 @@ def cmd_wrap(args: argparse.Namespace) -> None:
     cmd = args.cmd
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
+    # One stream, in the order the command wrote it; decoded as UTF-8 whatever
+    # the console code page, so no output can crash the decode.
     proc = subprocess.run(
         cmd,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
     )
-    combined = proc.stdout + proc.stderr
+    combined = proc.stdout or ""
+    _utf8_stdio()
     if len(combined) > CHAR_THRESHOLD:
         result = prune_text(combined, max_lines=getattr(args, "max_lines", 80))
         _record(result["before_tokens"], result["after_tokens"])
         sys.stdout.write(result["pruned"])
     else:
-        sys.stdout.write(proc.stdout)
-        sys.stderr.write(proc.stderr)
+        sys.stdout.write(combined)
+    sys.stdout.flush()
     sys.exit(proc.returncode)
 
 
-# ── vexel hook-post-tool ─────────────────────────────────────────────────
+# ── vexel hook-post-tool (deprecated) ────────────────────────────────────
 
 def cmd_hook_post_tool(_args: argparse.Namespace) -> None:
-    try:
-        payload = json.loads(sys.stdin.read())
-    except (json.JSONDecodeError, OSError):
-        sys.exit(0)
-
-    tool_response = payload.get("tool_response", "")
-    if not isinstance(tool_response, str):
-        tool_response = json.dumps(tool_response)
-
-    stdout_field = payload.get("stdout", "")
-    if isinstance(stdout_field, str) and len(stdout_field) > len(tool_response):
-        tool_response = stdout_field
-
-    if len(tool_response) <= CHAR_THRESHOLD:
-        sys.exit(0)
-
-    result = prune_text(tool_response)
-    _record(result["before_tokens"], result["after_tokens"])
-
-    output = {
-        "hookSpecificOutput": {
-            "updatedToolOutput": result["pruned"],
-        }
-    }
-    json.dump(output, sys.stdout)
-    sys.stdout.write("\n")
+    """No-op. v0.3.0 installed this as a Claude Code / Cursor PostToolUse hook,
+    but a PostToolUse hook cannot replace a built-in tool's output, so its
+    `updatedToolOutput` reply was never applied. It now exits 0 silently so
+    hooks left behind by v0.3.0 never error; `vexel install` removes them."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdin.read()
+    sys.exit(0)
 
 
 # ── vexel install ────────────────────────────────────────────────────────
 
 def cmd_install(args: argparse.Namespace) -> None:
-    from vexel_cli.templates import (
-        CLAUDE_SETTINGS_HOOK,
-        CLAUDE_SKILL,
-        CURSOR_HOOKS,
-        CURSOR_RULE,
-        CURSOR_SKILL,
-    )
+    from vexel_cli.templates import CLAUDE_SKILL, CURSOR_RULE, CURSOR_SKILL
 
     targets = args.target
     base = Path.home() if args.is_global else Path.cwd()
 
     installed: list[str] = []
+    removed = 0
 
     if targets in ("cursor", "all"):
-        _install_cursor(base, CURSOR_RULE, CURSOR_SKILL, CURSOR_HOOKS)
+        _install_cursor(base, CURSOR_RULE, CURSOR_SKILL)
+        removed += _remove_legacy_hooks(base / ".cursor" / "hooks.json")
         installed.append("Cursor")
 
     if targets in ("claude", "all"):
-        _install_claude(base, CLAUDE_SKILL, CLAUDE_SETTINGS_HOOK)
+        _install_claude(base, CLAUDE_SKILL)
+        removed += _remove_legacy_hooks(base / ".claude" / "settings.json")
         installed.append("Claude Code")
 
     if installed:
         print(f"Vexel installed for: {', '.join(installed)}")
         print(f"  Base: {base}")
+        if removed:
+            print(f"  Removed {removed} `{LEGACY_HOOK_COMMAND}` hook(s) installed by an earlier version.")
+        print("  No tool-output hook is installed: a PostToolUse hook cannot replace a built-in tool's output.")
+        print(PROXY_HINT)
     else:
         print("Nothing to install.")
 
@@ -221,42 +228,61 @@ def _write_if_absent(path: Path, content: str) -> bool:
     return True
 
 
-def _merge_json(path: Path, patch: dict) -> None:
-    existing: dict = {}
-    if path.exists():
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
-    _deep_merge(existing, patch)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+def _strip_legacy_hooks(node: object) -> tuple[object, int]:
+    """`node` without any hook entry whose command is `vexel hook-post-tool`;
+    containers left empty by the removal are dropped too."""
+    if isinstance(node, list):
+        kept, removed = [], 0
+        for item in node:
+            if isinstance(item, dict) and item.get("command") == LEGACY_HOOK_COMMAND:
+                removed += 1
+                continue
+            new, n = _strip_legacy_hooks(item)
+            removed += n
+            if n and isinstance(new, dict) and isinstance(item.get("hooks"), list) and not new.get("hooks"):
+                continue  # a Claude Code matcher group that only held the Vexel hook
+            kept.append(new)
+        return kept, removed
+    if isinstance(node, dict):
+        out, removed = {}, 0
+        for key, value in node.items():
+            new, n = _strip_legacy_hooks(value)
+            removed += n
+            if n and isinstance(new, (list, dict)) and not new:
+                continue
+            out[key] = new
+        return out, removed
+    return node, 0
 
 
-def _deep_merge(base: dict, patch: dict) -> None:
-    for key, val in patch.items():
-        if key in base and isinstance(base[key], dict) and isinstance(val, dict):
-            _deep_merge(base[key], val)
-        elif key in base and isinstance(base[key], list) and isinstance(val, list):
-            existing_json = {json.dumps(e, sort_keys=True) for e in base[key] if isinstance(e, dict)}
-            for item in val:
-                if isinstance(item, dict) and json.dumps(item, sort_keys=True) not in existing_json:
-                    base[key].append(item)
-        else:
-            base.setdefault(key, val)
+def _remove_legacy_hooks(path: Path) -> int:
+    """Remove hooks an earlier `vexel install` wrote to `path`. The file is
+    rewritten only if it parses and actually contained one."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict) or "hooks" not in data:
+        return 0
+    hooks, removed = _strip_legacy_hooks(data["hooks"])
+    if not removed:
+        return 0
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        del data["hooks"]
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return removed
 
 
-def _install_cursor(base: Path, rule: str, skill: str, hooks: dict) -> None:
+def _install_cursor(base: Path, rule: str, skill: str) -> None:
     cursor = base / ".cursor"
     _write_if_absent(cursor / "rules" / "vexel.mdc", rule)
     _write_if_absent(cursor / "skills" / "vexel" / "SKILL.md", skill)
-    _merge_json(cursor / "hooks.json", hooks)
 
 
-def _install_claude(base: Path, skill: str, settings_hook: dict) -> None:
-    claude = base / ".claude"
-    _write_if_absent(claude / "skills" / "vexel" / "SKILL.md", skill)
-    _merge_json(claude / "settings.json", settings_hook)
+def _install_claude(base: Path, skill: str) -> None:
+    _write_if_absent(base / ".claude" / "skills" / "vexel" / "SKILL.md", skill)
 
 
 # ── vexel stats ──────────────────────────────────────────────────────────
@@ -352,9 +378,11 @@ def main(argv: list[str] | None = None) -> None:
     p_wrap.add_argument("--max-lines", type=int, default=80, help="Max output lines")
     p_wrap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (after --)")
 
-    p_hook = sub.add_parser("hook-post-tool", help="PostToolUse hook (reads JSON from stdin)")
+    sub.add_parser("hook-post-tool", help="Deprecated no-op (kept so hooks installed by v0.3.0 exit cleanly)")
 
-    p_install = sub.add_parser("install", help="Install Vexel IDE configs")
+    p_install = sub.add_parser(
+        "install", help="Install Vexel rules / skills for Cursor and Claude Code (and remove v0.3.0 hooks)"
+    )
     p_install.add_argument("--global", dest="is_global", action="store_true", help="Install to home directory")
     p_install.add_argument("--target", choices=["cursor", "claude", "all"], default="all", help="IDE target")
 

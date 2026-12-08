@@ -70,8 +70,8 @@ def billed(request: list[dict], previous: list[dict] | None) -> float:
 
 def run_trace(trace: dict) -> dict:
     msgs = trace["messages"]
-    for fn in (core._approx_tokens, core._redact, core._normalize, core._compress_text,
-               core._tool_signature, core._is_protected):
+    for fn in (core._approx_tokens, core._redact, core._compress_text,
+               core._is_protected):
         fn.cache_clear()
 
     prev_raw = prev_vex = None

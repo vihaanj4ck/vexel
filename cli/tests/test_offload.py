@@ -59,7 +59,7 @@ def test_offloader_writes_content_addressed_file_and_pointer(tmp_path):
     assert Path(match.group(2)).read_text(encoding="utf-8") == text
     assert read_pointer(pointer) == text
     assert off.offload(text, 250) == pointer  # idempotent: same text, same pointer, no new file
-    assert len(list((tmp_path / "o").iterdir())) == 1
+    assert sorted(p.name for p in (tmp_path / "o").iterdir()) == [".gitignore", f"{digest}.txt"]
 
 
 def test_offloader_skips_small_blocks_and_survives_unwritable_dirs(tmp_path):
@@ -128,7 +128,7 @@ def test_cli_prune_messages_with_offload_dir(tmp_path, monkeypatch, capsys):
     pointers = [m["content"] for m in pruned if isinstance(m.get("content"), str) and m["content"].startswith("[Vexel offloaded")]
     assert pointers
     assert read_pointer(pointers[0]) in {_listing(n) for n in range(7)}
-    assert all(p.suffix == ".txt" and len(p.stem) == 12 for p in off.iterdir())
+    assert all(p.suffix == ".txt" and len(p.stem) == 12 for p in off.iterdir() if p.name != ".gitignore")
 
 
 def test_cli_prune_text_appends_pointer_and_keeps_pruned_view(tmp_path, monkeypatch, capsys):

@@ -9,6 +9,9 @@ Routes:
   everything else under /v1  relayed unchanged (Anthropic-looking requests go
                              to `--upstream`, the rest to `--target`)
 
+Query strings (`?beta=true`, `?api-version=...`) are forwarded as received. A
+request Vexel did not change is forwarded as the client's exact bytes.
+
 Privacy: request headers are forwarded to the upstream only and are never
 logged or persisted. The single log line per request carries token counts,
 prune latency, cache safety and the upstream's cache usage, nothing else.
@@ -47,16 +50,18 @@ FORWARD_HEADERS = (
     "openai-beta",
     "http-referer",  # OpenRouter attribution
     "x-title",
+    "api-key",  # Azure OpenAI
 )
 ANTHROPIC_FORWARD_HEADERS = (
     "x-api-key",
     "authorization",  # OAuth / gateway bearer tokens
-    "anthropic-version",
-    "anthropic-beta",
-    "anthropic-dangerous-direct-browser-access",
     "content-type",
     "accept",
+    "user-agent",  # client identity (e.g. claude-cli/...), not python-httpx
+    "x-app",
 )
+# Plus every header with one of these prefixes (anthropic-version, anthropic-beta, ...).
+ANTHROPIC_FORWARD_PREFIXES = ("anthropic-",)
 # Hop-by-hop / length headers that must not be copied back to the client.
 _DROP_RESPONSE_HEADERS = {
     "content-length",
@@ -70,11 +75,33 @@ _EMPTY_RESULT: dict[str, Any] = {
 }
 
 
-def _upstream_headers(request: Request, allowed: tuple[str, ...] = FORWARD_HEADERS) -> dict[str, str]:
-    headers = {k: v for k, v in request.headers.items() if k.lower() in allowed}
+def _upstream_headers(
+    request: Request, allowed: tuple[str, ...] = FORWARD_HEADERS, prefixes: tuple[str, ...] = ()
+) -> dict[str, str]:
+    headers = {
+        k: v for k, v in request.headers.items() if k.lower() in allowed or k.lower().startswith(prefixes)
+    }
     # Ask for identity so streamed bytes can be relayed exactly as received.
     headers["accept-encoding"] = "identity"
     return headers
+
+
+def _anthropic_headers(request: Request) -> dict[str, str]:
+    return _upstream_headers(request, ANTHROPIC_FORWARD_HEADERS, ANTHROPIC_FORWARD_PREFIXES)
+
+
+def _with_query(url: str, request: Request) -> str:
+    query = request.url.query
+    return f"{url}?{query}" if query else url
+
+
+def _encode_json(body: dict[str, Any]) -> bytes:
+    """Serialize a pruned body. Falls back to ASCII escapes when the body holds
+    a lone UTF-16 surrogate (valid JSON, but not encodable as UTF-8)."""
+    try:
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(body, separators=(",", ":")).encode("ascii")
 
 
 def _response_headers(resp: httpx.Response) -> dict[str, str]:
@@ -176,11 +203,13 @@ def format_log_line(
     if usage:
         shown = " ".join(f"{k}={usage[k]:,}" for k in ("in", "out", "cache_read", "cache_write") if k in usage)
         extras += f"usage {shown}  "
+    # prefix-only: the system prefix is intact but already-sent history was rewritten.
+    safe = "yes" if result["cache_safe"] else "prefix-only" if result.get("prefix_preserved") else "no"
     return (
         f"vexel  {result['before_tokens']:,} -> {result['after_tokens']:,} tok "
         f"({result['saved_pct']}% saved, -{saved:,})  "
         f"prune {prune_ms:.2f} ms  "
-        f"cache_safe={'yes' if result['cache_safe'] else 'no'}  "
+        f"cache_safe={safe}  "
         f"{extras}"
         f"{'stream' if stream else 'json'} -> {status}"
     )
@@ -219,32 +248,34 @@ def create_app(
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
     emit = log or (lambda line: print(line, file=sys.stderr, flush=True))
 
-    async def read_body(request: Request, anthropic: bool) -> dict[str, Any] | JSONResponse:
+    async def read_body(request: Request, anthropic: bool) -> tuple[dict[str, Any], bytes] | JSONResponse:
+        raw = await request.body()
         try:
-            body = await request.json()
+            body = json.loads(raw)
         except ValueError:
             return _error("invalid JSON body", 400, anthropic)
         if not isinstance(body, dict):
             return _error("body must be a JSON object", 400, anthropic)
-        return body
+        return body, raw
 
     async def forward(
         url: str,
-        body: dict[str, Any],
+        payload: bytes,
+        stream: bool,
         headers: dict[str, str],
         result: dict[str, Any],
         prune_ms: float,
         anthropic: bool,
     ) -> Response:
-        stream = bool(body.get("stream"))
+        headers.setdefault("content-type", "application/json")
         try:
             if stream:
                 resp = await http.send(
-                    http.build_request("POST", url, json=body, headers=headers),
+                    http.build_request("POST", url, content=payload, headers=headers),
                     stream=True,
                 )
             else:
-                resp = await http.post(url, json=body, headers=headers)
+                resp = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
             emit(format_log_line(result, prune_ms, f"upstream error ({type(exc).__name__})", stream))
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
@@ -264,19 +295,31 @@ def create_app(
                     tap.feed(chunk)
                     yield chunk  # relayed exactly as received
             finally:
-                tap.finish()
-                emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
+                # Runs on normal end, client disconnect and errors alike.
+                try:
+                    tap.finish()
+                    emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
+                finally:
+                    await resp.aclose()
 
         return StreamingResponse(
             relay(),
             status_code=resp.status_code,
             headers=_response_headers(resp),
+            # Also covers a response whose body iterator never started.
             background=BackgroundTask(resp.aclose),
         )
 
-    def prune(body: dict[str, Any], anthropic: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
-        """(possibly pruned body, telemetry, prune ms). Fails open: a body Vexel
+    def prune(body: dict[str, Any], raw: bytes, anthropic: bool) -> tuple[bytes, dict[str, Any], float]:
+        """(bytes to forward, telemetry, prune ms). A body Vexel did not change
+        is forwarded as the client's exact bytes. Fails open: a body Vexel
         cannot parse is forwarded untouched rather than rejected."""
+        pruned, result, prune_ms = _prune(body, anthropic)
+        if pruned is body or pruned == body:
+            return raw, result, prune_ms
+        return _encode_json(pruned), result, prune_ms
+
+    def _prune(body: dict[str, Any], anthropic: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
         messages = body.get("messages")
         if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
             return body, dict(_EMPTY_RESULT), 0.0
@@ -301,37 +344,41 @@ def create_app(
     async def chat_completions(request: Request) -> Response:
         if base is None:
             return _error("vexel proxy has no --target configured for /v1/chat/completions", 404, False)
-        body = await read_body(request, False)
-        if isinstance(body, JSONResponse):
-            return body
-        body, result, prune_ms = prune(body, False)
-        return await forward(f"{base}/chat/completions", body, _upstream_headers(request), result, prune_ms, False)
+        parsed = await read_body(request, False)
+        if isinstance(parsed, JSONResponse):
+            return parsed
+        body, raw = parsed
+        payload, result, prune_ms = prune(body, raw, False)
+        url = _with_query(f"{base}/chat/completions", request)
+        stream = bool(body.get("stream"))
+        return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False)
 
     async def anthropic_messages(request: Request) -> Response:
-        body = await read_body(request, True)
-        if isinstance(body, JSONResponse):
-            return body
-        body, result, prune_ms = prune(body, True)
-        headers = _upstream_headers(request, ANTHROPIC_FORWARD_HEADERS)
-        return await forward(f"{anthropic_base}/v1/messages", body, headers, result, prune_ms, True)
+        parsed = await read_body(request, True)
+        if isinstance(parsed, JSONResponse):
+            return parsed
+        body, raw = parsed
+        payload, result, prune_ms = prune(body, raw, True)
+        url = _with_query(f"{anthropic_base}/v1/messages", request)
+        stream = bool(body.get("stream"))
+        return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True)
 
     async def passthrough(request: Request) -> Response:
         """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens) are relayed without pruning."""
         path = request.path_params["path"]
         anthropic = path == "messages" or path.startswith("messages/") or "anthropic-version" in request.headers
         if anthropic:
-            url, allowed = f"{anthropic_base}/v1/{path}", ANTHROPIC_FORWARD_HEADERS
+            url, headers = f"{anthropic_base}/v1/{path}", _anthropic_headers(request)
         elif base is None:
             return _error("vexel proxy has no --target configured", 404, False)
         else:
-            url, allowed = f"{base}/{path}", FORWARD_HEADERS
+            url, headers = f"{base}/{path}", _upstream_headers(request)
         try:
             resp = await http.request(
                 request.method,
-                url,
-                params=request.query_params,
+                _with_query(url, request),
                 content=await request.body(),
-                headers=_upstream_headers(request, allowed),
+                headers=headers,
             )
         except httpx.HTTPError as exc:
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)

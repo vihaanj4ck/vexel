@@ -91,7 +91,9 @@ def _assert_forwarded_pruned(upstream: Upstream, original: dict) -> dict:
 def _assert_log(lines: list[str]) -> None:
     assert len(lines) == 1
     line = lines[0]
-    assert "->" in line and "% saved" in line and " ms" in line and "cache_safe=yes" in line
+    assert "->" in line and "% saved" in line and " ms" in line
+    # History was rewritten: the chat route never claims cache_safe=yes for that (X7).
+    assert "cache_safe=prefix-only" in line
     assert API_KEY not in line and "Bearer" not in line
 
 

@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from vexel_cli.cli import main
-from vexel_cli.core import DUPLICATE_STUB, prune_messages
+from vexel_cli.core import prune_messages
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def test_message_array_prune_is_offline_and_cache_aware(no_network, tmp_path):
     telemetry = json.loads(_run(["prune", "--json", "--epoch-threshold", "100"], json.dumps(msgs), tmp_path))
     assert telemetry["prefix_items"] == 1
     assert telemetry["prefix_preserved"] is True
-    assert telemetry["cache_safe"] is True
+    assert telemetry["cache_safe"] is False  # history was rewritten; only the prefix is guaranteed
     assert telemetry["after_tokens"] < telemetry["before_tokens"]
 
     pruned = json.loads(_run(["prune", "--epoch-threshold", "100"], json.dumps(msgs), tmp_path))
@@ -104,7 +104,7 @@ def test_prefix_byte_stable_across_epoch_compaction():
     for n in range(10):
         history += _conversation(n + 1)[-2:]
         result = prune_messages(history, epoch_token_threshold=200, recency_tail=4)
-        assert result["prefix_preserved"] and result["cache_safe"]
+        assert result["prefix_preserved"]
         snapshots.append(json.dumps(result["messages"][0], sort_keys=True))
     assert len(set(snapshots)) == 1
 
@@ -114,18 +114,19 @@ def test_duplicate_tool_result_with_call_id_is_stubbed_not_dropped():
     msgs[-1]["content"] = msgs[3]["content"]  # second tool result duplicates the first
     result = prune_messages(msgs)
     assert len(result["messages"]) == len(msgs)
-    assert result["messages"][-1]["content"] == DUPLICATE_STUB
+    assert result["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result call_0]"
     assert result["decisions"][-1]["reason"] == "duplicate_stubbed"
 
 
-def test_short_tool_turns_bypass_fuzzy_dedup():
+def test_digit_only_differences_are_never_duplicates():
     def poll(n: int) -> dict:
         return {"role": "tool", "content": (
             f"Polling build job {n}: still queued behind other jobs in the "
             "shared runner pool, waiting for a free slot to open up right now.")}
 
-    assert [d["action"] for d in prune_messages([poll(1), poll(2)])["decisions"]] == ["KEEP", "KEEP"]
-    assert [d["action"] for d in prune_messages([poll(1), poll(2)], dedup_min_tokens=0)["decisions"]] == ["KEEP", "DROP"]
+    for min_tokens in (40, 0):
+        decisions = prune_messages([poll(1), poll(2), poll(1)], dedup_min_tokens=min_tokens)["decisions"]
+        assert [d["action"] for d in decisions] == ["KEEP", "KEEP", "DROP"]  # only the exact repeat
 
 
 def test_distinct_stack_traces_are_not_collapsed():

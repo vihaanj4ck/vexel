@@ -174,13 +174,15 @@ def test_chat_completions_without_target_is_a_clear_404(proxy):
 # ---- cache_control awareness --------------------------------------------
 
 
-def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned(proxy):
-    tc, upstream, lines = proxy
-    body = _history(8, breakpoint_after=4)
+def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned():
+    # Stateless prune_anthropic (prefix tracking off): freeze up to the breakpoint.
+    upstream, lines = Upstream(), []
+    body = _history(12, breakpoint_after=4)  # tail longer than the recency window
     original = copy.deepcopy(body)
     bp_msg = 2 * 4 + 2  # the user turn that carries cache_control
 
-    assert tc.post("/v1/messages", json=body, headers=HEADERS).status_code == 200
+    with _client(upstream, lines, prefix_tracker=False) as tc:
+        assert tc.post("/v1/messages", json=body, headers=HEADERS).status_code == 200
     sent = upstream.sent
 
     assert len(sent["messages"]) == len(original["messages"])  # nothing removed
@@ -358,17 +360,20 @@ def test_proxy_offloads_large_pruned_blocks_and_originals_are_recoverable(tmp_pa
         assert read_pointer(pointer) in originals  # round-trips to the exact original
     assert "offloaded=" in lines[0]
     assert len(json.dumps(sent)) < len(json.dumps(original))
-    assert sorted(p.suffix for p in (tmp_path / "off").iterdir()) == [".txt"] * len(list((tmp_path / "off").iterdir()))
+    files = sorted(p.name for p in (tmp_path / "off").iterdir())
+    assert files[0] == ".gitignore" and all(name.endswith(".txt") for name in files[1:])
 
 
 def test_cached_prefix_is_never_offloaded(tmp_path):
     body = _history(8, breakpoint_after=4, reps=80)
     off = Offloader(tmp_path / "off")
-    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4, offload=off)
+    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=0, offload=off)
     bp_msg = 2 * 4 + 2
     assert result["messages"][: bp_msg + 1] == body["messages"][: bp_msg + 1]
     offloaded = [d for d in result["decisions"] if d["reason"] == "offloaded"]
     assert offloaded and all(d["message_index"] > bp_msg for d in offloaded)
+    # The listings differ only by a digit: compressed on their own merit, never stubbed as duplicates.
+    assert not any(d["reason"] == "duplicate_stubbed" for d in result["decisions"])
 
 
 def test_offload_is_off_by_default_in_the_proxy(tmp_path, monkeypatch):

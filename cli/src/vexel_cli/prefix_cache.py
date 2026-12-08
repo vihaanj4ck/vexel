@@ -9,7 +9,8 @@ The `PrefixTracker` remembers, per conversation, what it last sent upstream for
 every message. On the next turn, the longest prefix of the incoming messages that
 matches what was sent before is rebuilt with exactly the same content (so
 Anthropic's prefix lookup still hits), and only the newly appended, uncached
-tail is pruned.
+tail is pruned. Tail pruning is itself prefix-pure, so losing the tracker's
+memory (restart, eviction) costs time, not cache hits.
 
 * Matching ignores `cache_control` markers, because clients move the
   breakpoint every turn. The markers in the forwarded request are always the
@@ -170,10 +171,12 @@ class PrefixTracker:
 
         Requests that cache no message (no top-level or message-level
         `cache_control`) go through the stateless `prune_anthropic` and are not
-        tracked. Cached requests with a known prefix use `prune_anthropic_tail`;
-        a cached request seen for the first time also goes through
-        `prune_anthropic` (which freezes everything up to its breakpoint), and
-        is recorded so the next turn can replay it.
+        tracked. Every cached request goes through `prune_anthropic_tail`: with
+        the recorded prefix when one matches, and with an empty one on a miss
+        (first turn, proxy restart, TTL expiry, changed `tools` / `system`, or
+        a conversation first seen mid-session). Tail pruning is prefix-pure, so
+        a miss sends the same history the proxy sent before it lost track, and
+        never re-inflates it to raw for the rest of the session.
         """
         messages = body["messages"]
         if not uses_message_caching(body) or not messages:
@@ -185,13 +188,8 @@ class PrefixTracker:
             return result
 
         key, chains, replay = self.match(body)
-        if replay:
-            result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
-        else:
-            result = prune_anthropic(
-                body, epoch_token_threshold=epoch_token_threshold, recency_tail=recency_tail,
-                offload=offload, dedup_min_tokens=dedup_min_tokens,
-            )
-            result.update(mode="new", prefix_replayed=0)
+        result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
+        if not replay:
+            result["mode"] = "new"
         self.record(key, chains, messages, result["messages"])
         return result

@@ -67,11 +67,12 @@ class TestPruneText:
         assert "saved_pct" in result
         assert isinstance(result["saved_pct"], float)
 
-    def test_redacts_secrets(self):
-        text = "api_key=sk-secret1234567890abcd stuff"
+    def test_never_redacts_content(self):
+        # Redaction would corrupt source code; it is for log lines only (C10).
+        text = "password = hash_password(raw)\napi_key=os.environ['KEY']\n"
         result = prune_text(text)
-        assert "sk-secret1234567890abcd" not in result["pruned"]
-        assert "[REDACTED]" in result["pruned"]
+        assert result["pruned"] == text
+        assert "[REDACTED]" not in result["pruned"]
 
     def test_empty_input(self):
         result = prune_text("")
@@ -175,19 +176,20 @@ class TestCLIEntryPoint:
                 main(["hook-post-tool"])
             assert exc.value.code == 0
 
-    def test_hook_post_tool_prunes_long(self, tmp_path):
+    def test_hook_post_tool_is_a_silent_noop(self, tmp_path):
+        # Deprecated: hooks left by v0.3.0 must exit 0 without emitting an
+        # (unsupported) updatedToolOutput reply.
         from vexel_cli.cli import main
         import io
 
         long = "verbose line\n" * 500
-        payload = json.dumps({"tool_response": long})
+        payload = json.dumps({"hook_event_name": "PostToolUse", "tool_response": long})
         with mock.patch("sys.stdin", io.StringIO(payload)), \
              mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
              mock.patch("vexel_cli.cli.STATS_PATH", tmp_path / "stats.json"):
-            main(["hook-post-tool"])
-        data = json.loads(out.getvalue())
-        assert "hookSpecificOutput" in data
-        assert "updatedToolOutput" in data["hookSpecificOutput"]
+            with pytest.raises(SystemExit) as exc:
+                main(["hook-post-tool"])
+        assert exc.value.code == 0 and out.getvalue() == ""
 
     def test_install_creates_files(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
@@ -200,8 +202,12 @@ class TestCLIEntryPoint:
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             main(["install", "--target", "all", "--global"])
         assert "Cursor" in out.getvalue() and "Claude Code" in out.getvalue()
-        assert (tmp_path / ".cursor" / "hooks.json").exists()
-        assert (tmp_path / ".claude" / "settings.json").exists()
+        assert "vexel proxy" in out.getvalue()
+        assert (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()
+        assert (tmp_path / ".claude" / "skills" / "vexel" / "SKILL.md").exists()
+        # No unverifiable hooks are installed.
+        assert not (tmp_path / ".cursor" / "hooks.json").exists()
+        assert not (tmp_path / ".claude" / "settings.json").exists()
 
     def test_install_cursor_only(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
@@ -213,7 +219,7 @@ class TestCLIEntryPoint:
         assert "Cursor" in out.getvalue()
         assert (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()
         assert (tmp_path / ".cursor" / "skills" / "vexel" / "SKILL.md").exists()
-        assert (tmp_path / ".cursor" / "hooks.json").exists()
+        assert not (tmp_path / ".cursor" / "hooks.json").exists()
 
     def test_install_claude_only(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
@@ -224,7 +230,7 @@ class TestCLIEntryPoint:
             main(["install", "--global", "--target", "claude"])
         assert "Claude Code" in out.getvalue()
         assert (tmp_path / ".claude" / "skills" / "vexel" / "SKILL.md").exists()
-        assert (tmp_path / ".claude" / "settings.json").exists()
+        assert not (tmp_path / ".claude" / "settings.json").exists()
 
     def test_install_no_overwrite(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
@@ -238,18 +244,45 @@ class TestCLIEntryPoint:
             main(["install", "--global", "--target", "cursor"])
         assert rule_path.read_text(encoding="utf-8") == "USER CONTENT"
 
-    def test_install_merges_hooks(self, tmp_path, monkeypatch):
+    def test_install_removes_legacy_hooks_and_keeps_user_hooks(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main
         import io
 
         monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        legacy = "vexel hook-post-tool"
         hooks_path = tmp_path / ".cursor" / "hooks.json"
         hooks_path.parent.mkdir(parents=True)
-        hooks_path.write_text(json.dumps({"hooks": [{"event": "other", "command": "echo hi"}]}), encoding="utf-8")
+        hooks_path.write_text(json.dumps({"hooks": [
+            {"event": "other", "command": "echo hi"},
+            {"event": "postToolUse", "command": legacy, "description": "Vexel prunes bulky tool output"},
+        ]}), encoding="utf-8")
+        settings_path = tmp_path / ".claude" / "settings.json"
+        settings_path.parent.mkdir(parents=True)
+        settings_path.write_text(json.dumps({"model": "opus", "hooks": {"PostToolUse": [
+            {"matcher": "Bash|Read|Grep", "hooks": [{"type": "command", "command": legacy}]},
+            {"matcher": "Edit", "hooks": [{"type": "command", "command": "ruff format"}]},
+        ]}}), encoding="utf-8")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            main(["install", "--global", "--target", "all"])
+        assert "Removed 2" in out.getvalue()
+        assert json.loads(hooks_path.read_text(encoding="utf-8")) == {
+            "hooks": [{"event": "other", "command": "echo hi"}]}
+        assert json.loads(settings_path.read_text(encoding="utf-8")) == {"model": "opus", "hooks": {"PostToolUse": [
+            {"matcher": "Edit", "hooks": [{"type": "command", "command": "ruff format"}]}]}}
+
+    def test_install_drops_hooks_key_left_empty(self, tmp_path, monkeypatch):
+        from vexel_cli.cli import main
+        import io
+
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        settings_path = tmp_path / ".claude" / "settings.json"
+        settings_path.parent.mkdir(parents=True)
+        settings_path.write_text(json.dumps({"hooks": {"PostToolUse": [
+            {"matcher": "Bash|Read|Grep", "hooks": [{"type": "command", "command": "vexel hook-post-tool"}]}]}}),
+            encoding="utf-8")
         with mock.patch("sys.stdout", new_callable=io.StringIO):
-            main(["install", "--global", "--target", "cursor"])
-        data = json.loads(hooks_path.read_text(encoding="utf-8"))
-        assert len(data["hooks"]) == 2
+            main(["install", "--global", "--target", "claude"])
+        assert json.loads(settings_path.read_text(encoding="utf-8")) == {}
 
     def test_stats_empty(self, tmp_path):
         from vexel_cli.cli import main

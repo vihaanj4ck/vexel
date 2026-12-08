@@ -17,19 +17,19 @@ SECRET = re.compile(
 PATH_RE = re.compile(
     r"(?:^|\s)(?:[./~][\w./-]+|[\w.-]+/[\w./-]+\.(?:py|js|ts|json|yaml|yml))(?=\s|:|$)"
 )
+# Plain words case-insensitively, plus CamelCase exception names (KeyError,
+# AssertionError, RuntimeException) whose "Error" has no word boundary before it.
 ERROR_RE = re.compile(
-    r"(?i)\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b"
+    r"(?i:\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b)"
+    r"|[A-Za-z_]\w*(?:Error|Exception)\b"
 )
 CONSTRAINT_RE = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"
 )
-WORDS = re.compile(r"[a-z0-9]+")
-_TOOL_SIG_HEX = re.compile(r"\b0x[0-9a-f]+\b", re.I)
-_TOOL_SIG_DIGITS = re.compile(r"\d+")
-_TOOL_SIGNATURE_MIN_CHARS = 120
 # Pure per-string helpers are memoized: a proxy re-sends the same history
 # every turn, so only new messages pay the regex cost.
 _CACHE_SIZE = 8192
+TRUNCATED = "[truncated]"
 
 
 @lru_cache(maxsize=_CACHE_SIZE)
@@ -39,6 +39,8 @@ def _approx_tokens(text: str) -> int:
 
 @lru_cache(maxsize=_CACHE_SIZE)
 def _redact(text: str) -> str:
+    """Mask credentials. For log / telemetry lines only: pruned content is never
+    redacted, because that would corrupt source code (`password = hash(raw)`)."""
     return SECRET.sub(
         lambda m: f"{m.group(1)}[REDACTED]" if m.group(1) else "[REDACTED]",
         text,
@@ -46,50 +48,10 @@ def _redact(text: str) -> str:
 
 
 @lru_cache(maxsize=_CACHE_SIZE)
-def _normalize(text: str) -> str:
-    return " ".join(WORDS.findall(_redact(text).lower()))
-
-
-@lru_cache(maxsize=_CACHE_SIZE)
 def _compress_text(text: str) -> str:
-    clean = _redact(text)
-    sentences = re.split(r"(?<=[.!?])\s+", clean)
-    return sentences[0][:400].strip() if sentences else clean[:400]
-
-
-_CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.S)
-_PY_FRAME = re.compile(r'File "([^"]+)", line (\d+)')
-_FILE_LINE = re.compile(r"([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)(?::(\d+))?")
-_EXCEPTION = re.compile(
-    r"\b((?:[A-Za-z_][\w.]*)?(?:Error|Exception|Exit|Interrupt|Fault))\b[:(]\s*([^\n]*)"
-)
-
-
-def _structural_anchors(text: str) -> list[str]:
-    """Unmasked file:line frames, exception type+message and code-block bodies,
-    so digit masking never collapses two genuinely different traces/snippets."""
-    anchors: list[str] = []
-    for path, line in _PY_FRAME.findall(text):
-        anchors.append(f"{path}:{line}")
-    for path, line, col in _FILE_LINE.findall(text):
-        anchors.append(f"{path}:{line}:{col}" if col else f"{path}:{line}")
-    for kind, message in _EXCEPTION.findall(text):
-        anchors.append(f"{kind}:{' '.join(message.split())}")
-    for body in _CODE_BLOCK.findall(text):
-        anchors.append("code:" + " ".join(body.split()))
-    return list(dict.fromkeys(anchors))
-
-
-@lru_cache(maxsize=_CACHE_SIZE)
-def _tool_signature(text: str) -> str:
-    clean = _redact(text)
-    if len(clean.strip()) < _TOOL_SIGNATURE_MIN_CHARS:
-        return ""
-    masked = _TOOL_SIG_HEX.sub("#", clean.lower())
-    masked = _TOOL_SIG_DIGITS.sub("#", masked)
-    signature = " ".join(WORDS.findall(masked))
-    anchors = _structural_anchors(clean)
-    return signature + ("\x00" + "\x1f".join(anchors) if anchors else "")
+    """First sentence (at most 400 chars), marked when anything was cut."""
+    first = re.split(r"(?<=[.!?])\s+", text)[0][:400].strip()
+    return first if first == text.strip() else f"{first} {TRUNCATED}"
 
 
 def _has_error(text: str) -> bool:
@@ -121,70 +83,115 @@ def _is_protected(role: str, kind: str | None, text: str) -> bool:
 # prune_text: standalone text pruning (for files / stdout / tool output)
 # ---------------------------------------------------------------------------
 
-_CONSECUTIVE_DUP = re.compile(r"^(.+?)(\n\1)+$", re.MULTILINE)
-_FRAME_LINE = re.compile(
-    r"^\s*File \"[^\"]+\", line \d+",
-)
+_FRAME_LINE = re.compile(r'^\s*File "[^"]+", line \d+')
+_TRACEBACK_START = re.compile(r"^\s*Traceback \(most recent call last\):")
 _EXIT_CODE = re.compile(r"(?:exit(?:ed)?|return(?:ed)?|code)[:\s]+\d+", re.I)
 
 
-def prune_text(text: str, *, max_lines: int = 80) -> dict[str, Any]:
-    before_tokens = _approx_tokens(text)
-    lines = text.splitlines(keepends=True)
+def _omitted(n: int) -> str:
+    return f"[... {n} lines omitted ...]\n"
 
-    # 1. Collapse consecutive duplicate lines.
-    seen_consecutive: str | None = None
-    deduped: list[str] = []
-    consecutive_collapsed = 0
-    for line in lines:
-        stripped = line.rstrip()
-        if stripped == seen_consecutive and stripped:
-            consecutive_collapsed += 1
-            continue
-        seen_consecutive = stripped
-        deduped.append(line)
 
-    # 2. Deduplicate repeated stack-trace frames.
-    frame_groups: dict[str, int] = {}
-    kept: list[str] = []
-    frames_collapsed = 0
+def _collapse_runs(lines: list[str]) -> tuple[list[str], int]:
+    """A run of identical consecutive non-blank lines becomes its first line
+    tagged `[×N]`. Lines must match exactly (only the line ending is ignored)."""
+    out: list[str] = []
+    collapsed = 0
     i = 0
-    while i < len(deduped):
-        line = deduped[i]
-        if _FRAME_LINE.match(line):
-            block_lines = [line]
-            j = i + 1
-            # Collect indented continuation (the code line under "File ...").
-            while j < len(deduped) and not _FRAME_LINE.match(deduped[j]) and deduped[j].startswith((" ", "\t")) and deduped[j].strip():
-                block_lines.append(deduped[j])
+    while i < len(lines):
+        body = lines[i].rstrip("\r\n")
+        j = i + 1
+        if body.strip():
+            while j < len(lines) and lines[j].rstrip("\r\n") == body:
                 j += 1
-            sig = _normalize("".join(block_lines))
-            if sig in frame_groups:
-                frames_collapsed += 1
-                i = j
-                continue
-            frame_groups[sig] = 1
-            kept.extend(block_lines)
-            i = j
+        run = j - i
+        if run > 1:
+            collapsed += run - 1
+            out.append(f"{body} [×{run}]" + lines[j - 1][len(body):])
         else:
-            kept.append(line)
+            out.append(lines[i])
+        i = j
+    return out, collapsed
+
+
+def _dedup_frames(lines: list[str]) -> tuple[list[str], int]:
+    """Drop a Python stack frame that exactly repeats an earlier frame of the
+    same traceback (recursion), leaving a marker. Frame memory resets at every
+    `Traceback` header and at the first unindented non-frame line, so separate
+    and chained tracebacks are always kept whole."""
+    out: list[str] = []
+    seen: set[str] = set()
+    removed = pending = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not _FRAME_LINE.match(line):
+            if pending:
+                out.append(f"  [... {pending} repeated frame lines omitted ...]\n")
+                pending = 0
+            if _TRACEBACK_START.match(line) or not line.startswith((" ", "\t")):
+                seen.clear()
+            out.append(line)
             i += 1
+            continue
+        j = i + 1  # the frame's indented continuation (code line, carets)
+        while j < len(lines) and not _FRAME_LINE.match(lines[j]) and lines[j].startswith((" ", "\t")) and lines[j].strip():
+            j += 1
+        block = "".join(lines[i:j])
+        if block in seen:
+            removed += 1
+            pending += j - i
+        else:
+            seen.add(block)
+            out.extend(lines[i:j])
+        i = j
+    if pending:
+        out.append(f"  [... {pending} repeated frame lines omitted ...]\n")
+    return out, removed
 
-    # 3. Preserve error headers, exit codes, file paths from the head.
-    # 4. Trim to max_lines: at most half the budget goes to those head lines
-    #    (errors / exit codes before paths), the rest to the most recent lines,
-    #    so a log where every line has a path still ends with its summary.
-    if len(kept) > max_lines > 0:
-        head_cap = max(1, max_lines // 2)
-        reserve_start = len(kept) - (max_lines - head_cap)
-        critical = [i for i in range(reserve_start) if _has_error(kept[i]) or _EXIT_CODE.search(kept[i])]
-        critical_set = set(critical)
-        pathy = [i for i in range(reserve_start) if i not in critical_set and _has_path(kept[i])]
-        head = sorted((critical + pathy)[:head_cap])
-        tail_start = max(len(kept) - (max_lines - len(head)), head[-1] + 1 if head else 0)
-        kept = [kept[i] for i in head] + kept[tail_start:]
 
-    pruned = _redact("".join(kept))
+def _trim(kept: list[str], max_lines: int) -> list[str]:
+    """At most `max_lines` lines, markers included. Up to half the budget goes
+    to head lines (errors / exit codes before paths), the rest to the most
+    recent lines, so a log where every line has a path still ends with its
+    summary. Every gap gets a `[... N lines omitted ...]` marker."""
+    n = len(kept)
+    if not n > max_lines > 0:
+        return kept
+    head_cap = max(1, max_lines // 2)
+    reserve_start = n - (max_lines - head_cap)
+    critical = [i for i in range(reserve_start) if _has_error(kept[i]) or _EXIT_CODE.search(kept[i])]
+    critical_set = set(critical)
+    candidates = critical + [i for i in range(reserve_start) if i not in critical_set and _has_path(kept[i])]
+    while True:
+        head = sorted(candidates[:head_cap])
+        gaps = sum(1 for prev, cur in zip([-1, *head], head) if cur > prev + 1)
+        tail_len = max_lines - len(head) - gaps - 1  # one marker before the tail
+        if tail_len >= 1 or head_cap == 0:
+            break
+        head_cap -= 1
+    tail_start = max(n - max(tail_len, 0), head[-1] + 1 if head else 0)
+    out: list[str] = []
+    prev = -1
+    for i in [*head, *range(tail_start, n)]:
+        if i > prev + 1:
+            out.append(_omitted(i - prev - 1))
+        out.append(kept[i])
+        prev = i
+    if prev < n - 1:
+        out.append(_omitted(n - 1 - prev))
+    return out
+
+
+def prune_text(text: str, *, max_lines: int = 80) -> dict[str, Any]:
+    """Log-style pruning. Every elision is marked in the output: `[×N]` for a
+    collapsed run of identical lines, `[... N repeated frame lines omitted ...]`
+    inside a traceback, `[... N lines omitted ...]` where the log was trimmed to
+    `max_lines` (0 or less: no trimming). Content is never redacted."""
+    before_tokens = _approx_tokens(text)
+    lines, consecutive_collapsed = _collapse_runs(text.splitlines(keepends=True))
+    lines, frames_collapsed = _dedup_frames(lines)
+    pruned = "".join(_trim(lines, max_lines))
     after_tokens = _approx_tokens(pruned)
     saved = round((1 - after_tokens / before_tokens) * 100, 1) if before_tokens else 0.0
 
@@ -203,6 +210,17 @@ def prune_text(text: str, *, max_lines: int = 80) -> dict[str, Any]:
 
 PREFIX_ROLES = ("system", "developer")
 DUPLICATE_STUB = "[vexel: duplicate of an earlier tool result]"
+ASSISTANT_DUPLICATE_STUB = "[vexel: duplicate of an earlier assistant message]"
+
+
+def duplicate_stub(source_id: Any = None, role: str = "tool") -> str:
+    """Stub for a block that repeats an earlier one byte for byte; names the
+    earlier tool call when its id is known."""
+    if role == "assistant":
+        return ASSISTANT_DUPLICATE_STUB
+    if isinstance(source_id, str) and source_id:
+        return f"[vexel: duplicate of earlier tool_result {source_id}]"
+    return DUPLICATE_STUB
 
 
 def _content_tokens(content: Any) -> int:
@@ -251,55 +269,51 @@ def _epoch_triage_count(tail: list[dict[str, Any]], threshold: int) -> int:
 
 class _Triager:
     """KEEP / COMPRESS / DROP decisions for one text block, shared by the OpenAI
-    and Anthropic paths. Stateful: remembers what it has seen to catch duplicates."""
+    and Anthropic paths. Stateful: remembers what it has seen to catch duplicates.
+
+    Only exact repeats count as duplicates: a block that differs by a single
+    character (`>` vs `>=`, `failures=3` vs `failures=2`, indentation) is new."""
 
     def __init__(self, *, triage_end: int, recency_tail: int, dedup_min_tokens: int) -> None:
         self.triage_end = triage_end
         self.recency_tail = recency_tail
         self.dedup_min_tokens = dedup_min_tokens
-        self.seen: set[str] = set()
-        self.seen_tool_sigs: set[str] = set()
+        self.seen: dict[str, Any] = {}  # exact text -> id of the tool call that first produced it
+        self.duplicate_of: Any = None  # source id of the last duplicate found
 
-    def decide(self, idx: int, role: str, kind: str | None, content: str, *, can_drop: bool) -> tuple[str, str]:
-        normalized = _normalize(content)
-        duplicate = bool(normalized) and normalized in self.seen
-        self.seen.add(normalized)
-
-        tool_sig = (
-            _tool_signature(content)
-            if role == "tool" and _approx_tokens(content) >= self.dedup_min_tokens
-            else ""
-        )
-        retry_dup = role == "tool" and bool(tool_sig) and tool_sig in self.seen_tool_sigs and not duplicate
+    def decide(
+        self, idx: int, role: str, kind: str | None, content: str, *, can_drop: bool, source_id: Any = None
+    ) -> tuple[str, str]:
+        duplicate = bool(content.strip()) and content in self.seen
+        self.duplicate_of = self.seen.get(content) if duplicate else None
+        if content.strip() and not duplicate:
+            self.seen[content] = source_id
         is_protected = _is_protected(role, kind, content)
         action, reason = "KEEP", "protected" if is_protected else "conservative_keep"
 
         if idx >= self.triage_end:
             reason = "epoch_pending"
         elif role in ("assistant", "tool"):
-            if duplicate or retry_dup:
+            if duplicate:
                 if can_drop:
                     action, reason = "DROP", "exact_duplicate"
                 else:
                     action, reason = "COMPRESS", "duplicate_stubbed"
             elif not is_protected and idx < self.triage_end - self.recency_tail:
-                redacted = _redact(content)
-                if role == "tool" and len(content.strip()) > 200 and _approx_tokens(_compress_text(content)) < _approx_tokens(redacted):
+                tokens = _approx_tokens(content)
+                shorter = _approx_tokens(_compress_text(content)) < tokens
+                if role == "tool" and len(content.strip()) > 200 and shorter:
                     action, reason = "COMPRESS", "deterministic_compress"
-                elif role == "assistant" and _approx_tokens(redacted) >= 100 and _approx_tokens(_compress_text(content)) < _approx_tokens(redacted):
+                elif role == "assistant" and tokens >= 100 and shorter:
                     action, reason = "COMPRESS", "deterministic_compress"
-
-        if action != "DROP" and tool_sig:
-            self.seen_tool_sigs.add(tool_sig)
         return action, reason
 
-
-def _render(action: str, reason: str, content: str) -> str:
-    if reason == "duplicate_stubbed":
-        return DUPLICATE_STUB
-    if action == "COMPRESS":
-        return _compress_text(content)
-    return content
+    def render(self, action: str, reason: str, role: str, content: str) -> str:
+        if reason == "duplicate_stubbed":
+            return duplicate_stub(self.duplicate_of, role)
+        if action == "COMPRESS":
+            return _compress_text(content)
+        return content
 
 
 def _apply_offload(
@@ -340,8 +354,13 @@ def prune_messages(
     """Cache-aware KEEP / COMPRESS / DROP over a message array.
 
     Accepts Vexel items and OpenAI chat messages. Never breaks the OpenAI tool
-    protocol: assistant `tool_calls` turns are always kept, and a duplicate
-    `tool` result with a `tool_call_id` is stubbed rather than removed.
+    protocol or role alternation: assistant messages are never removed (a
+    duplicate is stubbed), assistant `tool_calls` turns are always kept, and a
+    duplicate `tool` result with a `tool_call_id` is stubbed rather than removed.
+
+    `cache_safe` is True only when nothing after the immutable prefix changed:
+    epoch compaction rewrites history the upstream may already have cached, so
+    a pruned request is reported as `prefix_preserved` but not cache-safe.
 
     `offload` (an `Offloader`) is opt-in: large pruned blocks are written to
     disk and replaced by a one-line pointer.
@@ -374,8 +393,11 @@ def prune_messages(
         elif msg.get("tool_calls"):
             reason = "tool_call"
         else:
-            action, reason = triager.decide(idx, role, kind, content, can_drop=not msg.get("tool_call_id"))
-            result_content = _render(action, reason, content)
+            call_id = msg.get("tool_call_id")
+            action, reason = triager.decide(
+                idx, role, kind, content, can_drop=role != "assistant" and not call_id, source_id=call_id
+            )
+            result_content = triager.render(action, reason, role, content)
             action, reason, result_content, pointer = _apply_offload(
                 offload, action, reason, result_content, content, original_tokens
             )
@@ -405,7 +427,9 @@ def prune_messages(
     tail_mutated = any(d["action"] != "KEEP" for d in decisions[n_prefix:])
     return {
         "messages": output,
-        **_summarize(decisions, before_tokens, after_tokens, prefix_preserved, tail_mutated, epoch_token_threshold),
+        # Epoch threshold 0: an epoch only bounds how often history is rewritten,
+        # it never makes a rewrite of already-sent messages cache-safe.
+        **_summarize(decisions, before_tokens, after_tokens, prefix_preserved, tail_mutated, 0),
         "prefix_items": n_prefix,
         "prefix_preserved": prefix_preserved,
         "epoch_pending_items": len(messages) - triage_end,
@@ -505,6 +529,13 @@ def _anthropic_system_tokens(system: Any) -> int:
     return 0
 
 
+def _tool_use_id(msg: dict[str, Any], block: int) -> Any:
+    content = msg.get("content")
+    if isinstance(content, list) and isinstance(content[block], dict):
+        return content[block].get("tool_use_id")
+    return None
+
+
 def _with_text(msg: dict[str, Any], block: int, sub: int | None, new_text: str) -> None:
     """Replace one text unit inside `msg` (already a private shallow copy)."""
     if isinstance(msg["content"], str):
@@ -576,8 +607,9 @@ def prune_anthropic(
             if bp is not None and (i, block) <= bp:
                 action, reason, rendered = "KEEP", "cache_breakpoint_prefix", text
             else:
-                action, reason = triager.decide(i, role, kind, text, can_drop=False)
-                rendered = _render(action, reason, text)
+                source = _tool_use_id(msg, block) if role == "tool" else None
+                action, reason = triager.decide(i, role, kind, text, can_drop=False, source_id=source)
+                rendered = triager.render(action, reason, role, text)
                 action, reason, rendered, pointer = _apply_offload(offload, action, reason, rendered, text, tokens)
                 if rendered != text:
                     if out_msg is msg:
@@ -683,13 +715,19 @@ def prune_anthropic_tail(
     request and Anthropic's cache lookup hits. Messages after it are new and
     uncached, and are pruned once, here, whatever `cache_control` they carry:
 
-    * a non-error `tool_result` text that repeats an earlier tool result exactly
-      becomes a stub (or an offload pointer);
+    * a non-error `tool_result` text that repeats an earlier non-error tool
+      result byte for byte becomes a stub naming the earlier `tool_use_id`
+      (or an offload pointer);
     * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
-      with `prune_text`: repeated lines and stack frames collapse. Trimming to
-      `tail_max_lines` (keeping error / exit-code / path lines) only happens
-      when `offload` is set, and then the original is saved and its pointer
-      appended, so nothing is lost.
+      with `prune_text`: repeated lines and stack frames collapse, with
+      markers. Trimming to `tail_max_lines` (keeping error / exit-code / path
+      lines) only happens once the original was written to `offload`, whose
+      pointer is appended, so nothing is lost; if the write fails the block is
+      sent untrimmed.
+
+    The decision for a message depends only on the raw messages up to it, so
+    pruning is prefix-pure: `prune_anthropic_tail(body, [])` (a cold start, e.g.
+    after a proxy restart) sends the same history a warm tracker replays.
 
     User and assistant text, `tool_use`, `thinking`, images, `is_error` results,
     `tools` and `system` are never changed, and `cache_control` fields stay on
@@ -700,21 +738,20 @@ def prune_anthropic_tail(
     system_tokens = _anthropic_system_tokens(body.get("system"))
     before_tokens = after_tokens = system_tokens
     tail_before = tail_after = 0
-    seen: set[str] = set()  # normalized tool results already in the history
+    seen: dict[str, Any] = {}  # exact non-error tool result text -> first tool_use_id
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []
-    line_budget = tail_max_lines if offload is not None else _NO_LINE_LIMIT
 
     for i, msg in enumerate(messages):
         units = _anthropic_units(msg)
         if i < n_replay:
             out_msg = apply_patch(msg, replay[i])
-            for (block, _, role, _, text), out_unit in zip(units, _anthropic_units(out_msg)):
+            for (block, _, role, kind, text), out_unit in zip(units, _anthropic_units(out_msg)):
                 tokens, result_tokens = _approx_tokens(text), _approx_tokens(out_unit[4])
                 before_tokens += tokens
                 after_tokens += result_tokens
-                if role == "tool":
-                    seen.add(_normalize(text))
+                if role == "tool" and kind != "error" and text.strip():  # exactly as the tail branch
+                    seen.setdefault(text, _tool_use_id(msg, block))
                 decisions.append({
                     "role": role, "action": "KEEP", "reason": "prefix_replay",
                     "original_tokens": tokens, "resulting_tokens": result_tokens,
@@ -727,23 +764,27 @@ def prune_anthropic_tail(
         for block, sub, role, kind, text in units:
             tokens = _approx_tokens(text)
             action, reason, rendered, pointer = "KEEP", "tail_keep", text, None
-            if role == "tool" and kind != "error":
-                normalized = _normalize(text)
-                if tokens >= dedup_min_tokens and normalized and normalized in seen:
+            if role == "tool" and kind != "error" and text.strip():
+                min_after = tokens * (1 - TAIL_MIN_SAVING)
+                if tokens >= dedup_min_tokens and text in seen:
+                    stub = duplicate_stub(seen[text])
                     action, reason, rendered, pointer = _apply_offload(
-                        offload, "COMPRESS", "duplicate_stubbed", DUPLICATE_STUB, text, tokens
+                        offload, "COMPRESS", "duplicate_stubbed", stub, text, tokens
                     )
                 elif tokens >= tail_min_tokens:
-                    pruned = prune_text(text, max_lines=line_budget)
-                    if pruned["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
-                        action, reason, rendered = "COMPRESS", "tail_log_prune", pruned["pruned"]
-                        if offload is not None:
+                    if offload is not None:
+                        trimmed = prune_text(text, max_lines=tail_max_lines)
+                        if trimmed["after_tokens"] <= min_after:
+                            # Trim only once the original is safely on disk.
                             pointer = offload.offload(text, tokens)
                             if pointer:
-                                reason = "offloaded"
-                                rendered = rendered.rstrip("\n") + "\n" + pointer
-                if normalized:
-                    seen.add(normalized)
+                                action, reason = "COMPRESS", "offloaded"
+                                rendered = trimmed["pruned"].rstrip("\n") + "\n" + pointer
+                    if pointer is None:
+                        lossless = prune_text(text, max_lines=_NO_LINE_LIMIT)
+                        if lossless["after_tokens"] <= min_after:
+                            action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
+                seen.setdefault(text, _tool_use_id(msg, block))
             if rendered != text:
                 if out_msg is msg:
                     out_msg = dict(msg)

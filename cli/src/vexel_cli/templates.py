@@ -1,4 +1,8 @@
-"""IDE configuration templates for `vexel install`."""
+"""IDE configuration templates for `vexel install`.
+
+No hook templates: a PostToolUse hook cannot replace a built-in tool's output,
+so automatic pruning goes through `vexel proxy` instead.
+"""
 
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ intact.
 - KEEP every user, system and developer message verbatim.
 - KEEP lines containing errors, file paths, exit codes, or constraints.
 - COMPRESS long tool/assistant blocks that are not protected.
-- DROP exact duplicates (content or tool-signature match).
+- STUB exact duplicates only (byte-identical content; any one-character change is kept).
 - Never drop a message whose content matches an error, constraint, or path pattern.
 """
 
@@ -45,16 +49,6 @@ vexel stats
 ```
 """
 
-CURSOR_HOOKS = {
-    "hooks": [
-        {
-            "event": "postToolUse",
-            "command": "vexel hook-post-tool",
-            "description": "Vexel prunes bulky tool output",
-        }
-    ]
-}
-
 CLAUDE_SKILL = """\
 # Vexel Pruning Skill
 
@@ -64,23 +58,8 @@ Deterministic context pruning for Claude Code agent loops.
 
 - `vexel prune [file]` — prune text from file or stdin
 - `vexel wrap -- <cmd>` — run a command and prune its output
-- `vexel hook-post-tool` — PostToolUse hook (reads JSON from stdin)
+- `vexel proxy` — local proxy that prunes every request
+  (`ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude`)
 - `vexel stats` — cumulative token savings
 - `vexel install` — install IDE configs for Cursor and/or Claude Code
 """
-
-CLAUDE_SETTINGS_HOOK = {
-    "hooks": {
-        "PostToolUse": [
-            {
-                "matcher": "Bash|Read|Grep",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": "vexel hook-post-tool",
-                    }
-                ],
-            }
-        ]
-    }
-}

@@ -22,7 +22,7 @@ pytest.importorskip("starlette")
 from starlette.testclient import TestClient  # noqa: E402
 
 from vexel_cli import cli as cli_mod  # noqa: E402
-from vexel_cli.core import DUPLICATE_STUB, apply_patch, message_patch, prune_text  # noqa: E402
+from vexel_cli.core import apply_patch, message_patch, prune_text  # noqa: E402
 from vexel_cli.offload import Offloader, find_pointers, read_pointer  # noqa: E402
 from vexel_cli.prefix_cache import PrefixTracker, strip_cache_control  # noqa: E402
 from vexel_cli.proxy import create_app  # noqa: E402
@@ -257,7 +257,8 @@ def test_duplicate_tool_result_is_stubbed_without_offload():
     tracker.prune(convo.body("trailing"))
     convo.tool_turn(listing)
     result = tracker.prune(convo.body("trailing"))
-    assert _tool_result(result["messages"][-1])["content"] == DUPLICATE_STUB
+    # The stub names the tool call whose identical output is still in the prefix.
+    assert _tool_result(result["messages"][-1])["content"] == "[vexel: duplicate of earlier tool_result toolu_01]"
     assert _tool_result(result["messages"][2])["content"] == listing  # the original stays in the prefix
 
 
