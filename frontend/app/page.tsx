@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { BeforeAfterStrip } from "@/components/home/BeforeAfterStrip";
 import { CopyInstallPill } from "@/components/home/CopyInstallPill";
+import { SessionEconomics } from "@/components/home/SessionEconomics";
+import { VexelLogo } from "@/components/brand/VexelLogo";
 import { LiveTelemetryHud } from "@/components/LiveTelemetryHud";
 
 const MODES = [
@@ -93,6 +95,15 @@ export default function Home() {
         </div>
       </section>
 
+      <section id="session-economics" className="border-t border-white/[0.08] py-16 sm:py-20">
+        <div className="mx-auto max-w-6xl px-4 sm:px-6">
+          <Eyebrow>SESSION ECONOMICS</Eyebrow>
+          <div className="mt-3">
+            <SessionEconomics />
+          </div>
+        </div>
+      </section>
+
       <section id="architecture" className="border-t border-white/[0.08] py-16 sm:py-20">
         <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <Eyebrow>THREE WAYS IN</Eyebrow>
@@ -129,7 +140,10 @@ export default function Home() {
       </section>
 
       <footer className="border-t border-white/[0.08] py-6">
-        <p className="mx-auto max-w-6xl px-4 font-mono text-[12px] tracking-[0.18em] text-white/40 sm:px-6">VEXEL</p>
+        <p className="mx-auto flex max-w-6xl items-center gap-2 px-4 font-mono text-[12px] tracking-[0.18em] text-white/40 sm:px-6">
+          <VexelLogo size={18} />
+          VEXEL
+        </p>
       </footer>
     </main>
   );

@@ -3,8 +3,11 @@ type VexelLogoProps = {
   className?: string;
 };
 
-/** Geometric M + context nodes + flow (inline SVG). */
-export function VexelLogo({ size = 24, className = "" }: VexelLogoProps) {
+/**
+ * Vexel "V" mark: a split chevron-V whose right arm is cut, with the pruned
+ * chip lifted off. Pure filled polygons so edges stay crisp at 20–24px.
+ */
+export function VexelLogo({ size = 22, className = "" }: VexelLogoProps) {
   return (
     <svg
       width={size}
@@ -15,30 +18,12 @@ export function VexelLogo({ size = 24, className = "" }: VexelLogoProps) {
       className={className}
       aria-hidden
     >
-      <path
-        d="M5 23V9l4.5 7 4.5-7v14"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="21.5" cy="9.5" r="1.75" fill="#F59E0B" />
-      <circle cx="25.5" cy="15" r="1.25" fill="#22d3ee" />
-      <circle cx="19.5" cy="19.5" r="1.25" fill="#94a3b8" opacity="0.85" />
-      <path
-        d="M21.5 9.5c1.8 1.6 2.8 3.4 2.8 5.5s-1 3.9-2.8 5.5"
-        stroke="#F59E0B"
-        strokeWidth="1"
-        strokeLinecap="round"
-        opacity="0.9"
-      />
-      <path
-        d="M19.5 19.5h7"
-        stroke="#22d3ee"
-        strokeWidth="1"
-        strokeLinecap="round"
-        opacity="0.75"
-      />
+      {/* left arm */}
+      <path d="M4 6h5.5L16 20v6L4 6Z" fill="#FBBF24" />
+      {/* right arm, below the cut */}
+      <path d="M23.8 13h-4.55L16 20v6l7.8-13Z" fill="#F59E0B" />
+      {/* pruned chip, lifted off the right arm */}
+      <path d="M29.2 4.8h-5.5l-2.09 4.5h4.89l2.7-4.5Z" fill="#F59E0B" opacity="0.45" />
     </svg>
   );
 }
