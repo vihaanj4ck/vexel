@@ -9,7 +9,10 @@ provider's own error code is kept so a "model gone" 404 is no longer
 indistinguishable from a wrong-URL 404.
 """
 
+import importlib.util
 import json
+import socket
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -73,38 +76,105 @@ def test_groq_outbound_request_url_host_sni_and_body(monkeypatch, model):
     assert seen["body"]["messages"] == [{"role": "user", "content": "hello"}]
 
 
-def test_gemini_outbound_request_url_host_and_model(monkeypatch):
-    seen = {}
+_GEMINI_OK = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
+    ],
+    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
+}
 
-    def fake_send(self, request: httpx.Request, **kwargs):
-        seen["url"] = str(request.url)
-        seen["host"] = request.headers["host"]
-        seen["sni"] = request.extensions.get("sni_hostname")
-        seen["key"] = request.headers.get("x-goog-api-key")
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(
-            200,
-            request=request,
-            json={
-                "candidates": [
-                    {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
-                ],
-                "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
-            },
+
+def _block_network(monkeypatch):
+    """Fail fast if any request escapes the patched transports."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("unmocked network access in test")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+
+
+def _intercept_genai_transports(monkeypatch, seen: list) -> None:
+    """Patch ``send`` on every sync transport google-genai may use.
+
+    google-genai 2.x sends through ``httpx.Client``; 3.x defaults to
+    ``httpx2.Client`` (``httpx`` only as an extra); Vertex AI with mTLS goes
+    through ``google.auth``'s ``AuthorizedSession`` (a ``requests.Session``).
+    """
+
+    def httpx_like(module):
+        def send(self, request, **kwargs):
+            seen.append(
+                {
+                    "transport": module.__name__,
+                    "url": str(request.url),
+                    "host": request.headers.get("host"),
+                    "sni": request.extensions.get("sni_hostname"),
+                    "key": request.headers.get("x-goog-api-key"),
+                    "body": json.loads(request.read()),
+                }
+            )
+            return module.Response(200, request=request, json=_GEMINI_OK)
+
+        monkeypatch.setattr(module.Client, "send", send)
+
+    httpx_like(httpx)
+    if importlib.util.find_spec("httpx2") is not None:
+        import httpx2
+
+        httpx_like(httpx2)
+
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - requests ships with google-auth
+        return
+
+    def requests_send(self, prepared, **kwargs):
+        body = prepared.body
+        seen.append(
+            {
+                "transport": "requests",
+                "url": prepared.url,
+                # urllib3 derives Host from the URL; requests never overrides SNI.
+                "host": prepared.headers.get("Host") or urlsplit(prepared.url).hostname,
+                "sni": None,
+                "key": prepared.headers.get("x-goog-api-key"),
+                "body": json.loads(body.decode() if isinstance(body, bytes) else body),
+            }
         )
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(_GEMINI_OK).encode()
+        response.headers["content-type"] = "application/json"
+        response.encoding = "utf-8"
+        response.url = prepared.url
+        response.request = prepared
+        return response
 
-    monkeypatch.setattr(httpx.Client, "send", fake_send)
+    monkeypatch.setattr(requests.Session, "send", requests_send)
+
+
+def test_gemini_outbound_request_url_host_and_model(monkeypatch):
+    seen: list[dict] = []
+    _block_network(monkeypatch)
+    _intercept_genai_transports(monkeypatch, seen)
+
     model = catalog.default_model("gemini")
     result = main_llm_provider(_byok("gemini", model)).complete("hello", GEMINI_KEY)
 
     assert result.text == "ok"
-    assert seen["url"] == (
+    assert len(seen) == 1, seen
+    call = seen[0]
+    # GeminiProvider pins api_version="v1beta" (google-genai 3.x would
+    # otherwise default to v1).
+    assert call["url"] == (
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     )
-    assert seen["host"] == "generativelanguage.googleapis.com"
-    assert seen["sni"] is None
-    assert seen["key"] == GEMINI_KEY
-    assert seen["body"]["contents"][0]["parts"][0]["text"] == "hello"
+    assert call["host"] == "generativelanguage.googleapis.com"
+    assert call["sni"] is None
+    assert call["key"] == GEMINI_KEY
+    assert call["body"]["contents"][0]["parts"][0]["text"] == "hello"
 
 
 @pytest.mark.parametrize(

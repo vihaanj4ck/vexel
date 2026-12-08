@@ -393,6 +393,9 @@ class GeminiProvider:
             client = genai.Client(
                 api_key=key,
                 http_options=types.HttpOptions(
+                    # google-genai 3.x defaults to v1 and 2.x to v1beta; pin
+                    # v1beta so the endpoint does not drift with the SDK.
+                    api_version="v1beta",
                     timeout=self.config.timeout_ms,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
