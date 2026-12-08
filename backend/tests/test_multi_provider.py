@@ -28,7 +28,7 @@ def test_curated_defaults_match_contract():
     assert catalog.default_model("gemini") == "gemini-3.5-flash-lite"
     assert catalog.default_model("anthropic") == "claude-sonnet-4-5"
     assert catalog.default_model("openai") == "gpt-4o-mini"
-    assert catalog.default_model("groq") == "llama-3.3-70b-versatile"
+    assert catalog.default_model("groq") == "openai/gpt-oss-120b"
     assert catalog.default_model("unknown") is None
 
 

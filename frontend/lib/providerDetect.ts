@@ -12,7 +12,7 @@ const SPECS = {
   gemini: { label: "Gemini", models: ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"] },
   anthropic: { label: "Anthropic", models: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5"] },
   openai: { label: "OpenAI", models: ["gpt-4o-mini", "gpt-4o", "o4-mini"] },
-  groq: { label: "Groq", models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"] },
+  groq: { label: "Groq", models: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"] },
   openrouter: {
     label: "OpenRouter",
     models: ["anthropic/claude-sonnet-4.5", "openai/gpt-4o-mini", "google/gemini-2.5-flash", "deepseek/deepseek-chat"],

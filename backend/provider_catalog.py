@@ -69,7 +69,9 @@ _SPECS = (
         "https://api.anthropic.com/v1/models?limit=100",
     ),
     _oa("openai", "OpenAI", "https://api.openai.com/v1", ("gpt-4o-mini", "gpt-4o", "o4-mini")),
-    _oa("groq", "Groq", "https://api.groq.com/openai/v1", ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")),
+    # Groq shut down llama-3.3-70b-versatile and llama-3.1-8b-instant on
+    # 2026-08-16 (404 model_not_found); these are its documented replacements.
+    _oa("groq", "Groq", "https://api.groq.com/openai/v1", ("openai/gpt-oss-120b", "openai/gpt-oss-20b")),
     _oa(
         "openrouter",
         "OpenRouter",

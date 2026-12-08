@@ -51,6 +51,20 @@ _STATUSES = {
     "UNKNOWN",
     "CANCELLED",
 }
+# OpenAI-dialect `error.code` / Anthropic `error.type` values worth keeping in
+# a diagnostic. They are fixed vendor tokens (never user text), so they are
+# safe to log, and they tell "the model is gone" apart from "wrong URL", which
+# share HTTP 404.
+_UPSTREAM_CODES = {
+    "model_not_found",
+    "model_decommissioned",
+    "unknown_url",
+    "not_found_error",
+    "invalid_api_key",
+    "insufficient_quota",
+    "rate_limit_exceeded",
+}
+_MODEL_GONE_CODES = {"model_not_found", "model_decommissioned"}
 _DELAY = re.compile(r"^(?:\d+(?:\.\d+)?)(?:s)?$")
 
 
@@ -314,10 +328,15 @@ def _classification(error: Exception) -> tuple[int | None, str | None, str]:
     raw_status = getattr(error, "status", None)
     status = (
         raw_status
-        if isinstance(raw_status, str) and raw_status in _STATUSES
+        if isinstance(raw_status, str)
+        and (raw_status in _STATUSES or raw_status in _UPSTREAM_CODES)
         else None
     )
-    if code == 429:
+    if status in _MODEL_GONE_CODES:
+        # Groq answers 404 model_not_found for a retired model, but has also
+        # used 400 model_decommissioned: either way the model is unavailable.
+        category = "model_not_found"
+    elif code == 429:
         category = "quota_exhausted" if _exhausted(error) else "rate_limited"
     elif code in (408, 504) or isinstance(
         error, (TimeoutError, httpx.TimeoutException)
@@ -544,8 +563,10 @@ class _OllamaStatus(Exception):
         message: str,
         headers: object,
         details: dict,
+        status: str | None = None,
     ):
         self.code = code
+        self.status = status
         self.message = message
         self.response = type("ResponseHeaders", (), {"headers": headers})()
         self.details = details
@@ -993,8 +1014,10 @@ class _HttpChatProvider:
                 # OpenAI-style hard quota errors are not worth retrying.
                 if error_body.get("code") == "insufficient_quota":
                     message = (message + " billing details").strip()
+        raw_code = details.get("code") or details.get("type")
+        status = raw_code if isinstance(raw_code, str) and raw_code in _UPSTREAM_CODES else None
         return _OllamaStatus(
-            response.status_code, message, response.headers, details
+            response.status_code, message, response.headers, details, status
         )
 
 
