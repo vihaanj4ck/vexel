@@ -1,4 +1,3 @@
-
 # Vexel
 
 **Cache-Aware LLM Context Optimization Engine & Local Proxy**
@@ -102,7 +101,7 @@ python benchmarks/run_agent_bench.py --mode live
 python benchmarks/run_agent_bench.py --mode live --model gpt-oss:20b --final-only   # only the final question hits the model
 
 # any OpenAI-compatible endpoint
-python benchmarks/run_agent_bench.py --mode live --base-url https://api.openai.com/v1 --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
+python benchmarks/run_agent_bench.py --mode live --base-url [https://api.openai.com/v1](https://api.openai.com/v1) --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
 ```
 
 Live mode grades each final answer with exact regexes. It reports:
@@ -114,6 +113,34 @@ Live mode grades each final answer with exact regexes. It reports:
 - offload recoveries, where the model asks for an offloaded original with `VEXEL_READ <path>`.
 
 Both modes print Markdown tables and write `benchmarks/results/latest.json`.
+
+### Live Endurance & Prefix-Cache Soak Test (Local Ollama)
+
+`scripts/soak_test_ollama.py` stress-tests `vexel proxy` (`--epoch-threshold 0`) in front of local Ollama (`qwen2.5:7b`, 32k context) across **10 consecutive 40-turn coding-agent sessions (400 live turns)** plus a **500-turn single-session dry run**. Every turn sends full raw history (no sliding window or eviction) with tool outputs, repeated pytest failures, source dumps, and periodic constraint-recall audits.
+
+| Metric | 400-Turn Live Run (`qwen2.5:7b`) | 500-Turn Dry Run (Single Session) |
+| --- | ---: | ---: |
+| **Turns / HTTP Errors** | 400 / 0 (`200 OK` on all) | 500 / 0 |
+| **Input Tokens (Original → Pruned)** | 3,497,999 → 2,670,478 | 60,712,756 → 45,962,001 |
+| **Pure Pruner Savings** | **23.7%** (827,521 tokens saved) | **24.3%** (14.75M tokens saved) |
+| **Constraint Recall** | **200 / 200 (100%)** across 40 live checks | **100 / 100** retained in context |
+| **System-Prefix Rewrites** | **0** | **0** |
+| **Proxy Prune Latency** | **0.03–0.49 ms** warmed | **2.62 ms** avg (up to 1,800 msgs) |
+| **Negative-Savings Turns** | **0** | **0** |
+| **KV Cache Reuse (Ollama)** | **94%–99.8%** on normal turns | — |
+
+Because Vexel protects user messages, errors/tracebacks, and file paths, it trades aggressive sliding-window cuts for 100% constraint retention. Tail-only `COMPRESS` turns invalidated ~2,774 cached tokens per session vs. ~82,732 tokens saved (~30:1 net win), and Ollama reported zero context truncation (`loaded ctx 32,768`).
+
+```bash
+# Terminal 1: start Ollama with 32k context
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
+
+# Terminal 2: start Vexel proxy pointing at Ollama
+vexel proxy --target http://localhost:11434/v1 --epoch-threshold 0
+
+# Terminal 3: run a 40-turn live soak test (or add --dry-pruner-only --turns 500 for offline)
+python scripts/soak_test_ollama.py --mode proxy --model qwen2.5:7b --turns 40 --recall-every 10 --epoch-threshold 0
+```
 
 ### Synthetic debugging traces (`/v1/chat/completions` pruning)
 
@@ -128,7 +155,7 @@ Both modes print Markdown tables and write `benchmarks/results/latest.json`.
 
 The traces repeat failures with small differences: line numbers, timestamps, retry counters. v0.3.0 reported 41.0% / 23.3% here because it merged those near-duplicates. That fuzzy deduplication could also merge two failures that genuinely differ, so v0.3.1 removed it. Vexel now collapses only byte-identical output. The low number is the honest result of that trade-off.
 
-*Both benchmarks are offline, use synthetic or scripted inputs, and apply an approximate token counter identically to every arm. Production savings depend on your workload and your provider's caching.*
+*Offline benchmarks use synthetic or scripted inputs and apply an approximate token counter identically to every arm; the live soak test runs against local Ollama (`qwen2.5:7b`). Production savings depend on your workload and your provider's caching.*
 
 ---
 
@@ -149,20 +176,20 @@ pip install vexel-cli
 Start `vexel proxy` on `127.0.0.1:4000` pointing to any OpenAI-compatible upstream (OpenAI, OpenRouter, Groq, Together, DeepSeek, Ollama, vLLM, or LM Studio):
 
 ```bash
-vexel proxy --port 4000 --target https://api.openai.com/v1
+vexel proxy --port 4000 --target [https://api.openai.com/v1](https://api.openai.com/v1)
 ```
 
 Point your client or IDE to `http://127.0.0.1:4000/v1`:
 
 ```bash
 # macOS / Linux
-export OPENAI_BASE_URL="http://127.0.0.1:4000/v1"
+export OPENAI_BASE_URL="[http://127.0.0.1:4000/v1](http://127.0.0.1:4000/v1)"
 export OPENAI_API_KEY="your-provider-api-key"
 ```
 
 ```powershell
 # Windows PowerShell
-$env:OPENAI_BASE_URL="http://127.0.0.1:4000/v1"
+$env:OPENAI_BASE_URL="[http://127.0.0.1:4000/v1](http://127.0.0.1:4000/v1)"
 $env:OPENAI_API_KEY="your-provider-api-key"
 ```
 
@@ -183,16 +210,16 @@ The chat route never drops assistant messages. Query strings are forwarded. A re
 ### 3. Use It with Claude Code
 
 ```bash
-# terminal 1: the proxy (forwards /v1/messages to https://api.anthropic.com)
+# terminal 1: the proxy (forwards /v1/messages to [https://api.anthropic.com](https://api.anthropic.com))
 vexel proxy --offload-dir .vexel/offload
 
 # terminal 2: Claude Code, pointed at the proxy
-ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude
+ANTHROPIC_BASE_URL=[http://127.0.0.1:4000](http://127.0.0.1:4000) claude
 ```
 
 ```powershell
 # Windows PowerShell, terminal 2
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
+$env:ANTHROPIC_BASE_URL = "[http://127.0.0.1:4000](http://127.0.0.1:4000)"; claude
 ```
 
 **Tail-only prefix memoization.** Claude Code re-sends the whole conversation each turn, with a `cache_control` breakpoint on the newest message (or top-level automatic caching).
@@ -206,10 +233,10 @@ $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
 
 ### 4. Provider & IDE Compatibility
 
-* **OpenAI-compatible IDEs and agents:** works with Cursor, Cline, Roo Code, Continue, Windsurf, Aider and custom OpenAI SDK apps by overriding the OpenAI base URL. Azure's `api-key` header is forwarded.
-* **Claude Code / native Anthropic API:** `vexel proxy` also serves Anthropic's native `/v1/messages`, streaming included. It forwards to `https://api.anthropic.com` or `--upstream`, uses tail-only prefix tracking as described above, and logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`.
-* **No tool-output hooks:** v0.3.0's `vexel hook-post-tool` PostToolUse hook was removed. Such a hook cannot replace a built-in tool's output, so it saved nothing. `vexel hook-post-tool` is now a silent no-op, so hooks left over from v0.3.0 never error, and `vexel install` removes them.
-* **Reversible offloading (CLI only, opt-in):** `--offload-dir <path>` (or `VEXEL_OFFLOAD_DIR`) on `vexel proxy` / `vexel prune` saves large pruned blocks to `<path>/<sha256[:12]>.txt` and leaves a one-line pointer, so agents can read the original back.
+- **OpenAI-compatible IDEs and agents:** works with Cursor, Cline, Roo Code, Continue, Windsurf, Aider and custom OpenAI SDK apps by overriding the OpenAI base URL. Azure's `api-key` header is forwarded.
+- **Claude Code / native Anthropic API:** `vexel proxy` also serves Anthropic's native `/v1/messages`, streaming included. It forwards to `https://api.anthropic.com` or `--upstream`, uses tail-only prefix tracking as described above, and logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`.
+- **No tool-output hooks:** v0.3.0's `vexel hook-post-tool` PostToolUse hook was removed. Such a hook cannot replace a built-in tool's output, so it saved nothing. `vexel hook-post-tool` is now a silent no-op, so hooks left over from v0.3.0 never error, and `vexel install` removes them.
+- **Reversible offloading (CLI only, opt-in):** `--offload-dir <path>` (or `VEXEL_OFFLOAD_DIR`) on `vexel proxy` / `vexel prune` saves large pruned blocks to `<path>/<sha256[:12]>.txt` and leaves a one-line pointer, so agents can read the original back.
   - Lines are trimmed only after the original was written successfully.
   - The directory gets a `.gitignore`.
   - Files are written atomically and safely around symlinks.
@@ -255,13 +282,13 @@ For production, including the proxy-header flags that rate limiting needs behind
 
 **Core Endpoints:**
 
-* `GET /v1/health`: fast health check with a bounded persistence probe (`<= 1s`).
-* `POST /v1/prune`: stateless, keyless, deterministic pruning for live inspection. Nothing is stored.
-* `POST /v1/chat/completions`: context-managed chat with BYOK.
+- `GET /v1/health`: fast health check with a bounded persistence probe (`<= 1s`).
+- `POST /v1/prune`: stateless, keyless, deterministic pruning for live inspection. Nothing is stored.
+- `POST /v1/chat/completions`: context-managed chat with BYOK.
   - The key travels in the request body (`api_key`), is used in memory for that request only, and is never logged or stored (verifiable in `backend/api.py`).
   - This route is **not** stateless. For each `COMPRESS` / `DROP` decision it records a session event that includes the secret-scrubbed original item, so `GET /v1/sessions/{id}/events/{event_id}/restore` can return it. Events live in process memory, and in Supabase when persistence is configured.
   - The extra unoptimized baseline call (`comparison_enabled`) is off unless requested.
-* `POST /v1/providers/detect`: identifies a BYOK key's provider. It sends the key to a vendor only for an unambiguous vendor prefix (`AIza`, `sk-ant-`, `sk-proj-`, `gsk_`, …). Shared formats (`sk-` + hex, UUIDs, bare alphanumerics) are never probed until the user picks the provider.
+- `POST /v1/providers/detect`: identifies a BYOK key's provider. It sends the key to a vendor only for an unambiguous vendor prefix (`AIza`, `sk-ant-`, `sk-proj-`, `gsk_`, …). Shared formats (`sk-` + hex, UUIDs, bare alphanumerics) are never probed until the user picks the provider.
 
 **Hardening (v0.3.1):**
 
