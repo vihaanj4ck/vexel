@@ -60,6 +60,22 @@ Vexel runs a deterministic, sub-millisecond triage pass (`KEEP` / `COMPRESS` / `
 
 ## Benchmarks
 
+### Live Overnight Endurance Test (Claude Code / Anthropic API)
+
+To validate `vexel proxy` (`--prefix-ttl 36000 --offload-dir .vexel/offload`) on real production traffic, Claude Code (Sonnet) was run unattended across **10 sequential phases** inside one continuous `--continue` session to build **PulseQueue** from scratch — a local distributed task queue and DAG workflow engine (FastAPI, SQLite WAL, CLI, and React/TypeScript dashboard; **43 source files, 9,532 LOC, 426 `pytest` tests passing**, clean `ruff`, `mypy`, and Vite build). Eight strict architectural invariants were given in Phase 1 and audited blindly from memory in Phase 10.
+
+| Metric | Live Result (Anthropic `/v1/messages`) |
+| --- | ---: |
+| **Proxied Requests** | **212 HTTP 200** / **1** upstream `429` (early 1-token ping) |
+| **Anthropic Cache Read / Write** | **35,590,889** read / **530,122** write (**98.5% hit rate**, 67× ratio) |
+| **Peak Cached Context** | **366,397 tokens** (`323` consecutive messages kept byte-identical) |
+| **Cumulative Message Tokens** | 5,358,060 → 4,847,000 (**−9.54%**, **−511,060 tokens**) |
+| **New-Tail Reduction** | 94,087 → 78,002 (**−17.1%**, **−16,085 tokens**) |
+| **Disk Offloads** | **7 files** (`61.5 KB` saved to `.vexel/offload`) |
+| **Phase-1 Invariant Recall** | **8 / 8 (100%)** recalled and verified in Phase 10 |
+
+*Notes:* Vexel's `5.36M → 4.85M` counter measures only the conversation `messages` array it inspects and prunes, whereas Anthropic's `35.59M` `cache_read` also includes Claude Code's static system prompt and tool schemas sent on every turn. Because most of this build was greenfield code generation rather than a repetitive debugging loop, `−9.54%` cumulative / `−17.1%` tail is the honest real-world figure — achieved with zero broken invariants and 98.5% prompt-cache preservation.
+
 ### Multi-turn coding agent benchmark (Claude Code traffic)
 
 `benchmarks/run_agent_bench.py` replays 6 scripted coding tasks as multi-turn agent loops: a traceback, multi-file navigation, noisy pytest and build logs, repeated file reads, and a regression hunt. It runs four arms:
@@ -155,7 +171,7 @@ python scripts/soak_test_ollama.py --mode proxy --model qwen2.5:7b --turns 40 --
 
 The traces repeat failures with small differences: line numbers, timestamps, retry counters. v0.3.0 reported 41.0% / 23.3% here because it merged those near-duplicates. That fuzzy deduplication could also merge two failures that genuinely differ, so v0.3.1 removed it. Vexel now collapses only byte-identical output. The low number is the honest result of that trade-off.
 
-*Offline benchmarks use synthetic or scripted inputs and apply an approximate token counter identically to every arm; the live soak test runs against local Ollama (`qwen2.5:7b`). Production savings depend on your workload and your provider's caching.*
+*Offline benchmarks use synthetic or scripted inputs and apply an approximate token counter identically to every arm; live tests run against the real Anthropic `/v1/messages` API via Claude Code and local Ollama (`qwen2.5:7b`). Production savings depend on your workload and your provider's caching.*
 
 ---
 
