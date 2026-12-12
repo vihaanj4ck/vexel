@@ -1,8 +1,8 @@
 # Vexel
 
-**Cache-Aware LLM Context Optimization Engine & Local Proxy**
+**Stop paying your AI to re-read the same 400-line build log twelve times — without breaking its memory.**
 
-Vexel trims repeated and noisy tool output from long LLM coding and agent sessions while keeping provider prefix caches intact and keeping error context.
+*Cache-Aware LLM Context Optimization Engine & Local Proxy*
 
 - **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app)
 - **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.3.1`)
@@ -10,7 +10,30 @@ Vexel trims repeated and noisy tool output from long LLM coding and agent sessio
 
 ---
 
-## Why Vexel?
+## What Vexel Actually Does (In Plain English)
+
+Imagine hiring a brilliant consultant who charges you **by the word** — not just for what they say, but for every word you hand them.
+
+Now imagine that before every single question, you hand them the **entire conversation so far**, including the exact same 40-page printer log you already showed them four times. That is how AI coding agents work.
+
+It gets funnier (and more expensive): the consultant actually gives you a **90% discount** if the old pages match what you handed them last time word-for-word (in AI terms, *prompt caching*). Change even **one comma** on page 3, and they squint at you, throw away the discount, and bill you full price for all 300 pages again.
+
+**Vexel is the quiet, slightly obsessive bouncer sitting between your AI agent and the API:**
+
+- **Never touches the old pages.** Everything already sent goes through byte-for-byte identical, so your 90% cache discount stays alive.
+- **Trims only the brand-new noise.** If your agent just pasted the exact same file or a 2,000-line test dump onto the end of the stack, Vexel swaps the duplicate for a one-line receipt (`[vexel: duplicate of earlier tool_result ...]`) and files the giant log on your hard drive with a sticky note telling the AI where to find it if it actually cares.
+- **Never throws away bad news.** Error messages and stack traces are sacred. Vexel will happily trim 500 lines of `PASSED ... PASSED ... PASSED`, but it will never delete the one line explaining why your app is on fire.
+- **No AI calling AI.** Vexel makes zero LLM calls of its own, runs in under a millisecond, has only 3 third-party dependencies (`httpx`, `starlette`, `uvicorn`), and never logs or stores your API keys.
+
+### Before / After
+
+**Without Vexel:** Your agent runs `pytest -vv`, reads the same config file three times, prints 800 lines of passing logs, and mails the entire novel to Anthropic on every single turn for the next two hours.
+
+**With Vexel:** Your agent still does all of that, except Vexel quietly intercepts the repeat reads and noisy logs at `127.0.0.1:4000`, leaves the cached history untouched (98.5% cache hit rate in our overnight Claude Code test), and keeps every error and Turn-1 instruction intact. Same finished code. Smaller bill. Zero drama.
+
+---
+
+## Why Vexel? (The Technical Version)
 
 Long multi-turn coding sessions pile up duplicate stack traces, verbose build logs and repeated file reads. Naive truncation breaks provider-side prefix caching, so every turn pays full price to re-prefill, and fuzzy deduplication can merge two traces that differ by one line number.
 
