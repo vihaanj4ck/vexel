@@ -66,7 +66,10 @@ def proxy():
     upstream = Upstream()
     lines: list[str] = []
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.handler))
-    app = create_app(UPSTREAM, epoch_threshold=100, client=client, log=lines.append)
+    # v0.3's stateless chat pruning: a first request that already carries history
+    # is pruned. (With chat prefix tracking, the v0.4 default, it is passed through
+    # untouched as a mid-session join; see test_chat_prefix_tracking.py.)
+    app = create_app(UPSTREAM, epoch_threshold=100, client=client, log=lines.append, chat_prefix_tracking=False)
     with TestClient(app) as tc:
         yield tc, upstream, lines
 

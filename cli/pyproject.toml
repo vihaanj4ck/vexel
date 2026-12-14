@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vexel-cli"
-version = "0.3.2"
-description = "Deterministic context pruning for LLM agent loops — local-first, makes no API calls of its own"
+version = "0.4.0"
+description = "Local Claude Code cost & cache-break forensics plus safe, cache-aware tail pruning — no account, no cloud gateway"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

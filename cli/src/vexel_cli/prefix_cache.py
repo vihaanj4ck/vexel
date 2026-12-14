@@ -47,9 +47,12 @@ from typing import Any, Callable
 from vexel_cli.core import (
     PRUNER_VERSION,
     Patch,
+    _prefix_length,
+    chat_has_history,
     message_patch,
     prune_anthropic,
     prune_anthropic_tail,
+    prune_chat_tail,
     uses_message_caching,
 )
 from vexel_cli.offload import offload_fingerprint
@@ -88,6 +91,13 @@ def conversation_key(body: dict[str, Any]) -> str:
     Recorded rewrites depend only on the messages, so sharing them is safe."""
     messages = body.get("messages") or [None]
     return _digest({"first": messages[0]})
+
+
+def chat_conversation_key(messages: list[dict[str, Any]]) -> str:
+    """Stable id of an OpenAI chat conversation: its leading system / developer
+    messages plus the first message after them (a shared system prompt alone
+    would merge unrelated conversations; chained hashes keep that safe anyway)."""
+    return _digest({"chat": messages[: _prefix_length(messages) + 1]})
 
 
 def chain_hashes(key: str, messages: list[dict[str, Any]]) -> list[str]:
@@ -317,10 +327,11 @@ class PrefixTracker:
         """(conversation key, chain hashes, recorded patches of the longest
         matching prefix). Read-only apart from LRU / TTL bookkeeping and
         loading a saved record from disk."""
+        return self._match(conversation_key(body), body["messages"])
+
+    def _match(self, key: str, messages: list[dict[str, Any]]) -> tuple[str, list[str], list[Patch]]:
         now = self._clock()
         self._evict(now)
-        messages = body["messages"]
-        key = conversation_key(body)
         chains = chain_hashes(key, messages)
         conv = self._lookup(key, now)
         replay: list[Patch] = []
@@ -411,6 +422,39 @@ class PrefixTracker:
             return result
 
         result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
+        if replay:
+            assert conv is not None
+            result["prefix_source"] = conv.source
+            result["recorded_pruner_version"] = conv.pruner_version
+        else:
+            result["mode"] = "new"
+        self.record(key, chains, messages, result["messages"], offload)
+        return result
+
+    def prune_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        offload: Any = None,
+        dedup_min_tokens: int = 40,
+    ) -> dict[str, Any]:
+        """Tail-only pruning for /v1/chat/completions, with the same guarantees
+        as `prune`: a prefix sent before is replayed byte-identical (so the
+        upstream's automatic prefix cache / KV reuse keeps hitting), only new
+        messages are pruned, and a conversation that arrives with history the
+        tracker never saw is forwarded untouched (`mode="join"`)."""
+        if not messages:
+            result = prune_chat_tail(messages, [])
+            result.update(mode="new", prefix_replayed=0)
+            return result
+        key, chains, replay = self._match(chat_conversation_key(messages), messages)
+        conv = self._conversations.get(key)
+        if not replay and chat_has_history(messages):
+            result = prune_chat_tail(messages, [()] * len(messages), dedup_min_tokens=dedup_min_tokens)
+            result.update(mode="join", prefix_replayed=0, joined_messages=len(messages))
+            self.record(key, chains, messages, messages, offload)
+            return result
+        result = prune_chat_tail(messages, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
         if replay:
             assert conv is not None
             result["prefix_source"] = conv.source

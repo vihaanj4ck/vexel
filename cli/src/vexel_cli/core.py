@@ -9,12 +9,12 @@ from __future__ import annotations
 import json
 import re
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
 
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
 # recorded prefix: a prefix sent by an older pruner is still replayed exactly as
 # it was sent; only messages appended afterwards are pruned with the new rules.
-PRUNER_VERSION = "0.3.2"
+PRUNER_VERSION = "0.4.0"
 
 SECRET = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*)"
@@ -173,7 +173,9 @@ def _error_lines(lines: list[str]) -> set[int]:
     return keep
 
 
-def _trim(kept: list[str], max_lines: int, *, protect_errors: bool = False) -> list[str]:
+def _trim(
+    kept: list[str], max_lines: int, *, protect_errors: bool = False, protect: Callable[[str], bool] | None = None
+) -> list[str]:
     """At most `max_lines` lines, markers included. Up to half the budget goes
     to head lines (errors / exit codes before paths), the rest to the most
     recent lines, so a log where every line has a path still ends with its
@@ -181,13 +183,18 @@ def _trim(kept: list[str], max_lines: int, *, protect_errors: bool = False) -> l
 
     `protect_errors`: every distinct error / traceback line is kept even past
     the budget; only non-error noise is trimmed. Callers turn it off only once
-    the untrimmed original is recoverable (offloaded to disk)."""
+    the untrimmed original is recoverable (offloaded to disk).
+
+    `protect`: every line for which it returns True is also kept past the
+    budget (the command-aware filters pass `filters.is_diagnostic`)."""
     n = len(kept)
     if not n > max_lines > 0:
         return kept
     indexes = _trim_indexes(kept, max_lines)
     if protect_errors:
         indexes = sorted(set(indexes) | _error_lines(kept))
+    if protect is not None:
+        indexes = sorted(set(indexes) | {i for i, line in enumerate(kept) if protect(line)})
     out: list[str] = []
     prev = -1
     for i in indexes:
@@ -219,7 +226,9 @@ def _trim_indexes(kept: list[str], max_lines: int) -> list[int]:
     return [*head, *range(tail_start, n)]
 
 
-def prune_text(text: str, *, max_lines: int = 80, protect_errors: bool = True) -> dict[str, Any]:
+def prune_text(
+    text: str, *, max_lines: int = 80, protect_errors: bool = True, protect: Callable[[str], bool] | None = None
+) -> dict[str, Any]:
     """Log-style pruning. Every elision is marked in the output: `[×N]` for a
     collapsed run of identical lines, `[... N repeated frame lines omitted ...]`
     inside a traceback, `[... N lines omitted ...]` where the log was trimmed to
@@ -231,7 +240,7 @@ def prune_text(text: str, *, max_lines: int = 80, protect_errors: bool = True) -
     before_tokens = _approx_tokens(text)
     lines, consecutive_collapsed = _collapse_runs(text.splitlines(keepends=True))
     lines, frames_collapsed = _dedup_frames(lines)
-    pruned = "".join(_trim(lines, max_lines, protect_errors=protect_errors))
+    pruned = "".join(_trim(lines, max_lines, protect_errors=protect_errors, protect=protect))
     after_tokens = _approx_tokens(pruned)
     saved = round((1 - after_tokens / before_tokens) * 100, 1) if before_tokens else 0.0
 
@@ -787,6 +796,47 @@ def apply_patch(msg: dict[str, Any], patch: Patch) -> dict[str, Any]:
     return out
 
 
+def _offload_rewrite(
+    text: str, tokens: int, offload: Any, *, error: bool, max_lines: int
+) -> tuple[str, str, str | None] | None:
+    """Lossy rewrite of one tail tool result, applied only once the verbatim
+    original is written to `offload`: (rendered text ending with the pointer,
+    pointer, filter name or None). None: not worth it, or the write failed.
+
+    A command-aware filter (pytest, jest/vitest, cargo, tsc / npm builds) runs
+    first when it recognizes the output, then the rest is trimmed to
+    `max_lines`; every diagnostic line (`filters.is_diagnostic`: errors,
+    frames, assertion diffs, file:line pointers) is kept past that budget.
+    An unrecognized error result (`error`) gets the same diagnostic-keeping
+    trim. Either rewrite must save >= 15% and >= 120 tokens, so short error
+    messages always stay raw. An unrecognized non-error log is trimmed as in
+    v0.3 (it must save >= 10%)."""
+    from vexel_cli import filters  # local import: filters imports this module
+
+    body: str | None = None
+    name: str | None = None
+    result = filters.filter_output(text)
+    if result is not None:
+        lines = result.text.splitlines(keepends=True)
+        candidate = "".join(_trim(lines, max_lines, protect=filters.is_diagnostic))
+        if filters.worthwhile(tokens, _approx_tokens(candidate)):
+            body, name = candidate, result.kind
+    if body is None and error:
+        trimmed = prune_text(text, max_lines=max_lines, protect_errors=True, protect=filters.is_diagnostic)
+        if filters.worthwhile(tokens, trimmed["after_tokens"]):
+            body, name = trimmed["pruned"], "error_trim"
+    elif body is None:
+        trimmed = prune_text(text, max_lines=max_lines, protect_errors=False)
+        if trimmed["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
+            body = trimmed["pruned"]
+    if body is None:
+        return None
+    pointer = offload.offload(text, tokens)  # trim only once the original is safely on disk
+    if not pointer:
+        return None
+    return body.rstrip("\n") + "\n" + pointer, pointer, name
+
+
 def prune_anthropic_tail(
     body: dict[str, Any],
     replay: list[Patch],
@@ -810,17 +860,22 @@ def prune_anthropic_tail(
     * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
       with `prune_text`: repeated lines and stack frames collapse, with
       markers. Trimming to `tail_max_lines` (keeping error / exit-code / path
-      lines) only happens once the original was written to `offload`, whose
-      pointer is appended, so nothing is lost; if the write fails the block is
-      sent untrimmed.
+      lines), or a command-aware filter, only happens once the original was
+      written to `offload`, whose pointer is appended, so nothing is lost; if
+      the write fails the block is sent untrimmed;
+    * an `is_error` `tool_result` is changed only with `offload`, and only once
+      its original is written: a command-aware filter or an error-keeping
+      trim (every error / traceback line stays), when that saves >= 15% and
+      >= 120 tokens. Without offloading, or if the write fails, it is sent
+      exactly as received.
 
     The decision for a message depends only on the raw messages up to it, so
     pruning is prefix-pure: `prune_anthropic_tail(body, [])` (a cold start, e.g.
     after a proxy restart) sends the same history a warm tracker replays.
 
-    User and assistant text, `tool_use`, `thinking`, images, `is_error` results,
-    `tools` and `system` are never changed, and `cache_control` fields stay on
-    the blocks that carry them.
+    User and assistant text, `tool_use`, `thinking`, images, `tools` and
+    `system` are never changed, and `cache_control` fields stay on the blocks
+    that carry them.
     """
     messages: list[dict[str, Any]] = body["messages"]
     n_replay = min(len(replay), len(messages))
@@ -855,7 +910,7 @@ def prune_anthropic_tail(
         out_msg = msg
         for block, sub, role, kind, text in units:
             tokens = _approx_tokens(text)
-            action, reason, rendered, pointer = "KEEP", "tail_keep", text, None
+            action, reason, rendered, pointer, used_filter = "KEEP", "tail_keep", text, None, None
             if role == "tool" and kind != "error" and text.strip():
                 min_after = tokens * (1 - TAIL_MIN_SAVING)
                 if tokens >= dedup_min_tokens and text in seen:
@@ -865,19 +920,22 @@ def prune_anthropic_tail(
                     )
                 elif tokens >= tail_min_tokens:
                     if offload is not None:
-                        # Lossy trim, kept only if the verbatim original is written first.
-                        trimmed = prune_text(text, max_lines=tail_max_lines, protect_errors=False)
-                        if trimmed["after_tokens"] <= min_after:
-                            # Trim only once the original is safely on disk.
-                            pointer = offload.offload(text, tokens)
-                            if pointer:
-                                action, reason = "COMPRESS", "offloaded"
-                                rendered = trimmed["pruned"].rstrip("\n") + "\n" + pointer
+                        # Lossy, kept only if the verbatim original is written first.
+                        rewrite = _offload_rewrite(text, tokens, offload, error=False, max_lines=tail_max_lines)
+                        if rewrite is not None:
+                            rendered, pointer, used_filter = rewrite
+                            action, reason = "COMPRESS", "offloaded"
                     if pointer is None:
                         lossless = prune_text(text, max_lines=_NO_LINE_LIMIT)
                         if lossless["after_tokens"] <= min_after:
                             action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
                 seen.setdefault(text, _tool_use_id(msg, block))
+            elif role == "tool" and kind == "error" and offload is not None and text.strip():
+                # is_error: only with a recoverable original; otherwise sent as received.
+                rewrite = _offload_rewrite(text, tokens, offload, error=True, max_lines=tail_max_lines)
+                if rewrite is not None:
+                    rendered, pointer, used_filter = rewrite
+                    action, reason = "COMPRESS", "offloaded"
             if rendered != text:
                 if out_msg is msg:
                     out_msg = dict(msg)
@@ -894,6 +952,8 @@ def prune_anthropic_tail(
             }
             if pointer:
                 decision["pointer"] = pointer
+            if used_filter:
+                decision["filter"] = used_filter
             decisions.append(decision)
         output.append(out_msg)
 
@@ -906,6 +966,134 @@ def prune_anthropic_tail(
         "prefix_preserved": True,
         "epoch_pending_items": 0,
         "cache_breakpoint": list(bp) if bp is not None else None,
+        "mode": "tail",
+        "prefix_replayed": n_replay,
+        "tail_messages": len(messages) - n_replay,
+        "tail_before_tokens": tail_before,
+        "tail_after_tokens": tail_after,
+    }
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible /v1/chat/completions tail-only pruning
+# ---------------------------------------------------------------------------
+
+
+def chat_has_history(messages: list[dict[str, Any]]) -> bool:
+    """True if a chat request already carries earlier turns past its leading
+    system / developer prefix (more than one message, or an assistant / tool turn)."""
+    rest = messages[_prefix_length(messages):]
+    return len(rest) > 1 or any(m.get("role") in ("assistant", "tool") for m in rest)
+
+
+def _chat_fixed_tokens(msg: dict[str, Any]) -> int:
+    calls = msg.get("tool_calls")
+    return _approx_tokens(json.dumps(calls, sort_keys=True, ensure_ascii=False)) if calls else 0
+
+
+def prune_chat_tail(
+    messages: list[dict[str, Any]],
+    replay: list[Patch],
+    *,
+    offload: Any = None,
+    dedup_min_tokens: int = 40,
+    tail_min_tokens: int = TAIL_MIN_TOKENS,
+    tail_max_lines: int = TAIL_MAX_LINES,
+) -> dict[str, Any]:
+    """Tail-only pruning of an OpenAI chat message list (the chat route's
+    counterpart of `prune_anthropic_tail`).
+
+    The first `len(replay)` messages were sent on an earlier turn and are
+    rebuilt from the recorded rewrites, byte-identical to what the upstream
+    already has (and may have prefix-cached). Only newly appended `tool`
+    messages are pruned, once:
+
+    * an exact repeat of an earlier tool output (>= `dedup_min_tokens`) becomes
+      a stub naming the earlier `tool_call_id` (or an offload pointer);
+    * a large tool output (>= `tail_min_tokens`) is trimmed only after its
+      original is offloaded (command-aware filter, or a trim to
+      `tail_max_lines`; output that contains error lines keeps all of them);
+      without offloading only near-lossless collapsing runs, and output with
+      error lines is left alone.
+
+    System / developer / user / assistant messages and `tool_calls` are never
+    changed or removed.
+    """
+    n_replay = min(len(replay), len(messages))
+    before_tokens = after_tokens = tail_before = tail_after = 0
+    seen: dict[str, Any] = {}
+    decisions: list[dict[str, Any]] = []
+    output: list[dict[str, Any]] = []
+
+    for i, msg in enumerate(messages):
+        units = _anthropic_units(msg)
+        fixed = _chat_fixed_tokens(msg)
+        before_tokens += fixed
+        after_tokens += fixed
+        call_id = msg.get("tool_call_id")
+        if i < n_replay:
+            out_msg = apply_patch(msg, replay[i])
+            for (block, _, role, _, text), out_unit in zip(units, _anthropic_units(out_msg)):
+                tokens, result_tokens = _approx_tokens(text), _approx_tokens(out_unit[4])
+                before_tokens += tokens
+                after_tokens += result_tokens
+                if role == "tool" and text.strip():
+                    seen.setdefault(text, call_id)
+                decisions.append({
+                    "role": role, "action": "KEEP", "reason": "prefix_replay",
+                    "original_tokens": tokens, "resulting_tokens": result_tokens,
+                    "message_index": i, "block_index": block,
+                })
+            output.append(out_msg)
+            continue
+
+        out_msg = msg
+        for block, sub, role, _, text in units:
+            tokens = _approx_tokens(text)
+            action, reason, rendered, pointer, used_filter = "KEEP", "tail_keep", text, None, None
+            if role == "tool" and text.strip():
+                error = _has_error(text)
+                if tokens >= dedup_min_tokens and text in seen:
+                    action, reason, rendered, pointer = _apply_offload(
+                        offload, "COMPRESS", "duplicate_stubbed", duplicate_stub(seen[text]), text, tokens
+                    )
+                elif offload is not None and (error or tokens >= tail_min_tokens):
+                    rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines)
+                    if rewrite is not None:
+                        rendered, pointer, used_filter = rewrite
+                        action, reason = "COMPRESS", "offloaded"
+                if pointer is None and action == "KEEP" and not error and tokens >= tail_min_tokens:
+                    lossless = prune_text(text, max_lines=_NO_LINE_LIMIT)
+                    if lossless["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
+                        action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
+                seen.setdefault(text, call_id)
+            if rendered != text:
+                if out_msg is msg:
+                    out_msg = dict(msg)
+                _with_text(out_msg, block, sub, rendered)
+            result_tokens = _approx_tokens(rendered)
+            before_tokens += tokens
+            after_tokens += result_tokens
+            tail_before += tokens
+            tail_after += result_tokens
+            decision = {
+                "role": role, "action": action, "reason": reason,
+                "original_tokens": tokens, "resulting_tokens": result_tokens,
+                "message_index": i, "block_index": block,
+            }
+            if pointer:
+                decision["pointer"] = pointer
+            if used_filter:
+                decision["filter"] = used_filter
+            decisions.append(decision)
+        output.append(out_msg)
+
+    return {
+        "messages": output,
+        **_summarize(decisions, before_tokens, after_tokens, True, False, 1),
+        "prefix_items": n_replay,
+        "prefix_preserved": True,
+        "epoch_pending_items": 0,
         "mode": "tail",
         "prefix_replayed": n_replay,
         "tail_messages": len(messages) - n_replay,

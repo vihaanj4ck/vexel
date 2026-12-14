@@ -1,8 +1,10 @@
-"""Vexel CLI — deterministic context pruning for LLM agent loops.
+"""Vexel CLI — local Claude Code cost & cache-break forensics plus safe,
+cache-aware tail pruning for LLM agent loops.
 
-Everything runs locally. `vexel prune` / `wrap` use only the standard library;
-`vexel proxy` additionally uses httpx, starlette and uvicorn (installed with the
-package) and talks only to the upstream you point it at.
+Everything runs locally. `vexel prune` / `wrap` / `statusline` use only the
+standard library; `vexel proxy` / `vexel claude` additionally use httpx,
+starlette and uvicorn (installed with the package) and talk only to the
+upstream you point them at.
 """
 
 from __future__ import annotations
@@ -24,8 +26,10 @@ STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
 LEGACY_HOOK_COMMAND = "vexel hook-post-tool"
 PROXY_HINT = (
-    "  To prune Claude Code's requests automatically, run `vexel proxy` in the project and start\n"
-    "  Claude Code with ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude"
+    "  To run Claude Code through Vexel (live cost, cache-break forensics, tail pruning), start it with\n"
+    "  `vexel claude` (any claude arguments work: `vexel claude --continue`).\n"
+    "  Status bar: `vexel statusline --snippet` prints the settings.json entry (nothing is changed for you).\n"
+    "  Other clients: run `vexel proxy` and point ANTHROPIC_BASE_URL / OPENAI_BASE_URL at http://127.0.0.1:4000."
 )
 
 
@@ -347,6 +351,37 @@ def cmd_stats(_args: argparse.Namespace) -> None:
     print(f"  Before:       {before:,} tokens")
     print(f"  After:        {s.get('after_tokens', 0):,} tokens")
     print(f"  Saved:        {saved:,} tokens ({pct}%)")
+    proxy = s.get("proxy")
+    if isinstance(proxy, dict) and proxy.get("sessions"):
+        _print_proxy_stats(proxy)
+
+
+def _print_proxy_stats(p: dict) -> None:
+    from vexel_cli.pricing import fmt_tokens, fmt_usd
+
+    def num(key: str) -> float:
+        value = p.get(key, 0)
+        return value if isinstance(value, (int, float)) else 0
+
+    prompt = num("input_tokens") + num("cache_read_tokens") + num("cache_write_tokens")
+    hit = f"{num('cache_read_tokens') / prompt * 100:.1f}%" if prompt else "n/a"
+    print("Proxy sessions (vexel proxy / vexel claude; dollars are API-equivalent)")
+    print(f"  Sessions:     {int(num('sessions'))} ({int(num('requests')):,} requests)")
+    print(f"  Cost:         {fmt_usd(num('cost_usd'))}  (output {fmt_usd(num('output_usd'))}, cache reads "
+          f"{fmt_usd(num('cache_read_usd'))}, cache writes {fmt_usd(num('cache_write_usd'))}, "
+          f"input {fmt_usd(num('input_usd'))})")
+    print(f"  Cache:        {hit} hit rate, {int(num('cache_breaks'))} break(s), {fmt_usd(num('wasted_usd'))} wasted")
+    print(f"  Trimmed:      {fmt_tokens(num('tokens_pruned'))} tail tokens, ~{fmt_usd(num('est_savings_usd'))} saved (est.)")
+    recent = p.get("recent_sessions")
+    if isinstance(recent, list) and recent and isinstance(recent[-1], dict):
+        last = recent[-1]
+        import datetime as dt
+
+        when = ""
+        if isinstance(last.get("ended_at"), (int, float)):
+            when = dt.datetime.fromtimestamp(last["ended_at"]).strftime("%Y-%m-%d %H:%M") + ", "
+        print(f"  Last session: {when}{last.get('requests', 0)} requests, {fmt_usd(last.get('cost_usd') or 0)}, "
+              f"{last.get('cache_breaks', 0)} break(s), model {last.get('primary_model') or 'n/a'}")
 
 
 # ── vexel proxy ──────────────────────────────────────────────────────────
@@ -370,15 +405,45 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         prefix_cache=args.prefix_cache,
         prefix_ttl=args.prefix_ttl,
         state_dir=args.prefix_state_dir or None,
+        chat_prefix_tracking=not args.stateless_chat,
     )
+
+
+# ── vexel claude / vexel statusline ──────────────────────────────────────
+
+def cmd_claude(argv: list[str]) -> None:
+    try:
+        from vexel_cli.launcher import run
+    except ImportError:
+        sys.stderr.write(
+            "vexel claude could not import httpx / starlette / uvicorn. Reinstall with:\n"
+            "  uv tool install --reinstall vexel-cli\n"
+        )
+        sys.exit(1)
+    sys.exit(run(argv))
+
+
+def cmd_statusline(argv: list[str]) -> None:
+    from vexel_cli.statusline import main as statusline_main
+
+    sys.exit(statusline_main(argv))
 
 
 # ── main ─────────────────────────────────────────────────────────────────
 
 def main(argv: list[str] | None = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Dispatched before argparse: every argument after `claude` belongs to the
+    # launcher / to Claude Code verbatim (argparse would swallow `-p`, `--help`, ...).
+    if argv and argv[0] == "claude":
+        cmd_claude(argv[1:])
+        return
+    if argv and argv[0] == "statusline":
+        cmd_statusline(argv[1:])
+        return
     parser = argparse.ArgumentParser(
         prog="vexel",
-        description="Deterministic context pruning for LLM agent loops",
+        description="Local Claude Code cost & cache-break forensics, plus safe cache-aware tail pruning",
     )
     parser.add_argument("--version", action="version", version=f"vexel {__version__}")
     env_offload = os.environ.get("VEXEL_OFFLOAD_DIR")
@@ -394,6 +459,18 @@ def main(argv: list[str] | None = None) -> None:
         "'' or --no-offload disables offloading"
     )
     sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser(
+        "claude", add_help=False,
+        help="Run Claude Code through a private Vexel proxy in this terminal, with a cost & cache receipt on "
+             "exit (vexel claude [--no-offload] [--port N] [--quiet-receipt] [claude args...]; "
+             "`vexel claude --vexel-help` for all options)",
+    )
+    sub.add_parser(
+        "statusline", add_help=False,
+        help="One-line status for Claude Code's statusLine: cost, cache hit rate, cache breaks, tokens trimmed "
+             "(`vexel statusline --snippet` prints the settings.json entry)",
+    )
 
     p_prune = sub.add_parser("prune", help="Prune text or a message array from file or stdin (fully local)")
     p_prune.add_argument("file", nargs="?", default="-", help="File to prune (default: stdin)")
@@ -411,7 +488,8 @@ def main(argv: list[str] | None = None) -> None:
 
     p_proxy = sub.add_parser(
         "proxy",
-        help="Local proxy (OpenAI /v1/chat/completions + Anthropic /v1/messages) that prunes messages before forwarding",
+        help="Local proxy (OpenAI /v1/chat/completions + Anthropic /v1/messages) that prunes messages before "
+             "forwarding; live stats at /vexel/stats",
     )
     p_proxy.add_argument("--target", default=None,
                          help="OpenAI-compatible upstream base URL including /v1, e.g. https://api.openai.com/v1, "
@@ -440,6 +518,9 @@ def main(argv: list[str] | None = None) -> None:
                               "restarted proxy replays exactly what it sent before. '' keeps them in memory only; "
                               "then history from before a restart is passed through unpruned "
                               f"(default: $VEXEL_STATE_DIR or {DEFAULT_STATE_DIR})")
+    p_proxy.add_argument("--stateless-chat", action="store_true",
+                         help="/v1/chat/completions: v0.3's stateless pruning (may rewrite already-sent history once "
+                              "the tail passes --epoch-threshold) instead of tail-only prefix tracking")
 
     p_wrap = sub.add_parser("wrap", help="Run a command and prune its output")
     p_wrap.add_argument("--max-lines", type=int, default=80,
@@ -460,7 +541,8 @@ def main(argv: list[str] | None = None) -> None:
     p_install.add_argument("--force", action="store_true",
                            help="Also replace skill files that were not written by vexel install")
 
-    sub.add_parser("stats", help="Show cumulative token savings")
+    sub.add_parser("stats", help="Show cumulative savings: prune / wrap runs and proxy sessions "
+                                 "(API-equivalent cost, cache breaks, tokens trimmed)")
 
     args = parser.parse_args(argv)
 

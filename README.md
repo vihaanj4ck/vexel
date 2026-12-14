@@ -1,10 +1,10 @@
 # Vexel
 
-**Stop paying your AI to re-read the same 400-line build log twelve times, without breaking its prompt cache.**
+**See what your Claude Code session really costs, catch the moment its prompt cache breaks (and why), and trim noisy tool output without breaking that cache.**
 
-*Cache-aware context pruning for LLM coding agents: a local proxy and CLI*
+*Local Claude Code cost & cache-break forensics, plus safe, error-aware tail trimming. MIT licensed. No account, no cloud gateway: one local proxy on `127.0.0.1`.*
 
-- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.3.2`)
+- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.4.0`)
 - **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app) (a separate demo of the backend optimizer)
 - **Repository:** [github.com/vihaanj4ck/vexel](https://github.com/vihaanj4ck/vexel)
 
@@ -14,16 +14,16 @@
 
 Imagine a consultant who bills **by the word**: not only for what they say, but for every page you hand them. Before every question you hand over the **entire conversation so far**, including the same 40-page log you have already shown them four times. That is how AI coding agents work.
 
-The consultant gives you a big discount on pages that match last time's stack word for word (*prompt caching*). Change one comma on page 3 and the discount is gone for everything after it.
+The consultant gives you a big discount on pages that match last time's stack word for word (*prompt caching*). Change one comma on page 3 and the discount is gone for everything after it. Nobody tells you when that happened.
 
-`vexel proxy` sits between your agent and the API on `127.0.0.1`:
+`vexel claude` starts Claude Code behind a local proxy and does three things:
 
-- **On Claude Code's `/v1/messages` route, it replays what it already sent byte for byte.** Its `PrefixTracker` records what it sent for each conversation (on disk, so this survives a proxy restart), so pages the provider has cached stay identical and keep their discount.
-- **It trims only the brand-new pages, conservatively.** A tool result that repeats an earlier one byte for byte becomes a one-line receipt (`[vexel: duplicate of earlier tool_result ...]`). A large tool result can be saved to `.vexel/offload/` in your project and trimmed, with a pointer the agent can follow back to the original.
-- **It leaves bad news alone.** Tool results marked `is_error` are never touched, and when output is trimmed, distinct error and traceback lines are kept.
-- **No AI calling AI.** `vexel-cli` and `vexel proxy` make no LLM calls of their own. They have three runtime dependencies (`httpx`, `starlette`, `uvicorn`) and never log or store your API keys. (The separate web backend has an optional LLM analyzer; see [Self-Hosting](#self-hosting-backend--frontend).)
+- **It shows the bill as it happens.** Every request is priced from Anthropic's own reported usage (input, output, cache reads, 5-minute and 1-hour cache writes) at list prices. A status line shows the running total, and a receipt prints when Claude Code exits.
+- **It catches cache breaks and names the cause.** When a turn rewrites tokens that the previous turn had cached, Vexel logs what changed (`tools_changed`, `system_changed`, `message_edited_at_N`, or a 5-minute TTL expiry / upstream eviction) and what it cost: `CACHE BREAK: -$0.42 | cause=tools_changed | 105.0k tokens rewritten`.
+- **It trims only brand-new tool output, and never breaks the cache doing it.** Its `PrefixTracker` replays what it already sent byte for byte (on disk, so this survives a restart). Only newly appended tool results are trimmed: exact repeats become a one-line receipt, and large output is saved to `.vexel/offload/` first, then cut down with a pointer the agent can follow back. Command-specific filters for pytest, jest/vitest, cargo, tsc and npm/vite builds drop passing tests and progress chatter, but keep **every** error line, stack frame, assertion diff and `file:line` pointer.
+- **No AI calling AI.** `vexel-cli` makes no LLM calls of its own. It has three runtime dependencies (`httpx`, `starlette`, `uvicorn`) and never logs or stores your API keys. (The separate web backend has an optional LLM analyzer; see [Self-Hosting](#self-hosting-backend--frontend).)
 
-Expect modest savings. On a real overnight Claude Code session that was mostly greenfield code generation, Vexel saved about **1%** of the bill (see [the overnight test](#live-overnight-test-claude-code--anthropic-api)). It helps most when an agent re-reads the same files or re-runs noisy, *non-failing* commands.
+Expect the trimming savings to be modest on real work. On a real overnight Claude Code session that was mostly greenfield code generation, v0.3 saved about **1%** of the bill (see [the overnight test](#live-overnight-test-claude-code--anthropic-api)). Trimming helps most when an agent re-reads the same files or re-runs noisy test and build commands. The cost and cache-break accounting is useful whatever the savings.
 
 ---
 
@@ -35,7 +35,50 @@ Expect modest savings. On a real overnight Claude Code session that was mostly g
 uv tool install vexel-cli    # or: pip install vexel-cli
 ```
 
-### 2. Use it with Claude Code (the primary, tested path)
+### 2. Run Claude Code through Vexel (one command)
+
+```bash
+vexel claude                 # any claude arguments work: vexel claude --continue, vexel claude -p "fix the tests"
+```
+
+`vexel claude` starts the proxy in-process on a free local port, waits until it answers `/health`, and runs Claude Code with `ANTHROPIC_BASE_URL` (and `VEXEL_PROXY_URL`) pointing at it. Everything after the Vexel options goes to `claude` verbatim. The proxy's request log goes to `~/.vexel/logs/`, never to Claude Code's screen. When Claude Code exits, the proxy stops (no orphan process), its exit status is passed through, and a receipt prints on stderr:
+
+```text
+-- Vexel Session Receipt -----------------------------------------
+  Requests   41  |  claude-sonnet-5-5  |  20m00s
+  Cost       $1.00 API-equivalent  =  output $0.29  + cache reads $0.27
+             + cache writes $0.44  + uncached input $0.0002
+  Cache      93.8% hit rate  |  1 break, $0.19 wasted
+               tools_changed x1  -$0.19  (77.5k tok rewritten, tools)
+  Vexel      19.2k tail tokens trimmed  |  8 offloaded  |  ~$0.11 saved (API-equivalent, est.)
+  Log        ~/.vexel/logs/claude-20261214-101500-4242.log
+------------------------------------------------------------------
+```
+
+*(An illustrative session. Costs are API-equivalent list prices. On a Claude subscription you are not billed per token, but the numbers still show what your usage weighs and where the cache broke.)*
+
+Vexel options go before Claude Code's: `--no-offload`, `--port N` (default: a free port), `--upstream URL`, `--offload-dir DIR`, `--prefix-state-dir DIR`, `--log-file PATH`, `--claude-bin PATH` and `--quiet-receipt`. Use `--` to pass an argument with the same name to Claude Code. `vexel claude --vexel-help` lists them. Claude Code is found on `PATH` (`claude`, `claude.cmd` or `claude.exe`) or through `$VEXEL_CLAUDE_BIN`. If an `ANTHROPIC_BASE_URL` gateway is already set, Vexel forwards to it.
+
+### 3. Add the live status line (optional)
+
+```bash
+vexel statusline --snippet     # prints the settings.json snippet; Vexel never edits your settings
+```
+
+```json
+{ "statusLine": { "type": "command", "command": "vexel statusline", "padding": 0 } }
+```
+
+Claude Code then shows, for the current session:
+
+```text
+vexel | $1.42 | 98.4% cache | 0 breaks | -18.4k tok
+vexel | $2.89 | 94.1% cache | 1 break ($0.42: tools) | -18.4k tok
+```
+
+`vexel statusline` asks the proxy's `GET /vexel/stats` with a 150 ms timeout. Outside `vexel claude` it prints `vexel | not proxied` or `vexel | proxy offline` and exits 0. If you already have a statusLine, `--snippet` says so and leaves it alone.
+
+### 4. Or run the proxy yourself
 
 ```bash
 # terminal 1, in your project directory: the proxy (forwards /v1/messages to https://api.anthropic.com)
@@ -50,9 +93,11 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
 ```
 
-By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off; tail pruning is then near-lossless. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only).
+The proxy logs a `CACHE BREAK` line when one happens, serves the same numbers as `vexel claude` at `http://127.0.0.1:4000/vexel/stats`, and adds its session to `vexel stats` when it stops.
 
-### 3. Use it with an OpenAI-compatible SDK or Ollama
+By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off. Tail pruning is then near-lossless, and error results are never touched. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only).
+
+### 5. Use it with an OpenAI-compatible SDK or Ollama
 
 ```bash
 vexel proxy --target https://api.openai.com/v1      # or http://localhost:11434/v1 for Ollama
@@ -70,10 +115,11 @@ $env:OPENAI_BASE_URL = "http://127.0.0.1:4000/v1"
 $env:OPENAI_API_KEY = "your-provider-api-key"
 ```
 
-Each request prints one line. API keys are never logged or stored:
+Each request prints one line (with its API-equivalent cost on Anthropic routes). API keys are never logged or stored:
 
 ```text
-vexel  5,382 -> 2,764 tok (48.6% saved, -2,618)  prune 0.20 ms  cache_safe=yes  prefix kept=3 msg (byte-identical)  tail 2 msg 2,697 -> 79 tok  offloaded=1  usage in=12 out=340 cache_read=2,685 cache_write=79  json -> 200
+vexel  5,382 -> 2,764 tok (48.6% saved, -2,618)  prune 0.20 ms  cache_safe=yes  prefix kept=3 msg (byte-identical)  tail 2 msg 2,697 -> 79 tok  offloaded=1  usage in=12 out=340 cache_read=2,685 cache_write=79  cost $0.0039  json -> 200
+CACHE BREAK: -$0.19 | cause=tools_changed | 77.5k tokens rewritten | idle 30s
 ```
 
 ---
@@ -85,7 +131,15 @@ Vexel runs a deterministic triage pass (`KEEP` / `COMPRESS` / `DROP`): no model 
 1. **Immutable system prefix.** `tools`, `system`, leading `system` / `developer` messages and pinned constraints are never changed or dropped.
 2. **Exact-byte deduplication only.** A tool result or assistant message becomes a stub only if it is byte-for-byte identical to an earlier one, at least 40 tokens long, and the stub is shorter. The stub names its source. Two traces that differ by one line number are never merged.
 3. **Explicit, recoverable elision.** Repeated lines become `[×N]` and skipped spans become `[... N lines omitted ...]`. Lossy trimming happens only after the original was written to the offload directory (the pointer is appended). If that write fails, the block is sent untrimmed. Content is never redacted or summarized.
-4. **Errors are protected.** `is_error` tool results, user messages, `tool_use`, `thinking` / `redacted_thinking`, images and every `cache_control` marker pass through untouched. When text is trimmed without an offload, distinct error and traceback lines are kept past the line budget.
+4. **Errors are kept, noise is not.** User messages, `tool_use`, `thinking` / `redacted_thinking`, images and every `cache_control` marker pass through untouched. A new tool result, including an `is_error` one, is trimmed only if all of these hold: offload is on, the verbatim original was written to disk first, and the trim saves at least 15% and 120 tokens. Every error line, stack frame, assertion diff and `file:line` pointer stays in place. Command-specific filters recognize pytest, jest / vitest, cargo, tsc and npm / vite / webpack output and drop only what they know is noise: passing tests, progress bars, download chatter and repeated warnings (`[×N]`). Each drop is marked, e.g. `[vexel: 118 passing/skipped/progress lines omitted]`. Without offload, an `is_error` result is never changed.
+
+### Cost and cache-break forensics
+
+Every Anthropic response's `usage` (streamed or not) is priced at list prices by model ID: Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5, and the earlier 5.x / 4.x models. Each model's own cache-read rate applies (0.025× on Fable 5.2, 0.05× on the 5.5 models, 0.1× on 4.x). Cache writes are 1.25× for the 5-minute TTL and 2× for 1 hour. Unknown model IDs are counted but not priced.
+
+A **cache break** is a turn that reads at least 1,024 fewer tokens from cache than the previous turn of the same conversation had cached. Vexel compares the two requests and names the first thing that changed: `tools_changed`, `system_changed` or `message_edited_at_N`. If nothing changed, the cause is `ttl_or_upstream_eviction`, and the log line notes when the gap was longer than the 5-minute TTL. The penalty is what was paid to rewrite (or send uncached) those tokens, minus what reading them from cache would have cost. Rewinds, model switches and side requests (a different conversation) are not breaks.
+
+`GET /vexel/stats` returns the totals as JSON: requests, cost by component, cache hit rate, breaks by cause, and Vexel's trimming. `?session=<Claude Code session id>` returns one session's bucket. `vexel stats` shows the proxy sessions it has seen, stored in `~/.vexel/stats.json`.
 
 ### Prefix-pure tail pruning on `/v1/messages` (Claude Code)
 
@@ -100,23 +154,23 @@ The `PrefixTracker` handles this:
 
 ### `/v1/chat/completions` (OpenAI-compatible)
 
-There is no prefix tracking on this route. The system prefix is kept byte-identical. Older tail messages may be stubbed (exact duplicates) or offloaded once the tail grows past an epoch (`--epoch-threshold`, default 500 tokens), and the log line marks this `cache_safe=prefix-only`. Assistant messages and `tool_calls` turns are never removed. A request Vexel does not change is forwarded as the client's exact bytes. Other routes (`/v1/responses`, `/v1/embeddings`, …) are streamed through unpruned.
+Since v0.4.0 this route uses the same tail-only `PrefixTracker`. Messages sent before are replayed byte-identical, which keeps the upstream's automatic prefix cache (or a local model's KV cache) hitting. Only new `tool` messages are deduplicated or trimmed behind an offload. History that arrives untracked passes through untouched (`prefix join`). `vexel proxy --stateless-chat` restores v0.3's stateless behavior: older tail messages are stubbed or offloaded once the tail grows past `--epoch-threshold`, marked `cache_safe=prefix-only`. Assistant messages and `tool_calls` turns are never removed. A request Vexel does not change is forwarded as the client's exact bytes. Other routes (`/v1/responses`, `/v1/embeddings`, …) are streamed through unpruned.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │                        Developer / Agent Loop                        │
-│  Claude Code              OpenAI SDKs, Ollama          Terminal      │
+│  vexel claude -> Claude Code   OpenAI SDKs, Ollama     Terminal      │
 └────────┬────────────────────────┬──────────────────────────┬─────────┘
          │ ANTHROPIC_BASE_URL     │ OPENAI_BASE_URL          │ pipe
          ▼                        ▼                          ▼
 ┌──────────────────────────────────────────────────┐ ┌─────────────────┐
-│ vexel proxy (127.0.0.1:4000)                     │ │ vexel prune/wrap│
+│ vexel proxy (127.0.0.1, in-process or :4000)     │ │ vexel prune/wrap│
 │ POST /v1/messages        POST /v1/chat/...       │ │ offline         │
-│ PrefixTracker (disk-     stateless: system       │ │ exact-byte dedup│
-│ backed) replays the      prefix kept, older      │ │ [×N] markers    │
-│ sent prefix byte-        tail may be stubbed     │ │ errors kept     │
-│ identical, prunes only   (cache_safe=            │ │ --offload-dir   │
-│ the new tail             prefix-only)            │ │                 │
+│ PrefixTracker (disk-backed) replays the sent     │ │ exact-byte dedup│
+│ prefix byte-identical; only the new tail is      │ │ [×N] markers    │
+│ deduped / filtered / trimmed behind an offload   │ │ errors kept     │
+│ usage -> pricing -> cache-break forensics        │ │ --offload-dir   │
+│ GET /vexel/stats <- vexel statusline, receipt    │ │                 │
 │ other routes: streamed through unpruned          │ │                 │
 └────────┬────────────────────────┬────────────────┘ └─────────────────┘
          ▼                        ▼
@@ -134,6 +188,8 @@ There is no prefix tracking on this route. The system prefix is kept byte-identi
 ## Benchmarks
 
 ### Live Overnight Test (Claude Code / Anthropic API)
+
+*Measured with v0.3.1 / v0.3.2. It has not been re-run with v0.4.0 (see the last bullet below).*
 
 Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl 36000 --offload-dir .vexel/offload`) across **10 sequential phases** of one `--continue` session to build **PulseQueue** from scratch: a local task queue and DAG workflow engine (FastAPI, SQLite WAL, CLI, React/TypeScript dashboard; 43 source files, 9,532 LOC, 426 passing `pytest` tests, clean `ruff`, `mypy` and Vite build).
 
@@ -154,8 +210,9 @@ Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl
 - **Why the saving is about 1%.**
   - The build was greenfield. About 78% of the conversation's tokens were `tool_use` inputs (code Claude wrote), which Vexel never touches.
   - The session had no byte-identical repeated tool outputs (zero exact duplicates of 40 tokens or more), so deduplication had nothing to do.
-  - The 8 failing command results were `is_error` blocks, which Vexel skips by design.
+  - The 8 failing command results were `is_error` blocks, which v0.3 skipped by design.
   - Everything saved came from offloading and trimming 7 large passing outputs. With offload off, the same replay saves nothing.
+  - v0.4.0 also trims large `is_error` output behind an offload, and its filters drop more passing-test noise, so it would save somewhat more on this session. The session was dominated by code Claude wrote, so expect a small single-digit percentage at most. This has not been measured.
   - The range comes from two estimates. The low end ($0.093) replays the transcript through the v0.3.2 pruner. The high end ($0.114) prices the token counts the v0.3.1 proxy logged. Both price removed tail tokens as one 1-hour cache write plus a cache read on each later request.
 - **The token gap.** The v0.3.1 proxy logged 5.36M cumulative conversation tokens (−9.54%), while Anthropic reported 35.6M cache-read tokens. Claude Code's system prompt and tool schemas explain part of the gap. The rest is that v0.3.1's counter left out `tool_use` inputs and `thinking` blocks, which made its percentages look larger than they were. v0.3.2 counts both, as unprunable tokens.
 - **Invariant recall is not a Vexel result.** The 8 Phase-1 invariants lived in user messages, which Vexel never edits, and they crossed one Claude Code auto-compaction. The recall shows that Vexel did not get in the way. It does not show that Vexel's pruning preserved anything.
@@ -165,34 +222,51 @@ Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl
 `benchmarks/run_agent_bench.py` replays 6 scripted coding tasks as multi-turn agent loops over 37 requests: a traceback, multi-file navigation, noisy pytest and build logs, repeated file reads, and a regression hunt. It runs four arms:
 
 - **Baseline:** the unpruned history.
-- **vexel-chat:** the `/v1/chat/completions` route.
+- **vexel-chat:** the `/v1/chat/completions` route (tail-only prefix tracking since v0.4.0).
 - **vexel-messages:** the Claude Code `/v1/messages` route, with tail-only prefix tracking.
 - **stateless-messages:** the same traffic with tracking off.
 
-Offloading is on, failing commands are sent with `is_error: true` (as Claude Code does), and every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.05× and the rest as a cache write at 1.25× (5-minute TTL) or 2× (1-hour TTL).
+Offloading is on, failing commands are sent with `is_error: true` (as Claude Code does), and every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.05× and the rest as a cache write at 1.25× (5-minute TTL) or 2× (1-hour TTL). The dry-run fails if any arm rewrites an already-sent prefix, loses one of the 10 facts, or leaves an offload pointer that does not read back the original.
 
-**Conversation tail only** (what Vexel can prune):
+**Conversation tail only** (what Vexel can prune), v0.4.0:
 
-| Arm | Input tokens | Reduction | Cost, 5-min writes | Cost, 1-hour writes | Prefix rewrites | Facts visible | Facts via pointer only |
+| Arm | Input tokens | Reduction | Cost, 5-min writes | Cost, 1-hour writes | Prefix rewrites | Facts visible | Pointers verified |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline | 124,240 | — | 45,866 | 70,649 | 0 | 10 / 10 | 0 |
-| vexel-chat | 115,399 | 7.1% | 45,854 (±0%) | 70,905 (+0.4%) | 2 | 10 / 10 | 0 |
-| **vexel-messages** | **109,464** | **11.9%** | **41,423 (−9.7%)** | **63,890 (−9.6%)** | **0** | **10 / 10** | **0** |
-| stateless-messages | 124,240 | 0.0% | 45,866 (±0%) | 70,649 (±0%) | 0 | 10 / 10 | 0 |
+| Baseline | 124,240 | — | 45,866 | 70,649 | 0 | 10 / 10 | — |
+| vexel-chat | 53,744 | 56.7% | 17,431 (−62.0%) | 26,645 (−62.3%) | **0** (v0.3.2: 2) | 10 / 10 | 10 / 10 |
+| **vexel-messages** | **57,826** | **53.5%** | **20,085 (−56.2%)** | **30,829 (−56.4%)** | **0** | **10 / 10** | **10 / 10** |
+| stateless-messages | 124,240 | 0.0% | 45,866 (±0%) | 70,649 (±0%) | 0 | 10 / 10 | — |
 
-The savings are uneven. On `vexel-messages`, repeated file reads save 35.0% of tokens (−44.7% cost) and multi-file navigation 34.6% (−30.6%). The traceback task saves 1.1%. The pytest-noise, build-log and regression-hunt tasks save 0%, because their large outputs are failures (`is_error`) that Vexel leaves alone. v0.3.1 reported 51.2% here: its benchmark sent failing output without `is_error`, and its chat route also cut older tool output to the first sentence. v0.3.2 removed that cut.
+Per task on `vexel-messages`, tokens / cost:
+
+| Task | v0.3.2 | v0.4.0 |
+| --- | ---: | ---: |
+| build-log | 0% / 0% | 86.7% / −87.7% |
+| pytest-noise | 0% / 0% | 78.0% / −78.5% |
+| traceback-keyerror | 1.1% | 48.5% / −49.1% |
+| repeated-file-reads | 35.0% / −44.7% | 35.0% / −44.7% |
+| multi-file-navigation | 34.6% / −30.6% | 34.6% / −30.6% |
+| regression-hunt | 0% / 0% | 0% / 0% |
+
+**Why v0.4.0 is so much higher here, and why that is not a real-world number:**
+
+- **Almost all of the gain is failing output.** The pytest-noise, build-log and traceback tasks are dominated by large `is_error` results: 100+ `PASSED` lines around one failure, an npm/vite build with hundreds of progress and download lines, a traceback re-run several times. v0.3.2 never touched them. v0.4.0 writes each one to the offload directory first, then keeps every error line, frame, assertion and `file:line` and drops the noise. Tasks without such output (file reads, navigation, regression hunt) are unchanged.
+- **The tasks are scripted to be noisy.** They show what the filters do to that kind of output. They do not show how much of a real session is that kind of output. In the overnight session above it was a small share.
+- **Regression-hunt still saves 0%.** Its outputs are small and distinct, and nothing is trimmed below the 15% / 120-token minimum.
+- **`vexel-chat` now has 0 prefix rewrites**, down from 2. It also dedups one repeated error that `/v1/messages` keeps, so its traceback row differs (59.7%).
+- v0.3.1 reported 51.2% for a different reason: its benchmark sent failing output without `is_error`, and its chat route cut older tool output to the first sentence. v0.3.2 removed both.
 
 **With Claude Code's fixed prefix.** Claude Code also sends roughly 15,000 tokens of system prompt and tool definitions on every request. Vexel never prunes them, and Anthropic caches them. The benchmark adds them to every arm as a computed projection, not a measurement.
 
 | Arm | Net tokens | Net cost | Sonnet 5.5, 5-min / 1-hour writes | Opus 5.5, 5-min / 1-hour writes |
 | --- | ---: | ---: | ---: | ---: |
 | Baseline | — | — | $0.3662 / $0.5508 | $0.7324 / $1.1015 |
-| vexel-chat | 1.3% | ±0% | $0.3662 (±0%) / $0.5513 (+0.1%) | $0.7323 (±0%) / $1.1025 (+0.1%) |
-| **vexel-messages** | **2.2%** | **−2.4%** | **$0.3573 (−2.4%) / $0.5372 (−2.5%)** | **$0.7146 (−2.4%) / $1.0745 (−2.5%)** |
+| vexel-chat | 10.4% | −15.7% | $0.3093 (−15.5%) / $0.4627 (−16.0%) | $0.6186 (−15.5%) / $0.9255 (−16.0%) |
+| **vexel-messages** | **9.8%** | **−14.2%** | **$0.3146 (−14.1%) / $0.4711 (−14.5%)** | **$0.6293 (−14.1%) / $0.9422 (−14.5%)** |
 
-Dollars include output tokens at list prices (Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20 per MTok in / out). These are short sessions of 5–7 requests. Over a longer session the fixed prefix stays a small cache read each turn while the prunable tail keeps growing.
+(v0.3.2: vexel-messages 2.2% / −2.4%.) Dollars include output tokens at list prices (Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20 per MTok in / out). These are short sessions of 5–7 requests. Over a longer session the fixed prefix stays a small cache read each turn while the prunable tail keeps growing.
 
-**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it comes back only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). Here all 10 stay visible in every arm. Median prune time is about 0.2 ms per request.
+**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it comes back only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). Here all 10 stay visible in every arm, and all 10 offload pointers read back their originals. Median prune time is about 0.25 ms per request (`/v1/messages`).
 
 ```bash
 # offline, deterministic, CI-safe
@@ -220,14 +294,14 @@ These exercise correctness under load (no errors, no prefix rewrites, constraint
 
 The live column predates v0.3.2, whose chat route no longer cuts older tool output to its first sentence. Expect lower savings on 0.3.2, as the offline column shows.
 
-**Synthetic debugging traces** (`benchmarks/run_benchmark.py`): 10 traces replayed as 200 chat-route requests, epoch threshold 500, no offload.
+**Synthetic debugging traces** (`benchmarks/run_benchmark.py`): 10 traces replayed as 200 requests through the stateless chat pruner (`vexel prune`, `vexel proxy --stateless-chat`), epoch threshold 500, no offload. That path is unchanged in v0.4.0.
 
 | Metric | Result |
 | --- | --- |
 | **Tokens at final turn** | 126,495 raw → 120,971 Vexel (**4.4%**) |
 | **Constraint retention** | **100%** (30 / 30) |
 | **Cache-weighted input cost** | 216,032 → 214,674 token-equivalents (**0.6%**) |
-| **Prune latency (200 requests)** | median 0.125 ms, p95 0.515 ms (machine-dependent) |
+| **Prune latency (200 requests)** | median 0.135 ms, p95 0.52 ms (machine-dependent) |
 
 The traces repeat failures with small differences (line numbers, timestamps, retry counters). Vexel collapses only byte-identical output, so it leaves them alone.
 
@@ -237,7 +311,8 @@ The traces repeat failures with small differences (line numbers, timestamps, ret
 
 Tested:
 
-- **Claude Code** through `/v1/messages` (`ANTHROPIC_BASE_URL`), streaming included. The `anthropic-*`, `user-agent` and `x-app` headers are forwarded. The proxy logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`.
+- **Claude Code** through `/v1/messages` (`ANTHROPIC_BASE_URL`), streaming included. The `anthropic-*`, `user-agent` and `x-app` headers are forwarded. The proxy logs and prices Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens` (with the 5-minute / 1-hour split).
+- **`vexel claude`** on Windows (PowerShell and cmd; `claude.cmd` npm shims and `claude.exe`) and on Linux / macOS. Ctrl+C goes to Claude Code, and the proxy stops when Claude Code exits.
 - **OpenAI-compatible SDK clients and Ollama** through `/v1/chat/completions` (`OPENAI_BASE_URL`), streaming included. Azure's `api-key` header is forwarded.
 
 Other OpenAI-compatible tools may work by overriding their base URL, but they are not tested. Editors whose model calls go through the vendor's own servers cannot reach a proxy on `127.0.0.1`.
@@ -248,7 +323,10 @@ Other OpenAI-compatible tools may work by overriding their base URL, but they ar
 
 | Command | Description |
 | --- | --- |
-| `vexel proxy` | Local pruning proxy for Anthropic `/v1/messages` and OpenAI-compatible routes (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`) |
+| `vexel claude [args]` | Run Claude Code behind an in-process proxy on a free port and print a cost / cache receipt on exit (`--no-offload`, `--port`, `--upstream`, `--quiet-receipt`, `--log-file`, `--claude-bin`; everything else goes to `claude`) |
+| `vexel statusline` | One status line for Claude Code: cost, cache hit rate, breaks, tokens trimmed (`--snippet` prints the settings.json entry, `--url`) |
+| `vexel proxy` | Local proxy for Anthropic `/v1/messages` and OpenAI-compatible routes, with `GET /health` and `GET /vexel/stats` (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`, `--stateless-chat`) |
+| `vexel stats` | Cumulative savings from `prune` / `wrap`, plus the proxy sessions' cost, cache hit rate and breaks |
 | `vexel prune` | Prune text, a message array or a chat / Anthropic request body offline (`--mode`, `--max-lines`, `--offload-dir`, `--epoch-threshold`, `--recency-tail`) |
 | `vexel wrap -- <cmd>` | Run a command and prune its output, keeping error lines (`--max-lines`, `--offload-dir`) |
 | `vexel install` | Install the Vexel skill for Claude Code and/or Cursor (`--target`, `--global`, `--force`) |
@@ -310,7 +388,7 @@ Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://local
 
 `.github/workflows/ci.yml` runs on every push and pull request to `main`:
 
-- **CLI tests** (`cli/tests`, Linux and Windows, Python 3.10–3.13): 165 passed, 1 skipped in the v0.3.2 release run;
+- **CLI tests** (`cli/tests`, Linux and Windows, Python 3.10–3.13): 268 passed, 1 skipped locally for v0.4.0 (Windows, Python 3.11; v0.3.2: 165 passed, 1 skipped);
 - **backend tests** (`backend/tests`): 675 passed, 5 skipped;
 - the offline benchmarks, including the agent benchmark's dry-run checks;
 - the Next.js production build.

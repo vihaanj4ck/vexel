@@ -1,0 +1,166 @@
+"""`vexel statusline`: one line for Claude Code's status bar.
+
+Claude Code runs the configured `statusLine` command after each update, with
+a JSON payload on stdin, and shows the first line it prints. This command
+asks the running Vexel proxy (`$VEXEL_PROXY_URL`, set by `vexel claude`, or a
+local `$ANTHROPIC_BASE_URL`) for `/vexel/stats` with a 150 ms timeout and prints
+what Claude Code itself does not show: API-equivalent cost so far, cache hit
+rate, cache breaks with what they cost and why, and tokens Vexel trimmed:
+
+    vexel | $1.42 | 98.4% cache | 0 breaks | -18.4k tok
+    vexel | $2.89 | 94.1% cache | 1 break ($0.42: tools) | -18.4k tok
+
+It never fails: empty or malformed stdin, no proxy, a slow proxy or a bad
+reply all degrade to a short fallback line, exit status 0. Standard library
+only, so it starts fast.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from vexel_cli.forensics import cause_label
+from vexel_cli.pricing import fmt_tokens, fmt_usd
+
+TIMEOUT_SECONDS = 0.15
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+SNIPPET = {"statusLine": {"type": "command", "command": "vexel statusline", "padding": 0}}
+
+
+def proxy_url(env: dict[str, str] | None = None, explicit: str | None = None) -> str | None:
+    """Base URL of the proxy to ask: --url, $VEXEL_PROXY_URL, or $ANTHROPIC_BASE_URL
+    when it is a local address (a remote gateway is never queried)."""
+    env = os.environ if env is None else env
+    for value, local_only in ((explicit, False), (env.get("VEXEL_PROXY_URL"), False),
+                              (env.get("ANTHROPIC_BASE_URL"), True)):
+        if not value:
+            continue
+        parsed = urllib.parse.urlsplit(value.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            continue
+        if local_only and parsed.hostname not in LOCAL_HOSTS:
+            continue
+        path = parsed.path.rstrip("/")
+        if path.endswith("/v1"):
+            path = path[:-3]
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    return None
+
+
+def read_payload(stream: Any = None) -> dict[str, Any]:
+    """Claude Code's JSON from stdin; {} when there is none or it is not JSON."""
+    stream = stream if stream is not None else sys.stdin
+    try:
+        if stream is None or stream.isatty():
+            return {}
+        data = json.loads(stream.read() or "{}")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def fetch_stats(base: str, session: str | None = None, timeout: float = TIMEOUT_SECONDS) -> dict[str, Any] | None:
+    url = f"{base}/vexel/stats"
+    if session:
+        url += "?" + urllib.parse.urlencode({"session": session})
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - local proxy URL
+            data = json.loads(resp.read(1 << 20))
+    except Exception:  # noqa: BLE001 - any failure degrades to the fallback line
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def render(stats: dict[str, Any] | None) -> str:
+    """The status line for a `/vexel/stats` reply (or a session bucket of it)."""
+    if not stats:
+        return "vexel | proxy offline"
+    data = stats.get("session") if isinstance(stats.get("session"), dict) and stats["session"].get("requests") else stats
+    try:
+        if not data.get("requests"):
+            return "vexel | ready | no requests yet"
+        total = data["cost_usd"]["total"]
+        hit = data.get("cache_hit_rate")
+        breaks = data["cache_breaks"]
+        pruned = data["vexel"].get("tokens_pruned", 0)
+    except (AttributeError, KeyError, TypeError):
+        return "vexel | stats unavailable"
+    parts = ["vexel", fmt_usd(total), f"{hit * 100:.1f}% cache" if isinstance(hit, (int, float)) else "-- cache"]
+    count = breaks.get("count", 0)
+    if count:
+        top = next(iter(breaks.get("by_cause") or {}), None)
+        detail = f"{fmt_usd(breaks.get('wasted_usd', 0.0))}: {cause_label(top)}" if top else fmt_usd(breaks.get("wasted_usd", 0.0))
+        parts.append(f"{count} break{'s' if count != 1 else ''} ({detail})")
+    else:
+        parts.append("0 breaks")
+    parts.append(f"-{fmt_tokens(pruned)} tok")
+    return " | ".join(parts)
+
+
+def settings_paths(cwd: Path | None = None) -> list[Path]:
+    cwd = cwd or Path.cwd()
+    return [Path.home() / ".claude" / "settings.json", cwd / ".claude" / "settings.json",
+            cwd / ".claude" / "settings.local.json"]
+
+
+def existing_status_line(paths: list[Path] | None = None) -> list[tuple[Path, Any]]:
+    """Every Claude Code settings file that already configures a statusLine."""
+    found = []
+    for path in paths or settings_paths():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("statusLine"):
+            found.append((path, data["statusLine"]))
+    return found
+
+
+def snippet_text(paths: list[Path] | None = None) -> str:
+    """Setup help: the JSON to merge into ~/.claude/settings.json. Nothing is written."""
+    lines = [
+        "Add this to ~/.claude/settings.json (or .claude/settings.json in a project):",
+        "",
+        json.dumps(SNIPPET, indent=2),
+        "",
+        "Vexel never edits settings files itself.",
+    ]
+    for path, current in existing_status_line(paths):
+        command = current.get("command") if isinstance(current, dict) else current
+        if isinstance(command, str) and "vexel statusline" in command:
+            lines.append(f"Already configured in {path}.")
+        else:
+            lines.append(f"Note: {path} already has a statusLine ({command!r}). Keep it, or call "
+                         "`vexel statusline` from your own script and print both lines' text.")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="vexel statusline", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--snippet", action="store_true", help="print the settings.json snippet and exit")
+    ap.add_argument("--url", default=None, help="proxy base URL (default: $VEXEL_PROXY_URL, or a local $ANTHROPIC_BASE_URL)")
+    args = ap.parse_args(argv)
+    if args.snippet:
+        print(snippet_text())
+        return 0
+    try:
+        payload = read_payload()
+        session = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
+        base = proxy_url(explicit=args.url)
+        line = "vexel | not proxied" if base is None else render(fetch_stats(base, session))
+    except Exception:  # noqa: BLE001 - a status line must never print a traceback
+        line = "vexel"
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except (OSError, UnicodeEncodeError):
+        pass
+    return 0

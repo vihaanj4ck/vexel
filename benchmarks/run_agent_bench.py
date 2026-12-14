@@ -13,8 +13,9 @@ converted to OpenAI chat format for the model.
 
 Arms
   baseline            the full, unpruned history every request
-  vexel-chat          pruned like `vexel proxy` /v1/chat/completions
-                      (stateless; epoch_threshold=500, recency_tail=4)
+  vexel-chat          pruned like `vexel proxy` /v1/chat/completions (v0.4: the
+                      PrefixTracker replays every prefix it already sent and
+                      prunes only newly appended tool output)
   vexel-messages      pruned like `vexel proxy` /v1/messages for Claude Code: a
                       cache_control breakpoint on the newest message, the proxy's
                       PrefixTracker replays every prefix it already sent and
@@ -49,9 +50,12 @@ replies' output tokens, which are identical across arms in dry-run. The JSON
 report goes to benchmarks/results/latest.json.
 
 Failing commands (non-zero exit) carry `is_error: true` on their tool_result,
-as Claude Code sends them; Vexel never prunes such a block, so the figures do
-not count savings Claude Code traffic would not see. (OpenAI chat messages
-have no error flag, so the vexel-chat arm cannot honour it.)
+as Claude Code sends them. Since v0.4 Vexel trims such a block only when its
+verbatim original was offloaded first, with a command-aware filter (pytest,
+jest/vitest, cargo, tsc / npm builds) or an error-keeping trim that never
+drops an error line, frame, assertion diff or file:line pointer; with
+--no-offload they are sent untouched. (OpenAI chat messages have no error
+flag; the vexel-chat arm treats output containing error lines the same way.)
 
 Those numbers measure the conversation tail, which is all Vexel touches. A
 real Claude Code request also carries a fixed system prompt + tool
@@ -241,7 +245,7 @@ class Arm:
     def __init__(self, name: str, offload: Offloader | None) -> None:
         self.name = name
         self.offload = offload if name != BASELINE else None
-        self.tracker = PrefixTracker() if name == VEXEL_MESSAGES else None
+        self.tracker = PrefixTracker() if name in (VEXEL_MESSAGES, VEXEL_CHAT) else None
 
     def view(self, system: str, raw: list[dict]) -> tuple[list[dict], float, int]:
         """(chat messages to send, prune ms, blocks offloaded this request)."""
@@ -251,8 +255,8 @@ class Arm:
         if self.name == VEXEL_CHAT:
             chat = to_chat(system, decoded)
             t0 = time.perf_counter()
-            result = core.prune_messages(chat, epoch_token_threshold=DEFAULT_EPOCH_THRESHOLD,
-                                         recency_tail=RECENCY_TAIL, offload=self.offload)
+            assert self.tracker is not None
+            result = self.tracker.prune_chat(chat, offload=self.offload)  # as the v0.4 proxy does
             return result["messages"], (time.perf_counter() - t0) * 1000, result["offloaded_blocks"]
         # Claude Code traffic: the breakpoint sits on the newest block.
         decoded[-1]["content"][-1]["cache_control"] = dict(EPHEMERAL)
@@ -533,7 +537,8 @@ def summarize(rows: list[dict], arms: tuple[str, ...], *, live: bool) -> dict[st
         vexel = [a for a in arms if a.startswith("vexel")]
         checks = {
             "evidence_retained": all(r["arms"][a]["evidence_retained"] for r in rows for a in vexel),
-            "prefix_stable": per_arm.get(VEXEL_MESSAGES, {}).get("prefix_rewrites", 0) == 0,
+            "prefix_stable": all(per_arm.get(a, {}).get("prefix_rewrites", 0) == 0
+                                 for a in (VEXEL_MESSAGES, VEXEL_CHAT)),
             "pointers_ok": all(r["arms"][a]["pointers_verified"] == r["arms"][a]["pointers_found"]
                                for r in rows for a in arms),
         }

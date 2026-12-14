@@ -530,7 +530,9 @@ def test_pruned_body_with_a_lone_surrogate_is_still_forwarded():
         {"role": "tool", "tool_call_id": "b", "content": out},
     ]}
     raw = json.dumps(body).encode("ascii")  # ensure_ascii escapes the surrogate
-    with _app(rec, "https://oai.test/v1", epoch_threshold=0) as tc:
+    # Stateless chat pruning (v0.4's tracked chat route would pass a first request
+    # that already has history through untouched, so nothing would be re-encoded).
+    with _app(rec, "https://oai.test/v1", epoch_threshold=0, chat_prefix_tracking=False) as tc:
         resp = tc.post("/v1/chat/completions", content=raw, headers={"content-type": "application/json"})
     assert resp.status_code == 200
     sent = json.loads(rec.requests[0].content)

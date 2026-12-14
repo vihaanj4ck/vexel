@@ -2,6 +2,8 @@
 
 Routes:
   POST /v1/chat/completions  OpenAI-compatible, forwarded to `--target`
+                             (with prefix tracking, tail-only like /v1/messages: a
+                             prefix sent before is replayed byte-identical)
   POST /v1/messages          native Anthropic, forwarded to `--upstream`
                              (cache_control-aware: the cached prefix is never touched;
                              with prefix tracking, a prefix sent on an earlier turn is
@@ -10,16 +12,20 @@ Routes:
   everything else under /v1  relayed unchanged and streamed as it arrives
                              (Anthropic-looking requests go to `--upstream`, the rest
                              to `--target`)
+  GET /health                readiness probe
+  GET /vexel/stats           live JSON: API-equivalent cost, cache hit rate, cache
+                             breaks with causes and dollar penalties, Vexel savings
 
 Query strings (`?beta=true`, `?api-version=...`) are forwarded as received. A
 request Vexel did not change is forwarded as the client's exact bytes.
 
 Privacy: request headers are forwarded to the upstream only and are never
-logged or persisted. The single log line per request carries token counts,
-prune latency, cache safety and the upstream's cache usage, nothing else.
-Pruned originals are offloaded to a local directory (default
-`<cwd>/.vexel/offload`), and the prefix tracker's records (only the rewritten
-text plus hashes) to `~/.vexel/sessions`; both stay on the local disk.
+logged or persisted. The log lines carry token counts, prune latency, cache
+safety, the upstream's usage, API-equivalent cost and cache-break causes,
+nothing else. Pruned originals are offloaded to a local directory (default
+`<cwd>/.vexel/offload`), the prefix tracker's records (only the rewritten
+text plus hashes) to `~/.vexel/sessions`, and session totals to
+`~/.vexel/stats.json`; all stay on the local disk.
 """
 
 from __future__ import annotations
@@ -38,8 +44,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from vexel_cli import __version__
 from vexel_cli.core import prune_anthropic, prune_messages
-from vexel_cli.prefix_cache import DEFAULT_MAX_CONVERSATIONS, DEFAULT_TTL_SECONDS, PrefixTracker
+from vexel_cli.prefix_cache import (
+    DEFAULT_MAX_CONVERSATIONS,
+    DEFAULT_TTL_SECONDS,
+    PrefixTracker,
+    chat_conversation_key,
+    conversation_key,
+)
+from vexel_cli.pricing import cost as usd_cost
+from vexel_cli.pricing import price_for, usage_from_tap
+from vexel_cli.telemetry import ProxyStats
 
 DEFAULT_EPOCH_THRESHOLD = 500
 DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
@@ -147,7 +163,8 @@ def _int(value: Any) -> int | None:
 def extract_usage(obj: Any) -> dict[str, int]:
     """Normalized token usage from an Anthropic or OpenAI response / SSE event.
 
-    Keys (when present): in, out, cache_read, cache_write.
+    Keys (when present): in, out, cache_read, cache_write, and the write tiers
+    cache_write_5m / cache_write_1h (Anthropic `usage.cache_creation`).
     Anthropic: `in` is input_tokens, which EXCLUDES cached tokens;
     cache_read / cache_write come from cache_read_input_tokens /
     cache_creation_input_tokens. OpenAI: `in` is prompt_tokens (all input)
@@ -176,19 +193,39 @@ def extract_usage(obj: Any) -> dict[str, int]:
                 else (_int(details.get("cached_tokens")) if isinstance(details, dict) else None),
                 "cache_write": _int(raw.get("cache_creation_input_tokens")),
             }
+            tiers = raw.get("cache_creation")
+            if isinstance(tiers, dict):
+                found["cache_write_5m"] = _int(tiers.get("ephemeral_5m_input_tokens"))
+                found["cache_write_1h"] = _int(tiers.get("ephemeral_1h_input_tokens"))
         found = {k: v for k, v in found.items() if v is not None}
         if found:
             return found
     return {}
 
 
+def extract_model(obj: Any) -> str | None:
+    """`model` of a JSON response or an Anthropic `message_start` event."""
+    if not isinstance(obj, dict):
+        return None
+    message = obj.get("message")
+    for source in (obj, message if isinstance(message, dict) else {}):
+        model = source.get("model")
+        if isinstance(model, str) and model:
+            return model
+    return None
+
+
 class UsageTap:
-    """Reads usage out of an SSE stream without altering a single byte of it."""
+    """Reads usage (and the model) out of an SSE stream as it is relayed, line
+    by line, without buffering, delaying or altering a single byte of it.
+    Anthropic sends input / cache usage in `message_start` and the final
+    output count in `message_delta`; later values update earlier ones."""
 
     _MAX_LINE = 1 << 20
 
     def __init__(self) -> None:
         self.usage: dict[str, int] = {}
+        self.model: str | None = None
         self._buf = b""
 
     def feed(self, chunk: bytes) -> None:
@@ -204,12 +241,15 @@ class UsageTap:
 
     def _line(self, line: bytes) -> None:
         line = line.strip()
-        if not line.startswith(b"data:") or b"usage" not in line:
+        if not line.startswith(b"data:") or (b"usage" not in line and b"message_start" not in line):
             return
         try:
-            self.usage.update(extract_usage(json.loads(line[5:])))
+            event = json.loads(line[5:])
         except ValueError:
-            pass
+            return
+        self.usage.update(extract_usage(event))
+        if self.model is None:
+            self.model = extract_model(event)
 
 
 def format_log_line(
@@ -218,6 +258,7 @@ def format_log_line(
     status: int | str,
     stream: bool,
     usage: dict[str, int] | None = None,
+    cost_usd: float | None = None,
 ) -> str:
     saved = result["before_tokens"] - result["after_tokens"]
     extras = ""
@@ -238,6 +279,8 @@ def format_log_line(
     if usage:
         shown = " ".join(f"{k}={usage[k]:,}" for k in ("in", "out", "cache_read", "cache_write") if k in usage)
         extras += f"usage {shown}  "
+    if cost_usd is not None:
+        extras += f"cost ${cost_usd:.4f}  "
     # prefix-only: the system prefix is intact but already-sent history was rewritten.
     safe = "yes" if result["cache_safe"] else "prefix-only" if result.get("prefix_preserved") else "no"
     return (
@@ -272,13 +315,21 @@ def create_app(
     client: httpx.AsyncClient | None = None,
     log: Callable[[str], None] | None = None,
     prefix_tracker: PrefixTracker | None | bool = True,
+    chat_prefix_tracking: bool = True,
+    stats: ProxyStats | None | bool = True,
 ) -> Starlette:
     """`prefix_tracker`: True (default) for a fresh in-memory `PrefixTracker`,
-    a tracker instance to share one, or False / None for stateless pruning."""
+    a tracker instance to share one, or False / None for stateless pruning.
+    `chat_prefix_tracking`: also use it for /v1/chat/completions (tail-only;
+    False restores v0.3's stateless chat pruning). `stats`: True for a fresh
+    `ProxyStats`, an instance to share one, False / None to keep none."""
     base = target.rstrip("/") if target else None
     if prefix_tracker is True:
         prefix_tracker = PrefixTracker()
     tracker = prefix_tracker if isinstance(prefix_tracker, PrefixTracker) else None
+    if stats is True:
+        stats = ProxyStats(offload=offload)
+    telemetry = stats if isinstance(stats, ProxyStats) else None
     anthropic_base = _anthropic_base(upstream)
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
     emit = log or (lambda line: print(line, file=sys.stderr, flush=True))
@@ -293,6 +344,37 @@ def create_app(
             return _error("body must be a JSON object", 400, anthropic)
         return body, raw
 
+    def done(
+        sent: dict[str, Any],
+        result: dict[str, Any],
+        prune_ms: float,
+        status: int | str,
+        stream: bool,
+        usage: dict[str, int],
+        model: str | None,
+        anthropic: bool,
+    ) -> None:
+        """One request finished (or failed): log it and account it. Never raises."""
+        cost_usd = None
+        extra: list[str] = []
+        try:
+            model = model or (sent.get("model") if isinstance(sent.get("model"), str) else None)
+            priced = price_for(model) if anthropic and usage else None
+            if priced is not None:
+                cost_usd = usd_cost(usage_from_tap(usage), priced[1])["total"]
+            if telemetry is not None:
+                messages = sent.get("messages")
+                key = None
+                if isinstance(messages, list) and messages:
+                    key = conversation_key(sent) if anthropic else chat_conversation_key(messages)
+                extra = telemetry.record(body=sent, result=result, status=status, usage=usage or None,
+                                         model=model, anthropic=anthropic, conversation=key)
+        except Exception:  # noqa: BLE001 - accounting must never break a request
+            extra = []
+        emit(format_log_line(result, prune_ms, status, stream, usage, cost_usd))
+        for line in extra:
+            emit(line)
+
     async def forward(
         url: str,
         payload: bytes,
@@ -301,6 +383,7 @@ def create_app(
         result: dict[str, Any],
         prune_ms: float,
         anthropic: bool,
+        sent: dict[str, Any],
     ) -> Response:
         headers.setdefault("content-type", "application/json")
         try:
@@ -312,15 +395,17 @@ def create_app(
             else:
                 resp = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
-            emit(format_log_line(result, prune_ms, f"upstream error ({type(exc).__name__})", stream))
+            done(sent, result, prune_ms, f"upstream error ({type(exc).__name__})", stream, {}, None, anthropic)
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
 
         if not stream:
             usage: dict[str, int] = {}
+            model = None
             if resp.status_code < 400:
                 with contextlib.suppress(ValueError):
-                    usage = extract_usage(resp.json())
-            emit(format_log_line(result, prune_ms, resp.status_code, False, usage))
+                    data = resp.json()
+                    usage, model = extract_usage(data), extract_model(data)
+            done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic)
             return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
 
         tap = UsageTap()
@@ -328,24 +413,24 @@ def create_app(
         def finished() -> None:
             # Runs on normal end, client disconnect and errors alike.
             tap.finish()
-            emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
+            done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic)
 
         return StreamingResponse(
-            _relay_raw(resp, tap.feed, finished),  # relayed exactly as received
+            _relay_raw(resp, tap.feed, finished),  # relayed exactly as received, chunk by chunk
             status_code=resp.status_code,
             headers=_response_headers(resp, raw=True),
             # Also covers a response whose body iterator never started.
             background=BackgroundTask(resp.aclose),
         )
 
-    def prune(body: dict[str, Any], raw: bytes, anthropic: bool) -> tuple[bytes, dict[str, Any], float]:
-        """(bytes to forward, telemetry, prune ms). A body Vexel did not change
-        is forwarded as the client's exact bytes. Fails open: a body Vexel
-        cannot parse is forwarded untouched rather than rejected."""
+    def prune(body: dict[str, Any], raw: bytes, anthropic: bool) -> tuple[bytes, dict[str, Any], float, dict[str, Any]]:
+        """(bytes to forward, telemetry, prune ms, body forwarded). A body Vexel
+        did not change is forwarded as the client's exact bytes. Fails open: a
+        body Vexel cannot parse is forwarded untouched rather than rejected."""
         pruned, result, prune_ms = _prune(body, anthropic)
         if pruned is body or pruned == body:
-            return raw, result, prune_ms
-        return _encode_json(pruned), result, prune_ms
+            return raw, result, prune_ms, body
+        return _encode_json(pruned), result, prune_ms, pruned
 
     def _prune(body: dict[str, Any], anthropic: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
         messages = body.get("messages")
@@ -360,6 +445,9 @@ def create_app(
                 else:
                     result = prune_anthropic(body, **options)
                 pruned = result["body"]
+            elif tracker is not None and chat_prefix_tracking:
+                result = tracker.prune_chat(messages, offload=offload)
+                pruned = {**body, "messages": result["messages"]}
             else:
                 result = prune_messages(
                     messages, epoch_token_threshold=epoch_threshold, recency_tail=RECENCY_TAIL, offload=offload
@@ -376,20 +464,20 @@ def create_app(
         if isinstance(parsed, JSONResponse):
             return parsed
         body, raw = parsed
-        payload, result, prune_ms = prune(body, raw, False)
+        payload, result, prune_ms, sent = prune(body, raw, False)
         url = _with_query(f"{base}/chat/completions", request)
         stream = bool(body.get("stream"))
-        return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False)
+        return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False, sent)
 
     async def anthropic_messages(request: Request) -> Response:
         parsed = await read_body(request, True)
         if isinstance(parsed, JSONResponse):
             return parsed
         body, raw = parsed
-        payload, result, prune_ms = prune(body, raw, True)
+        payload, result, prune_ms, sent = prune(body, raw, True)
         url = _with_query(f"{anthropic_base}/v1/messages", request)
         stream = bool(body.get("stream"))
-        return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True)
+        return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True, sent)
 
     async def passthrough(request: Request) -> Response:
         """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens, OpenAI
@@ -419,20 +507,69 @@ def create_app(
             background=BackgroundTask(resp.aclose),
         )
 
+    async def health(_request: Request) -> Response:
+        return JSONResponse({"ok": True, "service": "vexel-proxy", "version": __version__})
+
+    async def vexel_stats(request: Request) -> Response:
+        if telemetry is None:
+            return JSONResponse({"error": "stats are disabled"}, status_code=404)
+        session = request.query_params.get("session") or None
+        data = telemetry.snapshot(session)
+        data["version"] = __version__
+        return JSONResponse(data)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         yield
         if client is None:  # only close the client we created
             await http.aclose()
 
-    return Starlette(
+    app = Starlette(
         routes=[
+            Route("/health", health, methods=["GET"]),
+            Route("/vexel/stats", vexel_stats, methods=["GET"]),
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/messages", anthropic_messages, methods=["POST"]),
             Route("/v1/{path:path}", passthrough, methods=["GET", "POST", "DELETE"]),
         ],
         lifespan=lifespan,
     )
+    app.state.vexel_stats = telemetry
+    return app
+
+
+def build_proxy(
+    target: str | None,
+    epoch_threshold: int = DEFAULT_EPOCH_THRESHOLD,
+    upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
+    offload_dir: str | None = None,
+    prefix_cache: int = DEFAULT_MAX_CONVERSATIONS,
+    prefix_ttl: float = DEFAULT_TTL_SECONDS,
+    state_dir: str | None = None,
+    *,
+    chat_prefix_tracking: bool = True,
+    log: Callable[[str], None] | None = None,
+) -> tuple[Starlette, ProxyStats, dict[str, Any]]:
+    """The app `vexel proxy` / `vexel claude` serve, its live stats, and a
+    description of its configuration (for the start-up banner)."""
+    from vexel_cli.offload import Offloader
+
+    offload = Offloader(offload_dir, warn=log) if offload_dir else None
+    tracker = (
+        PrefixTracker(max_conversations=prefix_cache, ttl_seconds=prefix_ttl, state_dir=state_dir or None, warn=log)
+        if prefix_cache > 0
+        else None
+    )
+    if tracker is not None:
+        tracker.sweep()
+    stats = ProxyStats(offload=offload)
+    app = create_app(
+        target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload,
+        prefix_tracker=tracker if tracker is not None else False, chat_prefix_tracking=chat_prefix_tracking,
+        stats=stats, log=log,
+    )
+    info = {"offload": offload, "tracker": tracker, "prefix_cache": prefix_cache, "prefix_ttl": prefix_ttl}
+    return app, stats, info
 
 
 def serve(
@@ -445,14 +582,22 @@ def serve(
     prefix_cache: int = DEFAULT_MAX_CONVERSATIONS,
     prefix_ttl: float = DEFAULT_TTL_SECONDS,
     state_dir: str | None = None,
+    *,
+    chat_prefix_tracking: bool = True,
+    stats_path: str | None = None,
 ) -> None:
     """`offload_dir` / `state_dir`: None or "" disables offloading / saving
-    prefix state to disk."""
+    prefix state to disk. On shutdown the session's totals are folded into
+    the stats store (`stats_path`, default ~/.vexel/stats.json)."""
     import uvicorn
 
-    from vexel_cli.offload import Offloader, outside
+    from vexel_cli.offload import outside
 
-    offload = Offloader(offload_dir) if offload_dir else None
+    app, stats, info = build_proxy(
+        target, epoch_threshold, upstream, offload_dir, prefix_cache, prefix_ttl, state_dir,
+        chat_prefix_tracking=chat_prefix_tracking,
+    )
+    offload, tracker = info["offload"], info["tracker"]
     if offload is not None and outside(offload.directory, Path.cwd()):
         print(
             f"vexel: warning: offload dir {offload.directory} is outside the working directory {Path.cwd()}; "
@@ -460,13 +605,6 @@ def serve(
             file=sys.stderr,
             flush=True,
         )
-    tracker = (
-        PrefixTracker(max_conversations=prefix_cache, ttl_seconds=prefix_ttl, state_dir=state_dir or None)
-        if prefix_cache > 0
-        else None
-    )
-    if tracker is not None:
-        tracker.sweep()
     routes = []
     if target:
         routes.append(f"chat/completions -> {target.rstrip('/')}")
@@ -478,17 +616,25 @@ def serve(
     print(
         f"vexel proxy  http://{host}:{port}/v1  ({'; '.join(routes)})  "
         f"epoch_threshold={epoch_threshold}  {tracking}  "
-        + (f"offload_dir={offload.directory}" if offload else "offload=off"),
+        + (f"offload_dir={offload.directory}" if offload else "offload=off")
+        + f"  stats=http://{host}:{port}/vexel/stats",
         file=sys.stderr,
         flush=True,
     )
-    uvicorn.run(
-        create_app(
-            target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload,
-            prefix_tracker=tracker if tracker is not None else False,
-        ),
-        host=host,
-        port=port,
-        access_log=False,  # one Vexel line per request instead
-        log_level="warning",
-    )
+    try:
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            access_log=False,  # one Vexel line per request instead
+            log_level="warning",
+        )
+    finally:
+        if stats.persist(stats_path):
+            snap = stats.snapshot()
+            print(
+                f"vexel: session saved to stats ({snap['requests']} requests, "
+                f"${snap['cost_usd']['total']:.2f} API-equivalent); see `vexel stats`",
+                file=sys.stderr,
+                flush=True,
+            )

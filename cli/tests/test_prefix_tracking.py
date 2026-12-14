@@ -237,8 +237,14 @@ def test_no_matched_prefix_is_ever_mutated_across_a_long_session(tmp_path):
                 for raw_block, sent_block in zip(raw_msg["content"], sent_msg["content"]):
                     if raw_block.get("type") in ("tool_use", "thinking", "image", "text"):
                         assert sent_block == raw_block
-                    if raw_block.get("is_error"):
-                        assert sent_block == raw_block  # error results untouched
+                    if raw_block.get("is_error") and sent_block != raw_block:
+                        # v0.4: an error result is rewritten only behind a verified offload
+                        # pointer, and keeps every distinct line of the original.
+                        assert sent_block["is_error"] is True
+                        pointers = find_pointers(sent_block["content"])
+                        assert len(pointers) == 1 and read_pointer(pointers[0]) == raw_block["content"]
+                        for line in set(raw_block["content"].splitlines()):
+                            assert line in sent_block["content"]
                     assert sent_block.get("cache_control") == raw_block.get("cache_control")
             previous = sent
 
