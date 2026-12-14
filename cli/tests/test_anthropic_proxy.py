@@ -174,14 +174,14 @@ def test_chat_completions_without_target_is_a_clear_404(proxy):
 # ---- cache_control awareness --------------------------------------------
 
 
-def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned():
+def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned(tmp_path):
     # Stateless prune_anthropic (prefix tracking off): freeze up to the breakpoint.
     upstream, lines = Upstream(), []
-    body = _history(12, breakpoint_after=4)  # tail longer than the recency window
+    body = _history(12, breakpoint_after=4, reps=80)  # tail longer than the recency window
     original = copy.deepcopy(body)
     bp_msg = 2 * 4 + 2  # the user turn that carries cache_control
 
-    with _client(upstream, lines, prefix_tracker=False) as tc:
+    with _client(upstream, lines, prefix_tracker=False, offload=Offloader(tmp_path / "off")) as tc:
         assert tc.post("/v1/messages", json=body, headers=HEADERS).status_code == 200
     sent = upstream.sent
 
@@ -191,7 +191,7 @@ def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned():
     assert frozen == original["messages"][: bp_msg + 1]
     assert json.dumps(frozen, sort_keys=True) == json.dumps(original["messages"][: bp_msg + 1], sort_keys=True)
     assert frozen[-1]["content"][0]["cache_control"] == EPHEMERAL
-    # After it, history was genuinely compressed / stubbed.
+    # After it, older tool results became offload pointers.
     tail_before = json.dumps(original["messages"][bp_msg + 1:])
     tail_after = json.dumps(sent["messages"][bp_msg + 1:])
     assert len(tail_after) < len(tail_before)
@@ -210,18 +210,19 @@ def test_no_pruning_at_all_when_the_breakpoint_is_on_the_last_message():
     assert result["cache_safe"] is True and result["cache_breakpoint"] == [len(body["messages"]) - 1, 0]
 
 
-def test_without_any_breakpoint_history_is_pruned_and_not_flagged_frozen():
-    body = _history(8)
-    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4)
+def test_without_any_breakpoint_history_is_pruned_and_not_flagged_frozen(tmp_path):
+    body = _history(8, reps=80)
+    assert prune_anthropic(body, epoch_token_threshold=100, recency_tail=4)["messages"] == body["messages"]
+    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4, offload=Offloader(tmp_path / "o"))
     assert result["cache_breakpoint"] is None and result["prefix_items"] == 0
     assert result["after_tokens"] < result["before_tokens"]
     assert len(result["messages"]) == len(body["messages"])
 
 
-def test_breakpoints_on_tools_and_system_freeze_no_messages():
-    body = _history(8)  # cache_control only on system + tools
+def test_breakpoints_on_tools_and_system_freeze_no_messages(tmp_path):
+    body = _history(8, reps=80)  # cache_control only on system + tools
     assert cache_breakpoint(body) is None
-    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4)
+    result = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4, offload=Offloader(tmp_path / "o"))
     assert result["after_tokens"] < result["before_tokens"]
     assert result["body"]["system"] == body["system"] and result["body"]["tools"] == body["tools"]
 

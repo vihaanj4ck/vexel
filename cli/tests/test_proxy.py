@@ -32,7 +32,8 @@ def _body(stream: bool) -> dict:
     for n in range(6):
         messages.append({"role": "assistant", "content": None, "tool_calls": [
             {"id": f"call_{n}", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]})
-        messages.append({"role": "tool", "tool_call_id": f"call_{n}", "content": _listing(n)})
+        # Listings repeat exactly (n % 3): repeats are stubbed, nothing else is rewritten.
+        messages.append({"role": "tool", "tool_call_id": f"call_{n}", "content": _listing(n % 3)})
     return {"model": "gpt-test", "stream": stream, "messages": messages}
 
 
@@ -139,6 +140,88 @@ def test_other_v1_routes_pass_through(proxy):
     assert resp.status_code == 200 and resp.json()["data"][0]["id"] == "gpt-test"
     assert str(upstream.requests[0].url) == f"{UPSTREAM}/models"
     assert lines == []
+
+
+RESPONSES_CHUNKS = [b'event: response.created\ndata: {"type":"response.created"}\n\n',
+                    b'event: response.output_text.delta\ndata: {"delta":"Hel"}\n\n']
+
+
+def test_unpruned_routes_stream_chunk_by_chunk_without_buffering():
+    """OpenAI /v1/responses (Codex CLI) is relayed, not pruned, and must reach
+    the client as it arrives. The upstream below sends its second event only
+    after the client has received the first: a buffering proxy would wait for
+    the whole body and time out."""
+    import asyncio
+
+    async def scenario() -> tuple[list[dict], list[httpx.Request], list[bool]]:
+        delivered = asyncio.Event()
+        closed: list[bool] = []
+        seen: list[httpx.Request] = []
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield RESPONSES_CHUNKS[0]
+                await asyncio.wait_for(delivered.wait(), timeout=5)  # times out if the proxy buffers
+                yield RESPONSES_CHUNKS[1]
+
+            async def aclose(self) -> None:
+                closed.append(True)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+        app = create_app(UPSTREAM, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                         log=lambda _l: None)
+        requested = False
+
+        async def receive() -> dict:
+            nonlocal requested
+            if not requested:
+                requested = True
+                return {"type": "http.request", "body": b'{"model":"m","stream":true,"input":"hi"}',
+                        "more_body": False}
+            await asyncio.Event().wait()  # the client never disconnects
+            return {"type": "http.disconnect"}
+
+        messages: list[dict] = []
+
+        async def send(message: dict) -> None:
+            messages.append(message)
+            if message["type"] == "http.response.body" and message.get("body") == RESPONSES_CHUNKS[0]:
+                delivered.set()
+
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                 "scheme": "http", "path": "/v1/responses", "raw_path": b"/v1/responses",
+                 "query_string": b"stream=true", "root_path": "", "server": ("127.0.0.1", 4000),
+                 "client": ("127.0.0.1", 50000),
+                 "headers": [(b"content-type", b"application/json"),
+                             (b"authorization", f"Bearer {API_KEY}".encode())]}
+        await app(scope, receive, send)
+        return messages, seen, closed
+
+    messages, seen, closed = asyncio.run(scenario())
+    assert messages[0]["type"] == "http.response.start" and messages[0]["status"] == 200
+    bodies = [m["body"] for m in messages if m["type"] == "http.response.body" and m.get("body")]
+    assert bodies == RESPONSES_CHUNKS  # one ASGI message per upstream chunk, in order
+    assert str(seen[0].url) == f"{UPSTREAM}/responses?stream=true"
+    assert seen[0].headers["authorization"] == f"Bearer {API_KEY}"
+    assert closed
+
+
+def test_unpruned_route_failing_mid_stream_is_not_turned_into_a_502():
+    """A buffering relay would read the whole body first and answer 502 when
+    the upstream dies; the streaming relay has already sent 200 + events."""
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield RESPONSES_CHUNKS[0]
+            raise httpx.ReadError("upstream reset")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())))
+    with TestClient(create_app(UPSTREAM, client=client, log=lambda _l: None)) as tc:
+        with pytest.raises(httpx.ReadError):
+            tc.post("/v1/responses", json={"model": "m", "stream": True, "input": "hi"}, headers=HEADERS)
 
 
 def test_cli_proxy_defaults(monkeypatch):

@@ -23,7 +23,7 @@ def test_default_env_file_is_repository_root(monkeypatch):
     assert load_local_env() is False
     assert seen["override"] is False
     assert seen["path"].name == ".env"
-    assert (seen["path"].parent / "rxconfig.py").is_file()
+    assert (seen["path"].parent / ".env.example").is_file()
     monkeypatch.undo()
     assert load_local_env(seen["path"].parent / "missing.env") is False
 

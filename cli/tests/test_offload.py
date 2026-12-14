@@ -169,14 +169,48 @@ def test_cli_prune_anthropic_body_honours_cache_control(tmp_path, monkeypatch, c
 
 
 def test_proxy_cli_flags(monkeypatch):
+    from vexel_cli.offload import PROJECT_OFFLOAD_DIR
+
     captured: dict = {}
     monkeypatch.setattr(cli_mod, "cmd_proxy", lambda args: captured.update(vars(args)))
     cli_mod.main(["proxy"])  # --target is optional now (Anthropic-only use)
     assert captured["target"] is None and captured["upstream"] == "https://api.anthropic.com"
-    assert captured["offload_dir"] is None
+    # v0.3.2: the proxy offloads by default, inside the project.
+    assert Path(captured["offload_dir"]) == PROJECT_OFFLOAD_DIR and captured["no_offload"] is False
+    cli_mod.main(["proxy", "--no-offload"])
+    assert captured["no_offload"] is True
     monkeypatch.setenv("VEXEL_OFFLOAD_DIR", "/tmp/vx")
+    cli_mod.main(["proxy"])
+    assert captured["offload_dir"] == "/tmp/vx"
     cli_mod.main(["proxy", "--upstream", "https://gw.test", "--offload-dir", "/x"])
     assert captured["upstream"] == "https://gw.test" and captured["offload_dir"] == "/x"
+
+
+def test_cmd_proxy_resolves_offload_and_state_dirs(monkeypatch, tmp_path):
+    import vexel_cli.proxy as proxy_mod
+
+    calls: list[dict] = []
+    monkeypatch.setattr(proxy_mod, "serve", lambda *a, **k: calls.append(k))
+    monkeypatch.delenv("VEXEL_STATE_DIR", raising=False)
+    cli_mod.main(["proxy"])
+    cli_mod.main(["proxy", "--no-offload", "--prefix-state-dir", ""])
+    cli_mod.main(["proxy", "--offload-dir", ""])
+    assert Path(calls[0]["offload_dir"]) == Path(".vexel") / "offload"
+    assert Path(calls[0]["state_dir"]) == Path.home() / ".vexel" / "sessions"
+    assert calls[1]["offload_dir"] is None and calls[1]["state_dir"] is None
+    assert calls[2]["offload_dir"] is None
+
+
+def test_default_project_offload_dir_resolves_inside_the_working_directory(monkeypatch, tmp_path):
+    from vexel_cli.offload import PROJECT_OFFLOAD_DIR, outside
+
+    monkeypatch.chdir(tmp_path)
+    off = Offloader(PROJECT_OFFLOAD_DIR)
+    assert off.directory == (tmp_path / ".vexel" / "offload").resolve()
+    assert not outside(off.directory, tmp_path) and outside(tmp_path.parent / "elsewhere", tmp_path)
+    pointer = off.offload(_listing(1), 300)
+    assert str(tmp_path.resolve()) in pointer and read_pointer(pointer) == _listing(1)
+    assert (tmp_path / ".vexel" / "offload" / ".gitignore").read_text(encoding="utf-8") == "*\n"
 
 
 # ---- CLI polish -----------------------------------------------------------

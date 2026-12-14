@@ -93,20 +93,23 @@ class TestPruneMessages:
         assert all(d["action"] == "KEEP" for d in result["decisions"])
 
     def test_drops_exact_duplicate_tool(self):
-        msgs = [
-            {"role": "tool", "content": "output line A"},
-            {"role": "tool", "content": "output line A"},
-        ]
+        line = "output line A " * 20  # >= dedup_min_tokens (40)
+        msgs = [{"role": "tool", "content": line}, {"role": "tool", "content": line}]
         result = prune_messages(msgs)
         assert len(result["messages"]) == 1
         assert result["decisions"][1]["action"] == "DROP"
 
-    def test_compresses_long_tool(self):
+    def test_tiny_duplicates_are_kept_below_dedup_min_tokens(self):
+        msgs = [{"role": "tool", "content": "OK"}, {"role": "tool", "content": "OK"}]
+        assert [d["action"] for d in prune_messages(msgs)["decisions"]] == ["KEEP", "KEEP"]
+        assert prune_messages(msgs, dedup_min_tokens=0)["decisions"][1]["action"] == "DROP"
+
+    def test_long_tool_output_is_never_truncated_without_offload(self):
         long = "Some long first sentence. " + "verbose filler. " * 100
-        msgs = [{"role": "tool", "content": long}]
-        result = prune_messages(msgs)
-        assert result["decisions"][0]["action"] == "COMPRESS"
-        assert result["after_tokens"] < result["before_tokens"]
+        msgs = [{"role": "tool", "content": long}, *({"role": "tool", "content": f"t{i}"} for i in range(5))]
+        result = prune_messages(msgs, recency_tail=0)
+        assert result["decisions"][0]["action"] == "KEEP"
+        assert result["messages"][0]["content"] == long
 
     def test_keeps_error_in_tool(self):
         msgs = [{"role": "tool", "content": "Traceback: something failed badly", "kind": "error"}]
@@ -203,7 +206,8 @@ class TestCLIEntryPoint:
             main(["install", "--target", "all", "--global"])
         assert "Cursor" in out.getvalue() and "Claude Code" in out.getvalue()
         assert "vexel proxy" in out.getvalue()
-        assert (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()
+        assert not (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()  # no always-on rule
+        assert (tmp_path / ".cursor" / "skills" / "vexel" / "SKILL.md").exists()
         assert (tmp_path / ".claude" / "skills" / "vexel" / "SKILL.md").exists()
         # No unverifiable hooks are installed.
         assert not (tmp_path / ".cursor" / "hooks.json").exists()
@@ -217,7 +221,7 @@ class TestCLIEntryPoint:
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             main(["install", "--global", "--target", "cursor"])
         assert "Cursor" in out.getvalue()
-        assert (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()
+        assert not (tmp_path / ".cursor" / "rules" / "vexel.mdc").exists()
         assert (tmp_path / ".cursor" / "skills" / "vexel" / "SKILL.md").exists()
         assert not (tmp_path / ".cursor" / "hooks.json").exists()
 
@@ -240,9 +244,58 @@ class TestCLIEntryPoint:
         rule_path = tmp_path / ".cursor" / "rules" / "vexel.mdc"
         rule_path.parent.mkdir(parents=True)
         rule_path.write_text("USER CONTENT", encoding="utf-8")
-        with mock.patch("sys.stdout", new_callable=io.StringIO):
-            main(["install", "--global", "--target", "cursor"])
+        skill_path = tmp_path / ".claude" / "skills" / "vexel" / "SKILL.md"
+        skill_path.parent.mkdir(parents=True)
+        skill_path.write_text("MY OWN SKILL", encoding="utf-8")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            main(["install", "--global", "--target", "all"])
         assert rule_path.read_text(encoding="utf-8") == "USER CONTENT"
+        assert skill_path.read_text(encoding="utf-8") == "MY OWN SKILL"
+        assert "--force to replace" in out.getvalue()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            main(["install", "--global", "--target", "claude", "--force"])
+        assert "name: vexel" in skill_path.read_text(encoding="utf-8")
+
+    def test_install_refreshes_its_own_stale_files(self, tmp_path, monkeypatch):
+        from vexel_cli import templates
+        from vexel_cli.cli import main
+        import io
+
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        claude = tmp_path / ".claude" / "skills" / "vexel" / "SKILL.md"
+        cursor = tmp_path / ".cursor" / "skills" / "vexel" / "SKILL.md"
+        rule = tmp_path / ".cursor" / "rules" / "vexel.mdc"
+        for path, old in ((claude, templates.LEGACY_CLAUDE_SKILLS[0]), (cursor, templates.LEGACY_CURSOR_SKILLS[0]),
+                          (rule, templates.LEGACY_CURSOR_RULES[0])):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(old.replace("\n", "\r\n").encode("utf-8"))  # Windows line endings too
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            main(["install", "--global", "--target", "all"])
+        assert claude.read_text(encoding="utf-8") == templates.CLAUDE_SKILL
+        assert cursor.read_text(encoding="utf-8") == templates.CURSOR_SKILL
+        assert not rule.exists() and "always-on rule" in out.getvalue()
+        assert out.getvalue().count("updated") == 2
+
+        # A file this version wrote (it carries the marker) is refreshed by the next version.
+        claude.write_text(templates.CLAUDE_SKILL.replace("Commands", "Old commands"), encoding="utf-8")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            main(["install", "--global", "--target", "claude"])
+        assert claude.read_text(encoding="utf-8") == templates.CLAUDE_SKILL
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            main(["install", "--global", "--target", "claude"])
+        assert "up to date" in out.getvalue()
+
+    def test_skill_templates_are_current(self):
+        from vexel_cli import templates
+
+        for skill in (templates.CLAUDE_SKILL, templates.CURSOR_SKILL):
+            assert skill.startswith("---\nname: vexel\ndescription: ")
+            description = skill.split("description: ", 1)[1].split("\n", 1)[0]
+            assert "noisy" in description and "Not for" in description
+            assert "hook-post-tool" not in skill
+            assert templates.GENERATED_MARKER in skill
+        assert not hasattr(templates, "CURSOR_RULE")
+        assert "127.0.0.1" not in templates.CURSOR_SKILL  # Cursor's backend cannot reach a local proxy
 
     def test_install_removes_legacy_hooks_and_keeps_user_hooks(self, tmp_path, monkeypatch):
         from vexel_cli.cli import main

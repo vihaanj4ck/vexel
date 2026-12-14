@@ -1,9 +1,11 @@
-"""Opt-in reversible local offloading (CLI only).
+"""Reversible local offloading (CLI only).
 
-When enabled (`--offload-dir` / `VEXEL_OFFLOAD_DIR`), a large block that Vexel
-prunes is first written verbatim to `<dir>/<sha256[:12]>.txt` and the pruned
-block becomes a one-line pointer, so a coding agent can read the original back
-instead of re-running the command.
+When enabled, a large block that Vexel prunes is first written verbatim to
+`<dir>/<sha256[:12]>.txt` and the pruned block becomes a one-line pointer, so a
+coding agent can read the original back instead of re-running the command.
+`vexel proxy` enables it by default in `<cwd>/.vexel/offload` (inside the
+project, so an agent can read pointers without an out-of-workspace prompt);
+`vexel prune` / `wrap` enable it with `--offload-dir` / `VEXEL_OFFLOAD_DIR`.
 
 Files are content-addressed (identical text -> identical path, written once),
 so pointers are deterministic across turns and never break provider caches.
@@ -27,6 +29,8 @@ from pathlib import Path
 from typing import Callable
 
 OFFLOAD_MIN_TOKENS = 200
+# `vexel proxy`'s default offload directory, relative to the working directory.
+PROJECT_OFFLOAD_DIR = Path(".vexel") / "offload"
 
 _POINTER = re.compile(r"^\[Vexel offloaded (\d+) tokens -> (.+)\]$")
 
@@ -86,7 +90,7 @@ class Offloader:
         try:
             self._prepare()
             self._write(path, data)
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure: keep the block untrimmed
             if not self.failed:
                 self._warn(
                     f"vexel: cannot write offload files to {self.directory} ({type(exc).__name__}); "
@@ -97,6 +101,26 @@ class Offloader:
         self.count += 1
         self.tokens += tokens
         return f"[Vexel offloaded {tokens} tokens -> {path}]"
+
+    def fingerprint(self) -> str:
+        """What determines the pointers this offloader writes."""
+        return f"{self.directory}|min={self.min_tokens}"
+
+
+def offload_fingerprint(offload: Offloader | None) -> str:
+    """Offload configuration as recorded next to a tracked prefix ("off" when disabled)."""
+    fingerprint = getattr(offload, "fingerprint", None)
+    return fingerprint() if callable(fingerprint) else "off" if offload is None else type(offload).__name__
+
+
+def outside(directory: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
+    """True if `directory` resolves outside `root` (where an agent reading a
+    pointer would hit an out-of-workspace permission prompt)."""
+    try:
+        Path(directory).expanduser().resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        return True
+    return False
 
 
 def find_pointers(text: str) -> list[str]:

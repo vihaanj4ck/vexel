@@ -40,17 +40,28 @@ dry-run  No model: notes are scripted and identical in every arm. Checks:
 Tokens use Vexel's approximate counter on every arm (live also reports the
 server's prompt_tokens when available). "Cache-weighted cost" bills each
 request as Anthropic would with a breakpoint on the newest message: the part
-identical to the previous request is a cache read (0.1x), the rest a cache
-write (1.25x). The JSON report goes to benchmarks/results/latest.json.
+identical to the previous request is a cache read, the rest a cache write.
+Multipliers are Anthropic's current ones for Claude Sonnet 5.5 and Opus 5.5:
+cache read 0.05x base input, cache write 1.25x (5-minute TTL, the default
+and the primary figure) or 2.0x (1-hour TTL, reported alongside). Dollar
+figures use base input / output prices per MTok (PRICING) and include the
+replies' output tokens, which are identical across arms in dry-run. The JSON
+report goes to benchmarks/results/latest.json.
+
+Failing commands (non-zero exit) carry `is_error: true` on their tool_result,
+as Claude Code sends them; Vexel never prunes such a block, so the figures do
+not count savings Claude Code traffic would not see. (OpenAI chat messages
+have no error flag, so the vexel-chat arm cannot honour it.)
 
 Those numbers measure the conversation tail, which is all Vexel touches. A
 real Claude Code request also carries a fixed system prompt + tool
 definitions (about FIXED_PREFIX_TOKENS = 15,000 tokens) that no arm can prune
 and that is cached after the first request. The "fixed-prefix projection"
 adds that prefix to every arm: P tokens per request, billed as one cache
-write (P x 1.25) on a task's first request and a cache read (P x 0.1) on each
-later one. It is computed, not measured; short sessions save much less net
-than the tail figures, and the gap closes as sessions grow.
+write (P x 1.25, or P x 2.0 at 1 hour) on a task's first request and a cache
+read (P x 0.05) on each later one. It is computed, not measured; short
+sessions save much less net than the tail figures, and the gap closes as
+sessions grow.
 
 Evidence facts are reported as "visible" (still in the final context the
 model reads) or "via pointer" (elided from the context, recoverable
@@ -84,12 +95,20 @@ from vexel_cli.offload import Offloader, find_pointers, read_pointer  # noqa: E4
 from vexel_cli.prefix_cache import PrefixTracker  # noqa: E402
 from vexel_cli.proxy import DEFAULT_EPOCH_THRESHOLD, RECENCY_TAIL  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # v2: 1-hour write tier, output tokens, per-model dollar figures
 DEFAULT_OUTPUT = ROOT / "results" / "latest.json"
 DEFAULT_OFFLOAD_DIR = Path(tempfile.gettempdir()) / "vexel-agent-bench" / "offload"
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_MODEL = "qwen2.5:7b"
-CACHE_READ, CACHE_WRITE = 0.10, 1.25  # Anthropic prompt-caching multipliers
+# Anthropic prompt-caching multipliers of base input price (Claude Sonnet 5.5 / Opus 5.5).
+CACHE_READ = 0.05
+CACHE_WRITE = 1.25  # 5-minute TTL (default): the primary figure
+CACHE_WRITE_1H = 2.00  # 1-hour TTL
+# Anthropic first-party list prices, USD per million tokens (checked 2026-12).
+PRICING = {
+    "claude-sonnet-5-5": {"label": "Sonnet 5.5", "input": 2.00, "output": 10.00},
+    "claude-opus-5-5": {"label": "Opus 5.5", "input": 4.00, "output": 20.00},
+}
 # Claude Code's system prompt + tool definitions: a fixed, cached prefix that
 # Vexel never prunes. Used only for the computed projection.
 FIXED_PREFIX_TOKENS = 15_000
@@ -258,8 +277,8 @@ def run_arm(task: Task, arm: Arm, reply: ReplyFn, *, final_only: bool = False) -
     with a fixed note instead of a model call."""
     raw: list[dict] = [{"role": "user", "content": [{"type": "text", "text": task.prompt}]}]
     stats: dict[str, Any] = {"requests": 0, "input_tokens": 0, "server_tokens": 0, "server_usage": True,
-                             "cost": 0.0, "prefix_rewrites": 0, "prune_ms": [], "offloaded_blocks": 0,
-                             "recoveries": 0}
+                             "cost": 0.0, "cost_1h": 0.0, "output_tokens": 0, "prefix_rewrites": 0,
+                             "prune_ms": [], "offloaded_blocks": 0, "recoveries": 0}
     previous: list[dict] = []
 
     def send(use_model: bool = True) -> str:
@@ -275,6 +294,7 @@ def run_arm(task: Task, arm: Arm, reply: ReplyFn, *, final_only: bool = False) -
             if previous and chat[: len(previous)] != previous:
                 stats["prefix_rewrites"] += 1
             stats["cost"] += cached * CACHE_READ + (sum(sizes) - cached) * CACHE_WRITE
+            stats["cost_1h"] += cached * CACHE_READ + (sum(sizes) - cached) * CACHE_WRITE_1H
             stats["requests"] += 1
             stats["input_tokens"] += sum(sizes)
             stats["offloaded_blocks"] += offloaded
@@ -282,6 +302,7 @@ def run_arm(task: Task, arm: Arm, reply: ReplyFn, *, final_only: bool = False) -
                 stats["prune_ms"].append(prune_ms)
             previous = chat
             text, usage = reply(chat) if use_model else (f"Step {stats['requests'] - 1}: reviewed.", {})
+            stats["output_tokens"] += core._approx_tokens(text or "")
             if isinstance(usage.get("prompt_tokens"), int):
                 stats["server_tokens"] += usage["prompt_tokens"]
             else:
@@ -307,8 +328,10 @@ def run_arm(task: Task, arm: Arm, reply: ReplyFn, *, final_only: bool = False) -
             tool_id = f"toolu_{i:02d}"
             raw.append({"role": "assistant", "content": head + [
                 {"type": "tool_use", "id": tool_id, "name": step.tool, "input": step.args}]})
-            raw.append({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": tool_id, "content": step.output}]})
+            result: dict[str, Any] = {"type": "tool_result", "tool_use_id": tool_id, "content": step.output}
+            if step.is_error:
+                result["is_error"] = True  # as Claude Code sends a failing command
+            raw.append({"role": "user", "content": [result]})
         note = send(use_model=not final_only)
 
     raw.append({"role": "assistant", "content": [{"type": "text", "text": note or "Okay."}]})
@@ -403,6 +426,9 @@ def run(tasks: list[Task], arms: tuple[str, ...], offload: Offloader | None, rep
                 "token_reduction_pct": _pct(base_tokens, tokens),
                 "cache_weighted_cost": round(r["cost"]),
                 "cost_reduction_pct": _pct(base["cost"], r["cost"]),
+                "cache_weighted_cost_1h": round(r["cost_1h"]),
+                "cost_reduction_pct_1h": _pct(base["cost_1h"], r["cost_1h"]),
+                "output_tokens": r["output_tokens"],
                 "prefix_rewrites": r["prefix_rewrites"],
                 "median_prune_latency_ms": round(statistics.median(r["prune_ms"]), 3) if r["prune_ms"] else 0.0,
                 "offloaded_blocks": r["offloaded_blocks"],
@@ -423,33 +449,49 @@ def run(tasks: list[Task], arms: tuple[str, ...], offload: Offloader | None, rep
     return rows
 
 
-def with_fixed_prefix(entry: dict, prefix: int = FIXED_PREFIX_TOKENS) -> tuple[int, float]:
+def with_fixed_prefix(entry: dict, prefix: int = FIXED_PREFIX_TOKENS, *, one_hour: bool = False) -> tuple[int, float]:
     """(input tokens, cache-weighted cost) of one task's arm once an unprunable,
     cached prefix of `prefix` tokens rides on every request: written once on
-    the first request, read from cache on each later one."""
+    the first request, read from cache on each later one. `one_hour`: the
+    1-hour cache-write tier (2.0x) instead of the 5-minute one (1.25x)."""
     n = entry["requests"]
     tokens = entry["input_tokens"] + prefix * n
-    cost = entry["cache_weighted_cost"] + (prefix * CACHE_WRITE + prefix * CACHE_READ * (n - 1) if n else 0)
+    write, key = (CACHE_WRITE_1H, "cache_weighted_cost_1h") if one_hour else (CACHE_WRITE, "cache_weighted_cost")
+    cost = entry[key] + (prefix * write + prefix * CACHE_READ * (n - 1) if n else 0)
     return tokens, cost
+
+
+def usd(cost_units: float, output_tokens: int, model: str) -> float:
+    """Dollars for cache-weighted input units (multiples of base input) plus output."""
+    price = PRICING[model]
+    return (cost_units * price["input"] + output_tokens * price["output"]) / 1_000_000
 
 
 def summarize(rows: list[dict], arms: tuple[str, ...], *, live: bool) -> dict[str, Any]:
     per_arm: dict[str, dict] = {}
     base_tokens = sum(r["arms"][BASELINE]["input_tokens"] for r in rows)
     base_cost = sum(r["arms"][BASELINE]["cache_weighted_cost"] for r in rows)
+    base_cost_1h = sum(r["arms"][BASELINE]["cache_weighted_cost_1h"] for r in rows)
     base_fixed = [with_fixed_prefix(r["arms"][BASELINE]) for r in rows]
     base_fixed_tokens = sum(t for t, _ in base_fixed)
     base_fixed_cost = sum(c for _, c in base_fixed)
+    base_fixed_cost_1h = sum(with_fixed_prefix(r["arms"][BASELINE], one_hour=True)[1] for r in rows)
+    base_output = sum(r["arms"][BASELINE]["output_tokens"] for r in rows)
     for name in arms:
         entries = [r["arms"][name] for r in rows]
         tokens = sum(e["input_tokens"] for e in entries)
         cost = sum(e["cache_weighted_cost"] for e in entries)
+        cost_1h = sum(e["cache_weighted_cost_1h"] for e in entries)
+        output = sum(e["output_tokens"] for e in entries)
         latencies = [e["median_prune_latency_ms"] for e in entries if name != BASELINE]
         summary: dict[str, Any] = {
             "input_tokens": tokens,
+            "output_tokens": output,
             "token_reduction_pct": _pct(base_tokens, tokens),
             "cache_weighted_cost": cost,
             "cost_reduction_pct": _pct(base_cost, cost),
+            "cache_weighted_cost_1h": cost_1h,
+            "cost_reduction_pct_1h": _pct(base_cost_1h, cost_1h),
             "prefix_rewrites": sum(e["prefix_rewrites"] for e in entries),
             "median_prune_latency_ms": round(statistics.median(latencies), 3) if latencies else 0.0,
             "offload_recovery_count": sum(e["offload_recoveries"] for e in entries),
@@ -462,13 +504,25 @@ def summarize(rows: list[dict], arms: tuple[str, ...], *, live: bool) -> dict[st
         fixed = [with_fixed_prefix(e) for e in entries]
         fixed_tokens = sum(t for t, _ in fixed)
         fixed_cost = sum(c for _, c in fixed)
+        fixed_cost_1h = sum(with_fixed_prefix(e, one_hour=True)[1] for e in entries)
         summary["fixed_prefix_projection"] = {
             "prefix_tokens": FIXED_PREFIX_TOKENS,
             "input_tokens": fixed_tokens,
             "token_reduction_pct": _pct(base_fixed_tokens, fixed_tokens),
             "cache_weighted_cost": round(fixed_cost),
             "cost_reduction_pct": _pct(base_fixed_cost, fixed_cost),
+            "cache_weighted_cost_1h": round(fixed_cost_1h),
+            "cost_reduction_pct_1h": _pct(base_fixed_cost_1h, fixed_cost_1h),
         }
+        # API-equivalent dollars for the whole suite, fixed prefix + output included.
+        summary["usd"] = {}
+        for model in PRICING:
+            five, hour = usd(fixed_cost, output, model), usd(fixed_cost_1h, output, model)
+            base5, base1 = usd(base_fixed_cost, base_output, model), usd(base_fixed_cost_1h, base_output, model)
+            summary["usd"][model] = {
+                "usd_5m": round(five, 4), "reduction_pct_5m": _pct(base5, five),
+                "usd_1h": round(hour, 4), "reduction_pct_1h": _pct(base1, hour),
+            }
         if live:
             summary["pass_rate"] = round(sum(e["pass"] for e in entries) / len(entries) * 100, 1)
         per_arm[name] = summary
@@ -508,13 +562,15 @@ def markdown(rows: list[dict], summary: dict, arms: tuple[str, ...], *, live: bo
                        f"{e['offload_recoveries']} |")
     out += ["", f"**All {summary['tasks']} tasks**", "",
             f"| Arm | {'Pass rate' if live else 'Evidence retained'} | Input tokens | Reduction | "
-            "Cache-weighted cost | Prefix rewrites | Median prune ms | Offload recoveries | Pointers verified |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+            "Cache-weighted cost (5-min writes) | (1-hour writes) | Prefix rewrites | Median prune ms | "
+            "Offload recoveries | Pointers verified |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for name in arms:
         s = summary["arms"][name]
         rate = f"{s['pass_rate']}%" if live else f"{s['evidence_retained']}/{summary['tasks']}"
         out.append(f"| {name} | {rate} | {s['input_tokens']:,} | {s['token_reduction_pct']}% | "
-                   f"{s['cache_weighted_cost']:,} ({_delta(s['cost_reduction_pct'])}) | {s['prefix_rewrites']} | "
+                   f"{s['cache_weighted_cost']:,} ({_delta(s['cost_reduction_pct'])}) | "
+                   f"{s['cache_weighted_cost_1h']:,} ({_delta(s['cost_reduction_pct_1h'])}) | {s['prefix_rewrites']} | "
                    f"{s['median_prune_latency_ms'] if name != BASELINE else '-'} | {s['offload_recovery_count']} | "
                    f"{s['pointers_verified']} |")
     out += ["", f"**Evidence and fixed-prefix projection** (computed: + {FIXED_PREFIX_TOKENS:,} unprunable, "
@@ -528,13 +584,28 @@ def markdown(rows: list[dict], summary: dict, arms: tuple[str, ...], *, live: bo
         out.append(f"| {name} | {s['evidence_visible']}/{s['evidence_facts']} | {s['evidence_via_pointer']} | "
                    f"{s['token_reduction_pct']}% | {_delta(s['cost_reduction_pct'])} | "
                    f"{f['token_reduction_pct']}% | {_delta(f['cost_reduction_pct'])} |")
+    labels = [(m, p["label"]) for m, p in PRICING.items()]
+    out += ["", "**API-equivalent dollars, all tasks** (computed: fixed prefix + output tokens included; "
+            + ", ".join(f"{p['label']} ${p['input']:g} / ${p['output']:g} per MTok in / out" for p in PRICING.values())
+            + ")", "",
+            "| Arm | " + " | ".join(f"{label} (5-min writes) | {label} (1-hour writes)" for _, label in labels) + " |",
+            "|---|" + "---:|" * (2 * len(labels))]
+    for name in arms:
+        cells = []
+        for model, _ in labels:
+            d = summary["arms"][name]["usd"][model]
+            cells += [f"${d['usd_5m']:.4f} ({_delta(d['reduction_pct_5m'])})",
+                      f"${d['usd_1h']:.4f} ({_delta(d['reduction_pct_1h'])})"]
+        out.append(f"| {name} | " + " | ".join(cells) + " |")
     out.append("")
+    pricing = (f"Cache multipliers (Sonnet 5.5 / Opus 5.5): reads x{CACHE_READ}, writes x{CACHE_WRITE} (5-minute TTL) "
+               f"or x{CACHE_WRITE_1H} (1-hour TTL).")
     if live:
         source = "server-reported prompt_tokens" if summary["token_source"] == "server" else "Vexel's approximate counter"
-        out.append(f"Input tokens: {source}. Cost: cache reads x{CACHE_READ}, writes x{CACHE_WRITE} (approximate counter).")
+        out.append(f"Input tokens: {source}. {pricing} Cost columns use the approximate counter.")
     else:
         checks = ", ".join(f"{k}={'ok' if v else 'FAIL'}" for k, v in summary["checks"].items())
-        out.append(f"Checks: {checks}. Cost: cache reads x{CACHE_READ}, writes x{CACHE_WRITE}.")
+        out.append(f"Checks: {checks}. {pricing}")
     return "\n".join(out)
 
 
@@ -611,6 +682,9 @@ def main(argv: list[str] | None = None) -> int:
             "offload": offload is not None,
             "cache_read_multiplier": CACHE_READ,
             "cache_write_multiplier": CACHE_WRITE,
+            "cache_write_multiplier_1h": CACHE_WRITE_1H,
+            "pricing_usd_per_mtok": PRICING,
+            "failing_commands_marked_is_error": True,
             "fixed_prefix_tokens": FIXED_PREFIX_TOKENS,
             **config,
         },

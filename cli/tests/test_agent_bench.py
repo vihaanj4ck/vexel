@@ -56,16 +56,41 @@ def test_dry_run_shows_tail_tracking_saves_where_stateless_cannot(dry_report):
     arms = report["summary"]["arms"]
     tracked, stateless = arms[bench.VEXEL_MESSAGES], arms[bench.STATELESS_MESSAGES]
     assert tracked["prefix_rewrites"] == 0  # never busts Anthropic's cache
-    assert tracked["token_reduction_pct"] > 20 and tracked["cost_reduction_pct"] > 20
+    # v0.3.2: failing commands carry is_error (never pruned), so savings are modest but real.
+    assert tracked["token_reduction_pct"] > 5 and tracked["cost_reduction_pct"] > 5
+    assert tracked["cost_reduction_pct_1h"] > 5
     assert stateless["token_reduction_pct"] == 0.0  # v0.2: the trailing breakpoint froze everything
     assert tracked["pointers_verified"].split("/")[0] == tracked["pointers_verified"].split("/")[1] != "0"
 
 
 def test_fixed_prefix_projection_charges_one_cache_write_then_reads():
-    entry = {"requests": 4, "input_tokens": 1000, "cache_weighted_cost": 500}
+    entry = {"requests": 4, "input_tokens": 1000, "cache_weighted_cost": 500, "cache_weighted_cost_1h": 700}
     tokens, cost = bench.with_fixed_prefix(entry, prefix=10_000)
     assert tokens == 1000 + 4 * 10_000
     assert cost == pytest.approx(500 + 10_000 * bench.CACHE_WRITE + 3 * 10_000 * bench.CACHE_READ)
+    _, cost_1h = bench.with_fixed_prefix(entry, prefix=10_000, one_hour=True)
+    assert cost_1h == pytest.approx(700 + 10_000 * bench.CACHE_WRITE_1H + 3 * 10_000 * bench.CACHE_READ)
+
+
+def test_cost_model_uses_current_anthropic_pricing():
+    assert (bench.CACHE_READ, bench.CACHE_WRITE, bench.CACHE_WRITE_1H) == (0.05, 1.25, 2.0)
+    assert bench.PRICING["claude-sonnet-5-5"] == {"label": "Sonnet 5.5", "input": 2.0, "output": 10.0}
+    assert bench.PRICING["claude-opus-5-5"] == {"label": "Opus 5.5", "input": 4.0, "output": 20.0}
+    # 1M cache-weighted input units + 100k output tokens on Sonnet 5.5: $2 + $1.
+    assert bench.usd(1_000_000, 100_000, "claude-sonnet-5-5") == pytest.approx(3.0)
+
+
+def test_failing_commands_are_sent_with_is_error(dry_report):
+    _, report = dry_report
+    assert report["config"]["failing_commands_marked_is_error"] is True
+    flagged = {t.name for t in TASKS if any(s.is_error for s in t.steps)}
+    assert {"traceback-keyerror", "pytest-noise", "regression-hunt", "build-log"} <= flagged
+    for task in TASKS:
+        for step in task.steps:
+            if step.tool in ("read_file", "ls", "grep"):
+                assert not step.is_error
+    for model, figures in report["summary"]["arms"][bench.BASELINE]["usd"].items():
+        assert model in bench.PRICING and figures["usd_1h"] > figures["usd_5m"] > 0
 
 
 def test_dry_run_reports_net_savings_with_the_fixed_prefix_and_evidence_split(dry_report):

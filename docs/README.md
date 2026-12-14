@@ -35,6 +35,6 @@ The connected Supabase project has the six Vexel tables (`profiles`, `sessions`,
 
 ## Legacy
 
-The root `requirements.txt`, `rxconfig.py`, `reflex.lock/` and the `vexel_app/` package (`vexel_app.py`, `components/`, `states/`) belong to an earlier Reflex prototype. They are not used by the FastAPI backend or the Next.js frontend and are not part of the release.
+The earlier Reflex prototype (`rxconfig.py` and the `vexel_app/` package) was removed in v0.3.2. The root `requirements.txt` is its leftover dependency list; it is not used by the FastAPI backend or the Next.js frontend and is not part of the release.
 
-Read [SETUP.md](SETUP.md) for environment variables, [DEPLOYMENT.md](DEPLOYMENT.md) for deployment, [ARCHITECTURE.md](ARCHITECTURE.md) for behavior, [SECURITY.md](SECURITY.md) for trust boundaries, [BENCHMARKING.md](BENCHMARKING.md) for measurement definitions, [LIVE_BENCHMARK.md](LIVE_BENCHMARK.md) for historical live attempts, and [backend/README.md](../backend/README.md) for API details.
+Read [SETUP.md](SETUP.md) for environment variables, [DEPLOYMENT.md](DEPLOYMENT.md) for deployment, [ARCHITECTURE.md](ARCHITECTURE.md) for behavior, [SECURITY.md](SECURITY.md) for trust boundaries, [BENCHMARKING.md](BENCHMARKING.md) for measurement definitions, and [backend/README.md](../backend/README.md) for API details. An old, mostly rate-limited live comparison is kept for the record in [archive/LIVE_BENCHMARK.md](archive/LIVE_BENCHMARK.md); it is not evidence for the current configuration.

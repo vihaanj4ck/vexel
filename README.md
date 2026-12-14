@@ -1,81 +1,131 @@
 # Vexel
 
-**Stop paying your AI to re-read the same 400-line build log twelve times — without breaking its memory.**
+**Stop paying your AI to re-read the same 400-line build log twelve times, without breaking its prompt cache.**
 
-*Cache-Aware LLM Context Optimization Engine & Local Proxy*
+*Cache-aware context pruning for LLM coding agents: a local proxy and CLI*
 
-- **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app)
-- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.3.1`)
+- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.3.2`)
+- **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app) (a separate demo of the backend optimizer)
 - **Repository:** [github.com/vihaanj4ck/vexel](https://github.com/vihaanj4ck/vexel)
 
 ---
 
-## What Vexel Actually Does (In Plain English)
+## What Vexel Does (In Plain English)
 
-Imagine hiring a brilliant consultant who charges you **by the word** — not just for what they say, but for every word you hand them.
+Imagine a consultant who bills **by the word**: not only for what they say, but for every page you hand them. Before every question you hand over the **entire conversation so far**, including the same 40-page log you have already shown them four times. That is how AI coding agents work.
 
-Now imagine that before every single question, you hand them the **entire conversation so far**, including the exact same 40-page printer log you already showed them four times. That is how AI coding agents work.
+The consultant gives you a big discount on pages that match last time's stack word for word (*prompt caching*). Change one comma on page 3 and the discount is gone for everything after it.
 
-It gets funnier (and more expensive): the consultant actually gives you a **90% discount** if the old pages match what you handed them last time word-for-word (in AI terms, *prompt caching*). Change even **one comma** on page 3, and they squint at you, throw away the discount, and bill you full price for all 300 pages again.
+`vexel proxy` sits between your agent and the API on `127.0.0.1`:
 
-**Vexel is the quiet, slightly obsessive bouncer sitting between your AI agent and the API:**
+- **On Claude Code's `/v1/messages` route, it replays what it already sent byte for byte.** Its `PrefixTracker` records what it sent for each conversation (on disk, so this survives a proxy restart), so pages the provider has cached stay identical and keep their discount.
+- **It trims only the brand-new pages, conservatively.** A tool result that repeats an earlier one byte for byte becomes a one-line receipt (`[vexel: duplicate of earlier tool_result ...]`). A large tool result can be saved to `.vexel/offload/` in your project and trimmed, with a pointer the agent can follow back to the original.
+- **It leaves bad news alone.** Tool results marked `is_error` are never touched, and when output is trimmed, distinct error and traceback lines are kept.
+- **No AI calling AI.** `vexel-cli` and `vexel proxy` make no LLM calls of their own. They have three runtime dependencies (`httpx`, `starlette`, `uvicorn`) and never log or store your API keys. (The separate web backend has an optional LLM analyzer; see [Self-Hosting](#self-hosting-backend--frontend).)
 
-- **Never touches the old pages.** Everything already sent goes through byte-for-byte identical, so your 90% cache discount stays alive.
-- **Trims only the brand-new noise.** If your agent just pasted the exact same file or a 2,000-line test dump onto the end of the stack, Vexel swaps the duplicate for a one-line receipt (`[vexel: duplicate of earlier tool_result ...]`) and files the giant log on your hard drive with a sticky note telling the AI where to find it if it actually cares.
-- **Never throws away bad news.** Error messages and stack traces are sacred. Vexel will happily trim 500 lines of `PASSED ... PASSED ... PASSED`, but it will never delete the one line explaining why your app is on fire.
-- **No AI calling AI.** Vexel makes zero LLM calls of its own, runs in under a millisecond, has only 3 third-party dependencies (`httpx`, `starlette`, `uvicorn`), and never logs or stores your API keys.
-
-### Before / After
-
-**Without Vexel:** Your agent runs `pytest -vv`, reads the same config file three times, prints 800 lines of passing logs, and mails the entire novel to Anthropic on every single turn for the next two hours.
-
-**With Vexel:** Your agent still does all of that, except Vexel quietly intercepts the repeat reads and noisy logs at `127.0.0.1:4000`, leaves the cached history untouched (98.5% cache hit rate in our overnight Claude Code test), and keeps every error and Turn-1 instruction intact. Same finished code. Smaller bill. Zero drama.
+Expect modest savings. On a real overnight Claude Code session that was mostly greenfield code generation, Vexel saved about **1%** of the bill (see [the overnight test](#live-overnight-test-claude-code--anthropic-api)). It helps most when an agent re-reads the same files or re-runs noisy, *non-failing* commands.
 
 ---
 
-## Why Vexel? (The Technical Version)
+## Quick Start
 
-Long multi-turn coding sessions pile up duplicate stack traces, verbose build logs and repeated file reads. Naive truncation breaks provider-side prefix caching, so every turn pays full price to re-prefill, and fuzzy deduplication can merge two traces that differ by one line number.
+### 1. Install
 
-Vexel runs a deterministic, sub-millisecond triage pass (`KEEP` / `COMPRESS` / `DROP`) built around four invariants:
+```bash
+uv tool install vexel-cli    # or: pip install vexel-cli
+```
 
-1. **Immutable prefix.** Leading `system` / `developer` prompts and pinned constraints are never changed or dropped, so the provider's prefix cache stays byte-identical.
-2. **Epoch gating.** On the stateless `/v1/chat/completions` route, compaction boundaries advance only when the mutable tail grows past a token epoch (`--epoch-threshold`, default `500` in `vexel proxy`), not on every turn.
-3. **Exact-byte deduplication, explicit elision.** A tool result or assistant message becomes a stub only if it is byte-for-byte identical to an earlier one, and the stub names its source (`[vexel: duplicate of earlier tool_result toolu_…]`). Nothing is merged on similarity. Everything removed is marked: repeated lines become `[×N]`, skipped spans `[... N lines omitted ...]`, cut text `[truncated]`. Pruned content is left as is; secrets in it are not rewritten.
-4. **Prefix-pure tail pruning for Claude Code.** On `/v1/messages`, history the proxy already sent is replayed byte-identical and only the newly appended tail is pruned (see [Use It with Claude Code](#3-use-it-with-claude-code)).
+### 2. Use it with Claude Code (the primary, tested path)
+
+```bash
+# terminal 1, in your project directory: the proxy (forwards /v1/messages to https://api.anthropic.com)
+vexel proxy
+
+# terminal 2: Claude Code, pointed at the proxy
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude
+```
+
+```powershell
+# Windows PowerShell, terminal 2
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
+```
+
+By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off; tail pruning is then near-lossless. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only).
+
+### 3. Use it with an OpenAI-compatible SDK or Ollama
+
+```bash
+vexel proxy --target https://api.openai.com/v1      # or http://localhost:11434/v1 for Ollama
+```
+
+```bash
+# macOS / Linux
+export OPENAI_BASE_URL="http://127.0.0.1:4000/v1"
+export OPENAI_API_KEY="your-provider-api-key"
+```
+
+```powershell
+# Windows PowerShell
+$env:OPENAI_BASE_URL = "http://127.0.0.1:4000/v1"
+$env:OPENAI_API_KEY = "your-provider-api-key"
+```
+
+Each request prints one line. API keys are never logged or stored:
+
+```text
+vexel  5,382 -> 2,764 tok (48.6% saved, -2,618)  prune 0.20 ms  cache_safe=yes  prefix kept=3 msg (byte-identical)  tail 2 msg 2,697 -> 79 tok  offloaded=1  usage in=12 out=340 cache_read=2,685 cache_write=79  json -> 200
+```
 
 ---
 
-## Architecture
+## How It Works
+
+Vexel runs a deterministic triage pass (`KEEP` / `COMPRESS` / `DROP`): no model calls and no similarity matching. Pruning takes well under a millisecond for ordinary requests and roughly 5–20 ms for a 1+ MB Claude Code request (measured on 1.3–1.6 MB bodies from the overnight session: about 10 ms prune plus 5–7 ms compare/encode).
+
+1. **Immutable system prefix.** `tools`, `system`, leading `system` / `developer` messages and pinned constraints are never changed or dropped.
+2. **Exact-byte deduplication only.** A tool result or assistant message becomes a stub only if it is byte-for-byte identical to an earlier one, at least 40 tokens long, and the stub is shorter. The stub names its source. Two traces that differ by one line number are never merged.
+3. **Explicit, recoverable elision.** Repeated lines become `[×N]` and skipped spans become `[... N lines omitted ...]`. Lossy trimming happens only after the original was written to the offload directory (the pointer is appended). If that write fails, the block is sent untrimmed. Content is never redacted or summarized.
+4. **Errors are protected.** `is_error` tool results, user messages, `tool_use`, `thinking` / `redacted_thinking`, images and every `cache_control` marker pass through untouched. When text is trimmed without an offload, distinct error and traceback lines are kept past the line budget.
+
+### Prefix-pure tail pruning on `/v1/messages` (Claude Code)
+
+Claude Code re-sends the whole conversation every turn with a `cache_control` breakpoint on the newest message. Anthropic bills the part that matches an earlier request as a cache read (0.05× the input price on Sonnet 5.5 and Opus 5.5) and the rest as a cache write (1.25× for the 5-minute TTL, 2× for 1 hour). Rewriting old messages would turn cheap reads into writes, and on current models it would also detach `thinking` blocks from the history they were produced in.
+
+The `PrefixTracker` handles this:
+
+- **Replays what it sent.** For each conversation (keyed by its first message) it records exactly what it sent. On the next turn it replays that prefix byte-identical and prunes only the newly appended messages, once. The pruned tail is what Anthropic then caches, so later reads are smaller too.
+- **Survives restarts.** Records are written atomically to `~/.vexel/sessions` (private files, kept 7 days, at most 512). A restarted proxy reloads them and replays the same bytes it sent before. Each record stores the pruner version and offload settings it was made with, so upgrading Vexel or changing `--offload-dir` never rewrites history that was already sent.
+- **Never rewrites mid-session.** If the proxy sees a conversation it has no record of that already has history (started before the proxy, `--prefix-state-dir ''` plus a restart, or an expired record), it passes that history through **untouched** and records it raw. It logs `prefix join: N msg of untracked history passed through untouched` and prunes only later turns.
+- **Tracking off.** `--prefix-cache 0` turns tracking off. Requests that set no `cache_control` at all are pruned statelessly.
+
+### `/v1/chat/completions` (OpenAI-compatible)
+
+There is no prefix tracking on this route. The system prefix is kept byte-identical. Older tail messages may be stubbed (exact duplicates) or offloaded once the tail grows past an epoch (`--epoch-threshold`, default 500 tokens), and the log line marks this `cache_safe=prefix-only`. Assistant messages and `tool_calls` turns are never removed. A request Vexel does not change is forwarded as the client's exact bytes. Other routes (`/v1/responses`, `/v1/embeddings`, …) are streamed through unpruned.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │                        Developer / Agent Loop                        │
-│  Claude Code              Cursor, Cline, Aider, SDKs   Terminal      │
+│  Claude Code              OpenAI SDKs, Ollama          Terminal      │
 └────────┬────────────────────────┬──────────────────────────┬─────────┘
          │ ANTHROPIC_BASE_URL     │ OPENAI_BASE_URL          │ pipe
          ▼                        ▼                          ▼
 ┌──────────────────────────────────────────────────┐ ┌─────────────────┐
 │ vexel proxy (127.0.0.1:4000)                     │ │ vexel prune/wrap│
 │ POST /v1/messages        POST /v1/chat/...       │ │ offline         │
-│ PrefixTracker replays    stateless: system       │ │ exact-byte dedup│
-│ the sent prefix byte-    prefix kept, tail       │ │ [×N] markers    │
-│ identical, prunes only   may be rewritten        │ │ [... N lines    │
-│ the new tail; prefix-    (cache_safe=            │ │  omitted ...]   │
-│ pure on a miss           prefix-only)            │ │ --offload-dir   │
-│ header allowlist; unchanged bodies as raw bytes  │ │                 │
+│ PrefixTracker (disk-     stateless: system       │ │ exact-byte dedup│
+│ backed) replays the      prefix kept, older      │ │ [×N] markers    │
+│ sent prefix byte-        tail may be stubbed     │ │ errors kept     │
+│ identical, prunes only   (cache_safe=            │ │ --offload-dir   │
+│ the new tail             prefix-only)            │ │                 │
+│ other routes: streamed through unpruned          │ │                 │
 └────────┬────────────────────────┬────────────────┘ └─────────────────┘
          ▼                        ▼
   api.anthropic.com         OpenAI-compatible upstream (--target)
-  (or --upstream)           OpenAI, OpenRouter, Groq, Ollama, vLLM
+  (or --upstream)
 
 ┌──────────────────────────────────────────────────────────────────────┐
 │                Web workspace (separate deployment)                   │
 │  Next.js UI (Vercel) -> FastAPI backend (Render), own optimizer      │
-│  /v1/prune (stateless), /v1/chat/completions (BYOK, session          │
-│  events + restore), /v1/providers/detect; optional Supabase          │
-│  SSRF-pinned custom endpoints, upstream deadline + size cap,         │
-│  own outbound thread pool, bounded LRU rate limiter                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -83,220 +133,133 @@ Vexel runs a deterministic, sub-millisecond triage pass (`KEEP` / `COMPRESS` / `
 
 ## Benchmarks
 
-### Live Overnight Endurance Test (Claude Code / Anthropic API)
+### Live Overnight Test (Claude Code / Anthropic API)
 
-To validate `vexel proxy` (`--prefix-ttl 36000 --offload-dir .vexel/offload`) on real production traffic, Claude Code (Sonnet) was run unattended across **10 sequential phases** inside one continuous `--continue` session to build **PulseQueue** from scratch — a local distributed task queue and DAG workflow engine (FastAPI, SQLite WAL, CLI, and React/TypeScript dashboard; **43 source files, 9,532 LOC, 426 `pytest` tests passing**, clean `ruff`, `mypy`, and Vite build). Eight strict architectural invariants were given in Phase 1 and audited blindly from memory in Phase 10.
+Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl 36000 --offload-dir .vexel/offload`) across **10 sequential phases** of one `--continue` session to build **PulseQueue** from scratch: a local task queue and DAG workflow engine (FastAPI, SQLite WAL, CLI, React/TypeScript dashboard; 43 source files, 9,532 LOC, 426 passing `pytest` tests, clean `ruff`, `mypy` and Vite build).
 
-| Metric | Live Result (Anthropic `/v1/messages`) |
+| Metric | Result |
 | --- | ---: |
-| **Proxied Requests** | **212 HTTP 200** / **1** upstream `429` (early 1-token ping) |
-| **Anthropic Cache Read / Write** | **35,590,889** read / **530,122** write (**98.5% hit rate**, 67× ratio) |
-| **Peak Cached Context** | **366,397 tokens** (`323` consecutive messages kept byte-identical) |
-| **Cumulative Message Tokens** | 5,358,060 → 4,847,000 (**−9.54%**, **−511,060 tokens**) |
-| **New-Tail Reduction** | 94,087 → 78,002 (**−17.1%**, **−16,085 tokens**) |
-| **Disk Offloads** | **7 files** (`61.5 KB` saved to `.vexel/offload`) |
-| **Phase-1 Invariant Recall** | **8 / 8 (100%)** recalled and verified in Phase 10 |
+| **Session cost (Claude Code's own total)** | **$8.92**: output $3.51, cache reads $3.54, cache writes $1.87, uncached input < $0.01 |
+| **Estimated saving from Vexel** | **~$0.09–$0.11 (≈ 1.0–1.3%)**; **0%** without offload |
+| **Proxied requests** | 212 × HTTP 200, 1 × upstream 429 (an early 1-token ping) |
+| **Cache reads / writes (Anthropic usage, logged by the proxy)** | 35,590,889 / 530,122 (98.5% hit rate) |
+| **Peak cached context** | 366,397 tokens; 323 consecutive messages replayed byte-identical |
+| **Auto-compactions** | 1 (Claude Code compacted 402,507 → 18,731 tokens) |
+| **Disk offloads** | 7 files (61.5 KB in `.vexel/offload`) |
+| **Phase-1 invariant recall** | 8 / 8 in Phase 10 (see note) |
 
-*Notes:* Vexel's `5.36M → 4.85M` counter measures only the conversation `messages` array it inspects and prunes, whereas Anthropic's `35.59M` `cache_read` also includes Claude Code's static system prompt and tool schemas sent on every turn. Because most of this build was greenfield code generation rather than a repetitive debugging loop, `−9.54%` cumulative / `−17.1%` tail is the honest real-world figure — achieved with zero broken invariants and 98.5% prompt-cache preservation.
+**How to read this:**
 
-### Multi-turn coding agent benchmark (Claude Code traffic)
+- **The 98.5% cache hit rate is Claude Code's.** Claude Code places the cache breakpoints. Vexel's contribution is that it preserved that rate without breaking it: no already-sent message was rewritten.
+- **Why the saving is about 1%.**
+  - The build was greenfield. About 78% of the conversation's tokens were `tool_use` inputs (code Claude wrote), which Vexel never touches.
+  - The session had no byte-identical repeated tool outputs (zero exact duplicates of 40 tokens or more), so deduplication had nothing to do.
+  - The 8 failing command results were `is_error` blocks, which Vexel skips by design.
+  - Everything saved came from offloading and trimming 7 large passing outputs. With offload off, the same replay saves nothing.
+  - The range comes from two estimates. The low end ($0.093) replays the transcript through the v0.3.2 pruner. The high end ($0.114) prices the token counts the v0.3.1 proxy logged. Both price removed tail tokens as one 1-hour cache write plus a cache read on each later request.
+- **The token gap.** The v0.3.1 proxy logged 5.36M cumulative conversation tokens (−9.54%), while Anthropic reported 35.6M cache-read tokens. Claude Code's system prompt and tool schemas explain part of the gap. The rest is that v0.3.1's counter left out `tool_use` inputs and `thinking` blocks, which made its percentages look larger than they were. v0.3.2 counts both, as unprunable tokens.
+- **Invariant recall is not a Vexel result.** The 8 Phase-1 invariants lived in user messages, which Vexel never edits, and they crossed one Claude Code auto-compaction. The recall shows that Vexel did not get in the way. It does not show that Vexel's pruning preserved anything.
 
-`benchmarks/run_agent_bench.py` replays 6 scripted coding tasks as multi-turn agent loops: a traceback, multi-file navigation, noisy pytest and build logs, repeated file reads, and a regression hunt. It runs four arms:
+### Multi-turn coding agent benchmark (offline, scripted)
+
+`benchmarks/run_agent_bench.py` replays 6 scripted coding tasks as multi-turn agent loops over 37 requests: a traceback, multi-file navigation, noisy pytest and build logs, repeated file reads, and a regression hunt. It runs four arms:
 
 - **Baseline:** the unpruned history.
 - **vexel-chat:** the `/v1/chat/completions` route.
 - **vexel-messages:** the Claude Code `/v1/messages` route, with tail-only prefix tracking.
-- **stateless-messages** (dry-run only): the same traffic with tracking off, as in v0.2.
+- **stateless-messages:** the same traffic with tracking off.
 
-The results below are offline dry-run results with offloading on, over 37 requests. Every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.1× and the rest at 1.25×, as Anthropic does with a breakpoint on the newest message.
+Offloading is on, failing commands are sent with `is_error: true` (as Claude Code does), and every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.05× and the rest as a cache write at 1.25× (5-minute TTL) or 2× (1-hour TTL).
 
 **Conversation tail only** (what Vexel can prune):
 
-| Arm | Input tokens | Reduction | Cache-weighted cost | Prefix rewrites | Facts visible | Facts via pointer only |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline | 124,240 | — | 50,426 | 0 | 10 / 10 | 0 |
-| vexel-chat | 115,399 | 7.1% | 49,954 (−0.9%) | 2 | 10 / 10 | 0 |
-| **vexel-messages** | **60,606** | **51.2%** | **22,688 (−55.0%)** | **0** | **10 / 10** | **0** |
-| stateless-messages (v0.2) | 124,240 | 0.0% | 50,426 (±0%) | 0 | 10 / 10 | 0 |
+| Arm | Input tokens | Reduction | Cost, 5-min writes | Cost, 1-hour writes | Prefix rewrites | Facts visible | Facts via pointer only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 124,240 | — | 45,866 | 70,649 | 0 | 10 / 10 | 0 |
+| vexel-chat | 115,399 | 7.1% | 45,854 (±0%) | 70,905 (+0.4%) | 2 | 10 / 10 | 0 |
+| **vexel-messages** | **109,464** | **11.9%** | **41,423 (−9.7%)** | **63,890 (−9.6%)** | **0** | **10 / 10** | **0** |
+| stateless-messages | 124,240 | 0.0% | 45,866 (±0%) | 70,649 (±0%) | 0 | 10 / 10 | 0 |
 
-**What a real Claude Code session nets.** The table counts only the conversation. Claude Code also sends a fixed system prompt plus tool definitions of roughly 15,000 tokens on every request. Vexel never prunes that prefix, and Anthropic caches it after the first request. The benchmark adds it to every arm as a computed projection (`FIXED_PREFIX_TOKENS`), not a measurement: one cache write on each task's first request, a cache read on each later one.
+The savings are uneven. On `vexel-messages`, repeated file reads save 35.0% of tokens (−44.7% cost) and multi-file navigation 34.6% (−30.6%). The traceback task saves 1.1%. The pytest-noise, build-log and regression-hunt tasks save 0%, because their large outputs are failures (`is_error`) that Vexel leaves alone. v0.3.1 reported 51.2% here: its benchmark sent failing output without `is_error`, and its chat route also cut older tool output to the first sentence. v0.3.2 removed that cut.
 
-| Arm | Tail reduction | Tail cost | **Net with 15k prefix: tokens** | **Net with 15k prefix: cost** |
+**With Claude Code's fixed prefix.** Claude Code also sends roughly 15,000 tokens of system prompt and tool definitions on every request. Vexel never prunes them, and Anthropic caches them. The benchmark adds them to every arm as a computed projection, not a measurement.
+
+| Arm | Net tokens | Net cost | Sonnet 5.5, 5-min / 1-hour writes | Opus 5.5, 5-min / 1-hour writes |
 | --- | ---: | ---: | ---: | ---: |
-| vexel-chat | 7.1% | −0.9% | 1.3% | −0.2% |
-| **vexel-messages** | 51.2% | −55.0% | **9.4%** | **−13.2%** |
+| Baseline | — | — | $0.3662 / $0.5508 | $0.7324 / $1.1015 |
+| vexel-chat | 1.3% | ±0% | $0.3662 (±0%) / $0.5513 (+0.1%) | $0.7323 (±0%) / $1.1025 (+0.1%) |
+| **vexel-messages** | **2.2%** | **−2.4%** | **$0.3573 (−2.4%) / $0.5372 (−2.5%)** | **$0.7146 (−2.4%) / $1.0745 (−2.5%)** |
 
-These are short sessions of 5–7 requests, so the fixed prefix is most of every request. Net savings grow with session length: the prefix costs the same small cache read each turn, while the conversation tail, and Vexel's share of it, keeps growing.
+Dollars include output tokens at list prices (Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20 per MTok in / out). These are short sessions of 5–7 requests. Over a longer session the fixed prefix stays a small cache read each turn while the prunable tail keeps growing.
 
-**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it was elided and comes back byte-exact only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). In this run all 10 facts stay visible in every arm, and none depends on a pointer. A pointer-only fact is weaker evidence, because the model has to choose to read it back; live mode counts those reads as offload recoveries. Offload pointers embed the local offload path, so Vexel token counts can differ by a few tokens on another machine.
+**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it comes back only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). Here all 10 stay visible in every arm. Median prune time is about 0.2 ms per request.
 
 ```bash
-# offline, deterministic, CI-safe: token savings, net projection, cache-prefix stability, pointer checks
+# offline, deterministic, CI-safe
 python benchmarks/run_agent_bench.py --mode dry-run
 
 # real completions on local Ollama (default http://localhost:11434/v1, model qwen2.5:7b)
 ollama pull qwen2.5:7b
 python benchmarks/run_agent_bench.py --mode live
-python benchmarks/run_agent_bench.py --mode live --model gpt-oss:20b --final-only   # only the final question hits the model
-
-# any OpenAI-compatible endpoint
-python benchmarks/run_agent_bench.py --mode live --base-url [https://api.openai.com/v1](https://api.openai.com/v1) --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
 ```
 
-Live mode grades each final answer with exact regexes. It reports:
+### Robustness & Stress Tests
 
-- task pass rate;
-- total input tokens, server-reported when available;
-- token reduction;
-- median prune latency;
-- offload recoveries, where the model asks for an offloaded original with `VEXEL_READ <path>`.
+These exercise correctness under load (no errors, no prefix rewrites, constraints kept). They are not billing measurements.
 
-Both modes print Markdown tables and write `benchmarks/results/latest.json`.
+**Ollama soak test** (`scripts/soak_test_ollama.py`, the `/v1/chat/completions` route in front of local Ollama). Every turn sends the full raw history, with no window or eviction.
 
-### Live Endurance & Prefix-Cache Soak Test (Local Ollama)
-
-`scripts/soak_test_ollama.py` stress-tests `vexel proxy` (`--epoch-threshold 0`) in front of local Ollama (`qwen2.5:7b`, 32k context) across **10 consecutive 40-turn coding-agent sessions (400 live turns)** plus a **500-turn single-session dry run**. Every turn sends full raw history (no sliding window or eviction) with tool outputs, repeated pytest failures, source dumps, and periodic constraint-recall audits.
-
-| Metric | 400-Turn Live Run (`qwen2.5:7b`) | 500-Turn Dry Run (Single Session) |
+| Metric | 400-turn live run (v0.3.1, `qwen2.5:7b`, 10 × 40 turns) | 500-turn offline proxy run (v0.3.2, one session) |
 | --- | ---: | ---: |
-| **Turns / HTTP Errors** | 400 / 0 (`200 OK` on all) | 500 / 0 |
-| **Input Tokens (Original → Pruned)** | 3,497,999 → 2,670,478 | 60,712,756 → 45,962,001 |
-| **Pure Pruner Savings** | **23.7%** (827,521 tokens saved) | **24.3%** (14.75M tokens saved) |
-| **Constraint Recall** | **200 / 200 (100%)** across 40 live checks | **100 / 100** retained in context |
-| **System-Prefix Rewrites** | **0** | **0** |
-| **Proxy Prune Latency** | **0.03–0.49 ms** warmed | **2.62 ms** avg (up to 1,800 msgs) |
-| **Negative-Savings Turns** | **0** | **0** |
-| **KV Cache Reuse (Ollama)** | **94%–99.8%** on normal turns | — |
+| **Turns / errors** | 400 / 0 | 500 / 0 |
+| **Request tokens (original → pruned)** | 3,497,999 → 2,670,478 (23.7%) | 60,712,756 → 53,167,911 (12.4%) |
+| **Constraint recall** | 200 / 200 | 100 / 100 retained in context |
+| **Prefix rewrites** | 0 system-prefix rewrites | 0 of 499 turns |
+| **Prune latency** | 0.03–0.49 ms warmed | 2.43 ms avg, 34.7 ms max (up to 1,800 messages) |
+| **Negative-savings turns** | 0 | 0 |
 
-Because Vexel protects user messages, errors/tracebacks, and file paths, it trades aggressive sliding-window cuts for 100% constraint retention. Tail-only `COMPRESS` turns invalidated ~2,774 cached tokens per session vs. ~82,732 tokens saved (~30:1 net win), and Ollama reported zero context truncation (`loaded ctx 32,768`).
+The live column predates v0.3.2, whose chat route no longer cuts older tool output to its first sentence. Expect lower savings on 0.3.2, as the offline column shows.
 
-```bash
-# Terminal 1: start Ollama with 32k context
-OLLAMA_CONTEXT_LENGTH=32768 ollama serve
-
-# Terminal 2: start Vexel proxy pointing at Ollama
-vexel proxy --target http://localhost:11434/v1 --epoch-threshold 0
-
-# Terminal 3: run a 40-turn live soak test (or add --dry-pruner-only --turns 500 for offline)
-python scripts/soak_test_ollama.py --mode proxy --model qwen2.5:7b --turns 40 --recall-every 10 --epoch-threshold 0
-```
-
-### Synthetic debugging traces (`/v1/chat/completions` pruning)
-
-`benchmarks/run_benchmark.py` replays 10 synthetic debugging traces (`benchmarks/traces/`) as an agent loop of 200 requests. The cost model bills the longest unchanged prefix at 25%.
+**Synthetic debugging traces** (`benchmarks/run_benchmark.py`): 10 traces replayed as 200 chat-route requests, epoch threshold 500, no offload.
 
 | Metric | Result |
 | --- | --- |
-| **Tokens at final turn** | 126,495 raw → 120,971 Vexel (**4.4%** reduction) |
-| **Constraint retention** | **100%** (30 / 30 pinned constraints retained) |
-| **Estimated input cost** | 416,058 → 408,893 token-equivalents (**1.7%** net savings) |
-| **Prune latency (200 requests)** | Median **0.20 ms**, p95 **0.61 ms** (machine-dependent) |
+| **Tokens at final turn** | 126,495 raw → 120,971 Vexel (**4.4%**) |
+| **Constraint retention** | **100%** (30 / 30) |
+| **Cache-weighted input cost** | 216,032 → 214,674 token-equivalents (**0.6%**) |
+| **Prune latency (200 requests)** | median 0.125 ms, p95 0.515 ms (machine-dependent) |
 
-The traces repeat failures with small differences: line numbers, timestamps, retry counters. v0.3.0 reported 41.0% / 23.3% here because it merged those near-duplicates. That fuzzy deduplication could also merge two failures that genuinely differ, so v0.3.1 removed it. Vexel now collapses only byte-identical output. The low number is the honest result of that trade-off.
-
-*Offline benchmarks use synthetic or scripted inputs and apply an approximate token counter identically to every arm; live tests run against the real Anthropic `/v1/messages` API via Claude Code and local Ollama (`qwen2.5:7b`). Production savings depend on your workload and your provider's caching.*
+The traces repeat failures with small differences (line numbers, timestamps, retry counters). Vexel collapses only byte-identical output, so it leaves them alone.
 
 ---
 
-## Quick Start (`vexel-cli`)
+## Compatibility
 
-### 1. Install
+Tested:
 
-```bash
-# CLI + local proxy (OpenAI-compatible and native Anthropic)
-uv tool install vexel-cli
+- **Claude Code** through `/v1/messages` (`ANTHROPIC_BASE_URL`), streaming included. The `anthropic-*`, `user-agent` and `x-app` headers are forwarded. The proxy logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`.
+- **OpenAI-compatible SDK clients and Ollama** through `/v1/chat/completions` (`OPENAI_BASE_URL`), streaming included. Azure's `api-key` header is forwarded.
 
-# Or with pip
-pip install vexel-cli
-```
+Other OpenAI-compatible tools may work by overriding their base URL, but they are not tested. Editors whose model calls go through the vendor's own servers cannot reach a proxy on `127.0.0.1`.
 
-### 2. Run the Local OpenAI-Compatible Proxy
+`vexel install` adds an on-demand Claude Code / Cursor skill that suggests `vexel wrap` for long command output. It installs no hooks and no always-on rules, and it replaces stale files it wrote earlier (`--force` replaces any file).
 
-Start `vexel proxy` on `127.0.0.1:4000` pointing to any OpenAI-compatible upstream (OpenAI, OpenRouter, Groq, Together, DeepSeek, Ollama, vLLM, or LM Studio):
-
-```bash
-vexel proxy --port 4000 --target [https://api.openai.com/v1](https://api.openai.com/v1)
-```
-
-Point your client or IDE to `http://127.0.0.1:4000/v1`:
-
-```bash
-# macOS / Linux
-export OPENAI_BASE_URL="[http://127.0.0.1:4000/v1](http://127.0.0.1:4000/v1)"
-export OPENAI_API_KEY="your-provider-api-key"
-```
-
-```powershell
-# Windows PowerShell
-$env:OPENAI_BASE_URL="[http://127.0.0.1:4000/v1](http://127.0.0.1:4000/v1)"
-$env:OPENAI_API_KEY="your-provider-api-key"
-```
-
-Each request logs one telemetry line and never logs or stores API keys. For example:
-
-```text
-vexel  12,480 -> 7,912 tok (36.6% saved, -4,568)  prune 0.21 ms  cache_safe=prefix-only  stream -> 200
-```
-
-`cache_safe` takes one of three values:
-
-- `yes`: nothing after the system prefix changed.
-- `prefix-only`: the system prefix is intact, but history sent earlier was rewritten, so the provider re-prefills from that point. This is typical for the stateless chat route.
-- `no`: the prefix itself changed.
-
-The chat route never drops assistant messages. Query strings are forwarded. A request Vexel does not change is forwarded as the client's exact bytes.
-
-### 3. Use It with Claude Code
-
-```bash
-# terminal 1: the proxy (forwards /v1/messages to [https://api.anthropic.com](https://api.anthropic.com))
-vexel proxy --offload-dir .vexel/offload
-
-# terminal 2: Claude Code, pointed at the proxy
-ANTHROPIC_BASE_URL=[http://127.0.0.1:4000](http://127.0.0.1:4000) claude
-```
-
-```powershell
-# Windows PowerShell, terminal 2
-$env:ANTHROPIC_BASE_URL = "[http://127.0.0.1:4000](http://127.0.0.1:4000)"; claude
-```
-
-**Tail-only prefix memoization.** Claude Code re-sends the whole conversation each turn, with a `cache_control` breakpoint on the newest message (or top-level automatic caching).
-
-- **Why history can't simply be pruned.** Anthropic bills the part that matches an earlier request as a cache read at 10% of the input price, and anything that differs as a full-price cache write. Rewriting old messages would break that match, so a stateless pruner has to leave the whole history alone.
-- **What the proxy does.** `vexel proxy` remembers exactly what it sent for each conversation, in a bounded in-memory LRU (128 conversations, 1 h TTL). On the next turn it replays that prefix byte-identical, so the 90% cache-read discount survives, and prunes only the newly appended tail.
-- **How the tail is pruned.** Byte-identical repeated tool results become stubs that name their source. Large logs are log-pruned, and with `--offload-dir` they are trimmed, with the original saved behind a pointer. The pruned tail is what Anthropic then caches, so cache writes shrink now and later cache reads get cheaper.
-- **What passes through untouched.** `tools`, `system`, `tool_use`, `thinking`, images, error results and every `cache_control` marker. The `anthropic-*`, `user-agent` and `x-app` headers are forwarded.
-- **When the proxy loses track.** After a restart, TTL expiry, eviction, or a change to `tools`/`system`, tail pruning restarts from an empty memory. Because it is prefix-pure, it rebuilds the same pruned history it sent before. Losing the memory costs prune time, not cache hits, and the session is never re-inflated to raw.
-- **Logging and control.** Each request logs `prefix kept=N msg (byte-identical)  tail M msg X -> Y tok` next to Anthropic's reported `cache_read` / `cache_write`. Disable with `--prefix-cache 0`.
-
-### 4. Provider & IDE Compatibility
-
-- **OpenAI-compatible IDEs and agents:** works with Cursor, Cline, Roo Code, Continue, Windsurf, Aider and custom OpenAI SDK apps by overriding the OpenAI base URL. Azure's `api-key` header is forwarded.
-- **Claude Code / native Anthropic API:** `vexel proxy` also serves Anthropic's native `/v1/messages`, streaming included. It forwards to `https://api.anthropic.com` or `--upstream`, uses tail-only prefix tracking as described above, and logs Anthropic's real `cache_read_input_tokens` / `cache_creation_input_tokens`.
-- **No tool-output hooks:** v0.3.0's `vexel hook-post-tool` PostToolUse hook was removed. Such a hook cannot replace a built-in tool's output, so it saved nothing. `vexel hook-post-tool` is now a silent no-op, so hooks left over from v0.3.0 never error, and `vexel install` removes them.
-- **Reversible offloading (CLI only, opt-in):** `--offload-dir <path>` (or `VEXEL_OFFLOAD_DIR`) on `vexel proxy` / `vexel prune` saves large pruned blocks to `<path>/<sha256[:12]>.txt` and leaves a one-line pointer, so agents can read the original back.
-  - Lines are trimmed only after the original was written successfully.
-  - The directory gets a `.gitignore`.
-  - Files are written atomically and safely around symlinks.
-
-### 5. CLI Commands
+## CLI Commands
 
 | Command | Description |
 | --- | --- |
-| `vexel proxy` | Start the local pruning proxy for OpenAI-compatible routes and Anthropic `/v1/messages` (`--port`, `--target`, `--upstream`, `--epoch-threshold`, `--offload-dir`, `--prefix-cache`, `--prefix-ttl`) |
-| `vexel prune` | Prune raw text, JSON message arrays, or chat/Anthropic payloads offline (`--mode`, `--epoch-threshold`, `--recency-tail`, `--offload-dir`) |
-| `vexel wrap` | Wrap a command and prune verbose stdout/stderr before passing it to an LLM (UTF-8 safe on Windows) |
-| `vexel install` | Install Vexel rules/skills for Cursor and Claude Code (`--global` or project-local) and remove v0.3.0 hooks |
+| `vexel proxy` | Local pruning proxy for Anthropic `/v1/messages` and OpenAI-compatible routes (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`) |
+| `vexel prune` | Prune text, a message array or a chat / Anthropic request body offline (`--mode`, `--max-lines`, `--offload-dir`, `--epoch-threshold`, `--recency-tail`) |
+| `vexel wrap -- <cmd>` | Run a command and prune its output, keeping error lines (`--max-lines`, `--offload-dir`) |
+| `vexel install` | Install the Vexel skill for Claude Code and/or Cursor (`--target`, `--global`, `--force`) |
 
-```bash
-# Prune a JSON chat payload or log file offline
-cat conversation.json | vexel prune --epoch-threshold 500
-```
+See [`cli/README.md`](cli/README.md) for details.
 
 ---
 
 ## Self-Hosting (Backend & Frontend)
+
+The web workspace is a separate deployment with its own optimizer. It is not needed to use `vexel-cli`.
 
 ### Backend (`backend/`)
 
@@ -329,14 +292,7 @@ For production, including the proxy-header flags that rate limiting needs behind
   - The extra unoptimized baseline call (`comparison_enabled`) is off unless requested.
 - `POST /v1/providers/detect`: identifies a BYOK key's provider. It sends the key to a vendor only for an unambiguous vendor prefix (`AIza`, `sk-ant-`, `sk-proj-`, `gsk_`, …). Shared formats (`sk-` + hex, UUIDs, bare alphanumerics) are never probed until the user picks the provider.
 
-**Hardening (v0.3.1):**
-
-- Custom OpenAI-compatible endpoints are SSRF-checked and pinned to a re-verified address. IPv4-compatible/mapped/translated IPv6, local-use NAT64 and site-local ranges are now refused, and IPv6 literals get a bracketed `Host`.
-- Outbound calls run on their own thread pool, with an overall deadline and a response size cap.
-- The per-IP rate limiter does constant work per request and tracks at most 10,000 clients in LRU order.
-- The backend optimizer recognizes CamelCase exception names (`KeyError`, `AssertionError`, …) as errors, matching the CLI.
-
-See [docs/SECURITY.md](docs/SECURITY.md).
+Custom OpenAI-compatible endpoints are SSRF-checked and pinned to a re-verified address. Outbound calls run on their own thread pool with an overall deadline and a response size cap. The per-IP rate limiter tracks at most 10,000 clients. See [docs/SECURITY.md](docs/SECURITY.md).
 
 ### Frontend (`frontend/`)
 
@@ -354,21 +310,20 @@ Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://local
 
 `.github/workflows/ci.yml` runs on every push and pull request to `main`:
 
-- all 798 backend and CLI tests;
+- **CLI tests** (`cli/tests`, Linux and Windows, Python 3.10–3.13): 165 passed, 1 skipped in the v0.3.2 release run;
+- **backend tests** (`backend/tests`): 675 passed, 5 skipped;
 - the offline benchmarks, including the agent benchmark's dry-run checks;
 - the Next.js production build.
 
-The CLI suite runs on Linux and Windows with Python 3.10 through 3.13. Publishing to PyPI first re-runs the CLI tests and checks that the release tag matches the package version.
+Publishing to PyPI first re-runs the CLI tests and checks that the release tag matches the package version.
 
 ```bash
-# Run backend and CLI test suites (isolated from local .env and Ollama)
-python -m pytest backend/tests cli/tests -q
+python -m pytest cli/tests -q
+python -m pytest backend/tests -q        # isolated from local .env and Ollama
 
-# Run offline benchmark suites
-python benchmarks/run_benchmark.py
 python benchmarks/run_agent_bench.py --mode dry-run
+python benchmarks/run_benchmark.py
 
-# Build frontend
 cd frontend && npm run build
 ```
 

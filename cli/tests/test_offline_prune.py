@@ -64,13 +64,19 @@ def test_text_prune_is_offline(no_network, tmp_path):
 
 def test_message_array_prune_is_offline_and_cache_aware(no_network, tmp_path):
     msgs = _conversation(6)
+    # Distinct listings, no offload: nothing may be rewritten (no lossy compression).
     telemetry = json.loads(_run(["prune", "--json", "--epoch-threshold", "100"], json.dumps(msgs), tmp_path))
-    assert telemetry["prefix_items"] == 1
-    assert telemetry["prefix_preserved"] is True
-    assert telemetry["cache_safe"] is False  # history was rewritten; only the prefix is guaranteed
-    assert telemetry["after_tokens"] < telemetry["before_tokens"]
+    assert telemetry["prefix_items"] == 1 and telemetry["prefix_preserved"] is True
+    assert telemetry["cache_safe"] is True and telemetry["after_tokens"] == telemetry["before_tokens"]
 
-    pruned = json.loads(_run(["prune", "--epoch-threshold", "100"], json.dumps(msgs), tmp_path))
+    # With offload, older listings become pointers: history was rewritten, only the prefix is guaranteed.
+    off = ["--offload-dir", str(tmp_path / "off")]
+    msgs = [*msgs[:2], *(dict(m, content=m["content"] * 3) if m["role"] == "tool" else m for m in msgs[2:])]
+    telemetry = json.loads(_run(["prune", "--json", "--epoch-threshold", "100", *off], json.dumps(msgs), tmp_path))
+    assert telemetry["cache_safe"] is False and telemetry["prefix_preserved"] is True
+    assert telemetry["after_tokens"] < telemetry["before_tokens"] and telemetry["offloaded_blocks"] > 0
+
+    pruned = json.loads(_run(["prune", "--epoch-threshold", "100", *off], json.dumps(msgs), tmp_path))
     assert pruned[0] == msgs[0]  # immutable prefix, byte-identical
     # Tool protocol intact: every tool_call id still has its tool result.
     call_ids = {c["id"] for m in pruned if m.get("tool_calls") for c in m["tool_calls"]}
@@ -124,9 +130,11 @@ def test_digit_only_differences_are_never_duplicates():
             f"Polling build job {n}: still queued behind other jobs in the "
             "shared runner pool, waiting for a free slot to open up right now.")}
 
-    for min_tokens in (40, 0):
-        decisions = prune_messages([poll(1), poll(2), poll(1)], dedup_min_tokens=min_tokens)["decisions"]
-        assert [d["action"] for d in decisions] == ["KEEP", "KEEP", "DROP"]  # only the exact repeat
+    decisions = prune_messages([poll(1), poll(2), poll(1)], dedup_min_tokens=0)["decisions"]
+    assert [d["action"] for d in decisions] == ["KEEP", "KEEP", "DROP"]  # only the exact repeat
+    # Below dedup_min_tokens (default 40) even an exact repeat is kept.
+    decisions = prune_messages([poll(1), poll(2), poll(1)])["decisions"]
+    assert [d["action"] for d in decisions] == ["KEEP", "KEEP", "KEEP"]
 
 
 def test_distinct_stack_traces_are_not_collapsed():

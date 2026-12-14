@@ -1,6 +1,6 @@
 # Implemented architecture
 
-FastAPI runs from the repository root with `uvicorn backend.api:api`, exposing `/v1/health`, session/chat/event/metric, demo, and benchmark endpoints (`/docs` in development only). The Next.js frontend in `frontend/` (`/`, `/demo`, `/byok`; `/try` redirects to `/`) calls this API over HTTP using `NEXT_PUBLIC_VEXEL_API_URL`. `backend/requirements.txt` contains only backend runtime dependencies. The Reflex prototype files (root `rxconfig.py`/`requirements.txt`, package `components/`, `states/`) are legacy and unused by either.
+FastAPI runs from the repository root with `uvicorn backend.api:api`, exposing `/v1/health`, session/chat/event/metric, demo, and benchmark endpoints (`/docs` in development only). The Next.js frontend in `frontend/` (`/`, `/demo`, `/byok`; `/try` redirects to `/`) calls this API over HTTP using `NEXT_PUBLIC_VEXEL_API_URL`. `backend/requirements.txt` contains only backend runtime dependencies. The earlier Reflex prototype was removed in v0.3.2; the leftover root `requirements.txt` is unused by either.
 
 ## Chat request flow
 
@@ -22,7 +22,7 @@ The analyzer must return JSON with exactly one decision per supplied ID and KEEP
 
 The provider interface currently has two implementations. `OllamaProvider` is the default local main LLM for development and the demo. It calls the local OpenAI-compatible endpoint `http://localhost:11434/v1` with `OLLAMA_LLM_MODEL` / `MAIN_LLM_MODEL` (default `gpt-oss:20b`), does not use an API key, and refuses non-local base URLs. `GeminiProvider` remains the only cloud provider. Set `MAIN_LLM_PROVIDER=gemini` to use Gemini for the main LLM as well. The analyzer stays on Gemini (`VEXEL_ANALYZER_MODEL`) when ROI policy allows a call, including when the main LLM is Ollama. This does not mean Vexel can only ever support these two providers.
 
-The four-attempt live benchmark predates the model-role split: just one pair completed, and it made no analyzer call. A separate post-split pair under the previous Pro/Flash configuration was rate-limited in **both** arms before a step completed, so it is not a comparable result and cannot count toward three successful pairs. See [LIVE_BENCHMARK.md](LIVE_BENCHMARK.md) for measured details and limitations.
+The four-attempt live benchmark predates the model-role split: just one pair completed, and it made no analyzer call. A separate post-split pair under the previous Pro/Flash configuration was rate-limited in **both** arms before a step completed, so it is not a comparable result and cannot count toward three successful pairs. The historical record is archived in [archive/LIVE_BENCHMARK.md](archive/LIVE_BENCHMARK.md); it is not evidence for the current configuration.
 
 ## Events and persistence
 

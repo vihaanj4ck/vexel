@@ -8,39 +8,61 @@ cache-read discount, so nothing would ever be pruned.
 The `PrefixTracker` remembers, per conversation, what it last sent upstream for
 every message. On the next turn, the longest prefix of the incoming messages that
 matches what was sent before is rebuilt with exactly the same content (so
-Anthropic's prefix lookup still hits), and only the newly appended, uncached
-tail is pruned. Tail pruning is itself prefix-pure, so losing the tracker's
-memory (restart, eviction) costs time, not cache hits.
+Anthropic's prefix lookup still hits, and `thinking` blocks stay bound to an
+unchanged history), and only the newly appended, uncached tail is pruned.
 
+* Already-sent history is never rewritten. A conversation the tracker has no
+  record of that already has history (a proxy restart without saved state, a
+  `claude --continue` of a session the proxy never saw, an expired record) is
+  passed through byte-identical, and recorded as sent, so only messages
+  appended after that point are pruned.
+* With a `state_dir`, every record is also saved to disk (atomic write, one
+  file per conversation, bounded by count and age), so a restarted proxy
+  replays the exact bytes it sent before the restart. Each record stores the
+  `pruner_version` and offload configuration it was written with; a prefix is
+  replayed as recorded even when either has changed since.
 * Matching ignores `cache_control` markers, because clients move the
   breakpoint every turn. The markers in the forwarded request are always the
-  client's current ones; only text content is replayed from memory.
+  client's current ones; only text content is replayed from the record.
 * Messages are chained: message i matches only if every message before it
   matched too, so a rewind, edit or branch replays just the shared part.
 * Memory is bounded: at most `max_conversations` (LRU) with a TTL, and at most
-  `max_entries` recorded messages per conversation. Nothing is written to disk
-  and nothing here is imported by `backend/`.
+  `max_entries` recorded messages per conversation. Nothing here is imported
+  by `backend/`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import sys
+import tempfile
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Callable
 
 from vexel_cli.core import (
+    PRUNER_VERSION,
     Patch,
     message_patch,
     prune_anthropic,
     prune_anthropic_tail,
     uses_message_caching,
 )
+from vexel_cli.offload import offload_fingerprint
 
 DEFAULT_MAX_CONVERSATIONS = 128
-DEFAULT_TTL_SECONDS = 3600.0  # Anthropic's longest cache TTL is 1 hour
+DEFAULT_TTL_SECONDS = 3600.0  # in memory; Anthropic's longest cache TTL is 1 hour
 DEFAULT_MAX_ENTRIES = 8192
+DEFAULT_STATE_DIR = Path.home() / ".vexel" / "sessions"
+DEFAULT_STATE_TTL_SECONDS = 7 * 24 * 3600.0  # on disk: long enough for `claude --continue`
+DEFAULT_MAX_STATE_FILES = 512
+STATE_FORMAT = 1
+_SWEEP_EVERY = 64  # writes between two cleanups of the state directory
+_TMP_GRACE_SECONDS = 3600.0
 
 
 def strip_cache_control(value: Any) -> Any:
@@ -58,9 +80,14 @@ def _digest(value: Any) -> str:
 
 
 def conversation_key(body: dict[str, Any]) -> str:
-    """Stable id of a conversation: its tools, system prompt and first message."""
+    """Stable id of a conversation: its first message.
+
+    `tools` and `system` are deliberately not part of it. Claude Code changes
+    them mid-session (an MCP server connecting, a mode switch), and the history
+    sent before such a change must still be replayed exactly as it was sent.
+    Recorded rewrites depend only on the messages, so sharing them is safe."""
     messages = body.get("messages") or [None]
-    return _digest({"tools": body.get("tools"), "system": body.get("system"), "first": messages[0]})
+    return _digest({"first": messages[0]})
 
 
 def chain_hashes(key: str, messages: list[dict[str, Any]]) -> list[str]:
@@ -74,16 +101,51 @@ def chain_hashes(key: str, messages: list[dict[str, Any]]) -> list[str]:
     return chains
 
 
-class _Conversation:
-    __slots__ = ("patches", "last_used")
+def has_history(messages: list[dict[str, Any]]) -> bool:
+    """True if a request already carries earlier turns: more than one message,
+    or any assistant turn / tool_result (e.g. resumed with `claude --continue`)."""
+    if len(messages) > 1:
+        return True
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            return True
+        content = msg.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        ):
+            return True
+    return False
 
-    def __init__(self, now: float) -> None:
+
+class _Conversation:
+    __slots__ = ("patches", "last_used", "pruner_version", "created_pruner_version", "offload", "source")
+
+    def __init__(self, now: float, pruner_version: str, offload: str, source: str = "memory") -> None:
         self.patches: dict[str, Patch] = {}
         self.last_used = now
+        self.pruner_version = pruner_version
+        self.created_pruner_version = pruner_version
+        self.offload = offload
+        self.source = source
+
+
+def _decode_patch(raw: Any) -> Patch | None:
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw:
+        if not (isinstance(item, list) and len(item) == 3):
+            return None
+        block, sub, text = item
+        if not (isinstance(block, int) and (sub is None or isinstance(sub, int)) and isinstance(text, str)):
+            return None
+        out.append((block, sub, text))
+    return tuple(out)
 
 
 class PrefixTracker:
-    """Bounded in-memory map of what the proxy already sent, per conversation."""
+    """Bounded map of what the proxy already sent, per conversation; in memory,
+    and on disk when `state_dir` is set."""
 
     def __init__(
         self,
@@ -91,13 +153,28 @@ class PrefixTracker:
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         max_entries: int = DEFAULT_MAX_ENTRIES,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        state_dir: str | os.PathLike[str] | None = None,
+        state_ttl_seconds: float = DEFAULT_STATE_TTL_SECONDS,
+        max_state_files: int = DEFAULT_MAX_STATE_FILES,
+        pruner_version: str = PRUNER_VERSION,
+        wall_clock: Callable[[], float] = time.time,
+        warn: Callable[[str], None] | None = None,
     ) -> None:
         if max_conversations < 1:
             raise ValueError("max_conversations must be >= 1")
         self.max_conversations = max_conversations
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
+        self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
+        self.state_ttl_seconds = state_ttl_seconds
+        self.max_state_files = max_state_files
+        self.pruner_version = pruner_version
+        self.persist_failed = False
         self._clock = clock
+        self._wall = wall_clock
+        self._warn = warn or (lambda m: print(m, file=sys.stderr, flush=True))
+        self._writes = 0
         self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
 
     def __len__(self) -> int:
@@ -111,6 +188,7 @@ class PrefixTracker:
 
     def _evict(self, now: float) -> None:
         # Least recently used first, so expired entries sit at the front.
+        # Evicted records stay on disk (if persisted) and are reloaded on demand.
         while self._conversations:
             oldest = next(iter(self._conversations.values()))
             if now - oldest.last_used <= self.ttl_seconds:
@@ -119,19 +197,134 @@ class PrefixTracker:
         while len(self._conversations) > self.max_conversations:
             self._conversations.popitem(last=False)
 
+    # ---- disk persistence ----------------------------------------------
+
+    def _path(self, key: str) -> Path:
+        assert self.state_dir is not None
+        return self.state_dir / f"{key}.json"
+
+    def _load(self, key: str, now: float) -> _Conversation | None:
+        if self.state_dir is None:
+            return None
+        path = self._path(key)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return None  # unreadable / corrupt: treated as unknown (history passes through)
+        try:
+            if data.get("format") != STATE_FORMAT or data.get("key") != key:
+                return None
+            if self._wall() - float(data["updated_at"]) > self.state_ttl_seconds:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                return None
+            conv = _Conversation(now, str(data["pruner_version"]), str(data["offload"]), source="disk")
+            conv.created_pruner_version = str(data.get("created_pruner_version", conv.pruner_version))
+            for chain, raw in data["patches"].items():
+                patch = _decode_patch(raw)
+                if patch is None:
+                    return None
+                conv.patches[chain] = patch
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        return conv
+
+    def _save(self, key: str, conv: _Conversation) -> None:
+        if self.state_dir is None or self.persist_failed:
+            return
+        record = {
+            "format": STATE_FORMAT,
+            "key": key,
+            "pruner_version": conv.pruner_version,
+            "created_pruner_version": conv.created_pruner_version,
+            "offload": conv.offload,
+            "updated_at": self._wall(),
+            # Only rewritten text is stored; an unchanged message is just its chain hash.
+            "patches": {chain: [list(edit) for edit in patch] for chain, patch in conv.patches.items()},
+        }
+        try:
+            if not self.state_dir.exists():
+                self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=f".{key[:12]}.", suffix=".tmp", dir=self.state_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(record, fh, separators=(",", ":"))  # ASCII: lone surrogates survive
+                os.replace(tmp, self._path(key))
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        except Exception as exc:  # noqa: BLE001 - never fail a request on bookkeeping
+            self.persist_failed = True
+            self._warn(
+                f"vexel: cannot save prefix state to {self.state_dir} ({type(exc).__name__}); tracking continues "
+                "in memory only, so after a restart already-sent history is passed through unpruned"
+            )
+            return
+        self._writes += 1
+        if self._writes % _SWEEP_EVERY == 1:
+            self.sweep()
+
+    def sweep(self) -> int:
+        """Delete expired state files, then the oldest ones past
+        `max_state_files`, plus temp files left by a crash. Returns files removed."""
+        if self.state_dir is None or not self.state_dir.is_dir():
+            return 0
+        removed = 0
+        now = self._wall()
+        records: list[tuple[float, Path]] = []
+        with contextlib.suppress(OSError):
+            for path in self.state_dir.iterdir():
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if path.suffix == ".tmp":
+                    if now - mtime > _TMP_GRACE_SECONDS:
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                            removed += 1
+                elif path.suffix == ".json":
+                    if now - mtime > self.state_ttl_seconds:
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                            removed += 1
+                    else:
+                        records.append((mtime, path))
+        records.sort()
+        for _, path in records[: max(0, len(records) - self.max_state_files)]:
+            with contextlib.suppress(OSError):
+                path.unlink()
+                removed += 1
+        return removed
+
+    # ---- matching / recording -------------------------------------------
+
+    def _lookup(self, key: str, now: float) -> _Conversation | None:
+        conv = self._conversations.get(key)
+        if conv is None:
+            conv = self._load(key, now)
+            if conv is not None:
+                self._conversations[key] = conv
+        if conv is not None:
+            self._conversations.move_to_end(key)
+            conv.last_used = now
+        return conv
+
     def match(self, body: dict[str, Any]) -> tuple[str, list[str], list[Patch]]:
         """(conversation key, chain hashes, recorded patches of the longest
-        matching prefix). Read-only apart from LRU / TTL bookkeeping."""
+        matching prefix). Read-only apart from LRU / TTL bookkeeping and
+        loading a saved record from disk."""
         now = self._clock()
         self._evict(now)
         messages = body["messages"]
         key = conversation_key(body)
         chains = chain_hashes(key, messages)
-        conv = self._conversations.get(key)
+        conv = self._lookup(key, now)
         replay: list[Patch] = []
         if conv is not None:
-            self._conversations.move_to_end(key)
-            conv.last_used = now
             for chain in chains:
                 patch = conv.patches.get(chain)
                 if patch is None:
@@ -139,23 +332,40 @@ class PrefixTracker:
                 replay.append(patch)
         return key, chains, replay
 
-    def record(self, key: str, chains: list[str], raw: list[dict[str, Any]], sent: list[dict[str, Any]]) -> None:
-        """Remember how each message was sent upstream this turn."""
+    def record(
+        self,
+        key: str,
+        chains: list[str],
+        raw: list[dict[str, Any]],
+        sent: list[dict[str, Any]],
+        offload: Any = None,
+    ) -> None:
+        """Remember how each message was sent upstream this turn (and save it)."""
         now = self._clock()
         conv = self._conversations.get(key)
+        fingerprint = offload_fingerprint(offload)
         if conv is None:
-            conv = self._conversations[key] = _Conversation(now)
+            conv = self._conversations[key] = _Conversation(now, self.pruner_version, fingerprint)
         self._conversations.move_to_end(key)
         conv.last_used = now
+        changed = conv.pruner_version != self.pruner_version or conv.offload != fingerprint
         for chain, raw_msg, sent_msg in zip(chains, raw, sent):
             patch = message_patch(raw_msg, sent_msg)
             if patch is None:  # cannot be replayed faithfully: stop the chain here
                 break
-            conv.patches[chain] = patch
+            if conv.patches.get(chain) != patch:
+                conv.patches[chain] = patch
+                changed = True
         if len(conv.patches) > self.max_entries:
             # Drop stale branches (rewinds, edits); keep the live history.
             live = set(chains)
             conv.patches = {c: p for c, p in conv.patches.items() if c in live}
+            changed = True
+        conv.pruner_version = self.pruner_version
+        conv.offload = fingerprint
+        conv.source = "memory"  # loaded from disk at most once per process
+        if changed:
+            self._save(key, conv)
         self._evict(now)
 
     def prune(
@@ -171,12 +381,16 @@ class PrefixTracker:
 
         Requests that cache no message (no top-level or message-level
         `cache_control`) go through the stateless `prune_anthropic` and are not
-        tracked. Every cached request goes through `prune_anthropic_tail`: with
-        the recorded prefix when one matches, and with an empty one on a miss
-        (first turn, proxy restart, TTL expiry, changed `tools` / `system`, or
-        a conversation first seen mid-session). Tail pruning is prefix-pure, so
-        a miss sends the same history the proxy sent before it lost track, and
-        never re-inflates it to raw for the rest of the session.
+        tracked. A cached request either:
+
+        * replays its recorded prefix byte-identical and prunes only the new
+          tail (`mode="tail"`), whatever pruner version / offload settings
+          produced the record;
+        * is a new conversation with no history yet (`mode="new"`): nothing has
+          been sent, so its messages are tail-pruned and recorded; or
+        * already has history the tracker never saw (`mode="join"`): it is
+          forwarded untouched and recorded as sent, so retroactive pruning can
+          never rewrite turns the upstream already has.
         """
         messages = body["messages"]
         if not uses_message_caching(body) or not messages:
@@ -188,8 +402,20 @@ class PrefixTracker:
             return result
 
         key, chains, replay = self.match(body)
+        conv = self._conversations.get(key)
+        if not replay and has_history(messages):
+            # Mid-session join: every message is replayed as an unchanged patch.
+            result = prune_anthropic_tail(body, [()] * len(messages), dedup_min_tokens=dedup_min_tokens)
+            result.update(mode="join", prefix_replayed=0, joined_messages=len(messages))
+            self.record(key, chains, messages, messages, offload)
+            return result
+
         result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
-        if not replay:
+        if replay:
+            assert conv is not None
+            result["prefix_source"] = conv.source
+            result["recorded_pruner_version"] = conv.pruner_version
+        else:
             result["mode"] = "new"
-        self.record(key, chains, messages, result["messages"])
+        self.record(key, chains, messages, result["messages"], offload)
         return result

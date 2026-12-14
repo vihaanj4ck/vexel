@@ -5,9 +5,11 @@ Routes:
   POST /v1/messages          native Anthropic, forwarded to `--upstream`
                              (cache_control-aware: the cached prefix is never touched;
                              with prefix tracking, a prefix sent on an earlier turn is
-                             replayed exactly and only the new tail is pruned)
-  everything else under /v1  relayed unchanged (Anthropic-looking requests go
-                             to `--upstream`, the rest to `--target`)
+                             replayed exactly and only the new tail is pruned; history
+                             the tracker never saw is passed through untouched)
+  everything else under /v1  relayed unchanged and streamed as it arrives
+                             (Anthropic-looking requests go to `--upstream`, the rest
+                             to `--target`)
 
 Query strings (`?beta=true`, `?api-version=...`) are forwarded as received. A
 request Vexel did not change is forwarded as the client's exact bytes.
@@ -15,7 +17,9 @@ request Vexel did not change is forwarded as the client's exact bytes.
 Privacy: request headers are forwarded to the upstream only and are never
 logged or persisted. The single log line per request carries token counts,
 prune latency, cache safety and the upstream's cache usage, nothing else.
-With `--offload-dir`, pruned payloads are written to that local directory only.
+Pruned originals are offloaded to a local directory (default
+`<cwd>/.vexel/offload`), and the prefix tracker's records (only the rewritten
+text plus hashes) to `~/.vexel/sessions`; both stay on the local disk.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import contextlib
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
 import httpx
@@ -104,8 +109,35 @@ def _encode_json(body: dict[str, Any]) -> bytes:
         return json.dumps(body, separators=(",", ":")).encode("ascii")
 
 
-def _response_headers(resp: httpx.Response) -> dict[str, str]:
-    return {k: v for k, v in resp.headers.items() if k.lower() not in _DROP_RESPONSE_HEADERS}
+def _response_headers(resp: httpx.Response, *, raw: bool = False) -> dict[str, str]:
+    """Headers to copy back to the client. `raw`: the body is relayed as the
+    upstream's undecoded bytes, so its content-encoding still applies."""
+    drop = _DROP_RESPONSE_HEADERS - {"content-encoding"} if raw else _DROP_RESPONSE_HEADERS
+    return {k: v for k, v in resp.headers.items() if k.lower() not in drop}
+
+
+async def _once(data: bytes) -> AsyncIterator[bytes]:
+    yield data
+
+
+async def _relay_raw(resp: httpx.Response, on_chunk: Callable[[bytes], None] | None = None,
+                     on_end: Callable[[], None] | None = None) -> AsyncIterator[bytes]:
+    """Yield the upstream body chunk by chunk, exactly as received, and always
+    close the upstream response (normal end, client disconnect or error)."""
+    try:
+        # A response whose body is already in memory (httpx pre-reads fixed
+        # byte bodies) cannot be iterated raw again: relay the stored bytes.
+        chunks = resp.aiter_raw() if not resp.is_stream_consumed else _once(resp.content)
+        async for chunk in chunks:
+            if on_chunk is not None:
+                on_chunk(chunk)
+            yield chunk
+    finally:
+        try:
+            if on_end is not None:
+                on_end()
+        finally:
+            await resp.aclose()
 
 
 def _int(value: Any) -> int | None:
@@ -191,13 +223,16 @@ def format_log_line(
     extras = ""
     mode = result.get("mode")
     if mode == "tail":
+        source = ", restored from disk" if result.get("prefix_source") == "disk" else ""
         extras += (
-            f"prefix kept={result['prefix_replayed']} msg (byte-identical)  "
+            f"prefix kept={result['prefix_replayed']} msg (byte-identical{source})  "
             f"tail {result['tail_messages']} msg {result['tail_before_tokens']:,} -> "
             f"{result['tail_after_tokens']:,} tok  "
         )
     elif mode == "new":
         extras += "prefix new  "
+    elif mode == "join":
+        extras += f"prefix join: {result['joined_messages']} msg of untracked history passed through untouched  "
     if result.get("offloaded_blocks"):
         extras += f"offloaded={result['offloaded_blocks']}  "
     if usage:
@@ -288,24 +323,17 @@ def create_app(
             emit(format_log_line(result, prune_ms, resp.status_code, False, usage))
             return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
 
-        async def relay() -> AsyncIterator[bytes]:
-            tap = UsageTap()
-            try:
-                async for chunk in resp.aiter_raw():
-                    tap.feed(chunk)
-                    yield chunk  # relayed exactly as received
-            finally:
-                # Runs on normal end, client disconnect and errors alike.
-                try:
-                    tap.finish()
-                    emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
-                finally:
-                    await resp.aclose()
+        tap = UsageTap()
+
+        def finished() -> None:
+            # Runs on normal end, client disconnect and errors alike.
+            tap.finish()
+            emit(format_log_line(result, prune_ms, resp.status_code, True, tap.usage))
 
         return StreamingResponse(
-            relay(),
+            _relay_raw(resp, tap.feed, finished),  # relayed exactly as received
             status_code=resp.status_code,
-            headers=_response_headers(resp),
+            headers=_response_headers(resp, raw=True),
             # Also covers a response whose body iterator never started.
             background=BackgroundTask(resp.aclose),
         )
@@ -364,7 +392,10 @@ def create_app(
         return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True)
 
     async def passthrough(request: Request) -> Response:
-        """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens) are relayed without pruning."""
+        """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens, OpenAI
+        /v1/responses) are relayed without pruning. The response is streamed
+        chunk by chunk as it arrives, never buffered, so streamed completions
+        on these routes (Codex CLI's /v1/responses) reach the client live."""
         path = request.path_params["path"]
         anthropic = path == "messages" or path.startswith("messages/") or "anthropic-version" in request.headers
         if anthropic:
@@ -374,15 +405,19 @@ def create_app(
         else:
             url, headers = f"{base}/{path}", _upstream_headers(request)
         try:
-            resp = await http.request(
-                request.method,
-                _with_query(url, request),
-                content=await request.body(),
-                headers=headers,
+            resp = await http.send(
+                http.build_request(request.method, _with_query(url, request), content=await request.body(),
+                                   headers=headers),
+                stream=True,
             )
         except httpx.HTTPError as exc:
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
-        return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
+        return StreamingResponse(
+            _relay_raw(resp),
+            status_code=resp.status_code,
+            headers=_response_headers(resp, raw=True),
+            background=BackgroundTask(resp.aclose),
+        )
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -409,22 +444,41 @@ def serve(
     offload_dir: str | None = None,
     prefix_cache: int = DEFAULT_MAX_CONVERSATIONS,
     prefix_ttl: float = DEFAULT_TTL_SECONDS,
+    state_dir: str | None = None,
 ) -> None:
+    """`offload_dir` / `state_dir`: None or "" disables offloading / saving
+    prefix state to disk."""
     import uvicorn
 
-    from vexel_cli.offload import Offloader
+    from vexel_cli.offload import Offloader, outside
 
     offload = Offloader(offload_dir) if offload_dir else None
-    tracker = PrefixTracker(max_conversations=prefix_cache, ttl_seconds=prefix_ttl) if prefix_cache > 0 else None
+    if offload is not None and outside(offload.directory, Path.cwd()):
+        print(
+            f"vexel: warning: offload dir {offload.directory} is outside the working directory {Path.cwd()}; "
+            "agents such as Claude Code may stop for a permission prompt when they read a pointer there",
+            file=sys.stderr,
+            flush=True,
+        )
+    tracker = (
+        PrefixTracker(max_conversations=prefix_cache, ttl_seconds=prefix_ttl, state_dir=state_dir or None)
+        if prefix_cache > 0
+        else None
+    )
+    if tracker is not None:
+        tracker.sweep()
     routes = []
     if target:
         routes.append(f"chat/completions -> {target.rstrip('/')}")
     routes.append(f"messages -> {_anthropic_base(upstream)}")
+    tracking = "prefix_tracking=off"
+    if tracker is not None:
+        saved = f"state_dir={tracker.state_dir}" if tracker.state_dir else "memory only"
+        tracking = f"prefix_tracking={prefix_cache} conv / {prefix_ttl:g}s ({saved})"
     print(
         f"vexel proxy  http://{host}:{port}/v1  ({'; '.join(routes)})  "
-        f"epoch_threshold={epoch_threshold}  "
-        + (f"prefix_tracking={prefix_cache} conv / {prefix_ttl:g}s" if tracker is not None else "prefix_tracking=off")
-        + (f"  offload_dir={offload.directory}" if offload else ""),
+        f"epoch_threshold={epoch_threshold}  {tracking}  "
+        + (f"offload_dir={offload.directory}" if offload else "offload=off"),
         file=sys.stderr,
         flush=True,
     )

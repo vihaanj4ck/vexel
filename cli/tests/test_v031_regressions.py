@@ -21,8 +21,6 @@ from starlette.testclient import TestClient  # noqa: E402
 import vexel_cli.cli as cli_mod  # noqa: E402
 from vexel_cli.core import (  # noqa: E402
     ASSISTANT_DUPLICATE_STUB,
-    TRUNCATED,
-    _compress_text,
     _has_error,
     prune_anthropic,
     prune_anthropic_tail,
@@ -121,7 +119,7 @@ def test_near_duplicates_are_never_stubbed_on_any_path(variant):
                           dedup_min_tokens=0)
     assert [d["reason"] for d in chat["decisions"]] != ["exact_duplicate"] * 2
     assert all(d["action"] != "DROP" for d in chat["decisions"])
-    assert chat["messages"][1]["content"] == _compress_text(second) or chat["messages"][1]["content"] == second
+    assert chat["messages"][1]["content"] == second  # no offload: never rewritten
 
     # Anthropic stateless and tail paths.
     convo = Convo()
@@ -172,20 +170,22 @@ def _session_steps(convo: Convo) -> list:
 
 
 @pytest.mark.parametrize("with_offload", [False, True])
-def test_tracker_matches_stateless_tail_pruning_across_restarts_and_tool_changes(tmp_path, with_offload):
-    """PrefixTracker.prune == prune_anthropic_tail(body, []) byte for byte on
-    every turn, through restarts, TTL expiry and a `tools` change; and what is
-    sent for old messages never changes (no re-inflation to raw history)."""
+def test_tracker_never_rewrites_sent_history_across_restarts_ttl_and_tool_changes(tmp_path, with_offload):
+    """With saved state, what is sent for old messages never changes: through a
+    proxy restart, in-memory TTL expiry and a `tools` change the recorded
+    prefix is replayed (no re-inflation to raw, no re-pruning), and the result
+    equals prune_anthropic_tail(body, []) byte for byte on every turn."""
     offload = Offloader(tmp_path / "off") if with_offload else None
+    state = tmp_path / "state"
     now = [0.0]
-    tracker = PrefixTracker(ttl_seconds=60, clock=lambda: now[0])
+    tracker = PrefixTracker(ttl_seconds=60, clock=lambda: now[0], state_dir=state)
     convo = Convo()
     previous: list[dict] | None = None
     modes = []
     for turn, step in enumerate(_session_steps(convo)):
         step()
         if turn == 3:
-            tracker = PrefixTracker(ttl_seconds=60, clock=lambda: now[0])  # proxy restart
+            tracker = PrefixTracker(ttl_seconds=60, clock=lambda: now[0], state_dir=state)  # proxy restart
         if turn == 5:
             now[0] += 3600  # TTL expiry
         if turn == 7:
@@ -210,8 +210,8 @@ def test_tracker_matches_stateless_tail_pruning_across_restarts_and_tool_changes
                 assert sent_block.get("cache_control") == raw_block.get("cache_control")
         previous = tracked["messages"]
 
-    assert modes[0] == "new" and modes[3] == "new" and modes[5] == "new" and modes[7] == "new"
-    assert modes[1] == modes[2] == modes[4] == modes[6] == modes[8] == "tail"
+    assert modes[0] == "new"
+    assert all(mode == "tail" for mode in modes[1:])  # restart / TTL / tools change: replayed, never re-pruned
     results = [_tool_result(m)["content"] for m in previous if any(b["type"] == "tool_result" for b in m["content"])]
     assert len(results[0]) < len(noisy_log(1))                           # pruned, still pruned after restarts
     assert results[2] == code_listing(op=">=")                           # near-duplicate kept verbatim
@@ -222,34 +222,51 @@ def test_tracker_matches_stateless_tail_pruning_across_restarts_and_tool_changes
     assert not results[5].startswith("[vexel: duplicate")               # an is_error result is never a dedup source
 
 
-def test_proxy_restart_mid_session_sends_the_same_pruned_history(tmp_path):
-    sent: list[dict] = []
-
+def _restartable_proxy(sent: list[dict], lines: list[str], **kwargs) -> TestClient:
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
         return httpx.Response(200, json={"type": "message", "content": [], "usage": {"input_tokens": 1}})
 
-    def proxy(lines: list[str]) -> TestClient:
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        return TestClient(create_app(None, upstream=ANTHROPIC_UPSTREAM, client=client, log=lines.append))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return TestClient(create_app(None, upstream=ANTHROPIC_UPSTREAM, client=client, log=lines.append, **kwargs))
 
+
+def test_proxy_restart_mid_session_sends_the_same_pruned_history(tmp_path):
+    state = tmp_path / "state"
+    sent: list[dict] = []
     convo = Convo()
-    convo.tool(noisy_log(1))
-    convo.tool(noisy_log(1))
     lines_a: list[str] = []
-    with proxy(lines_a) as tc:
+    with _restartable_proxy(sent, lines_a, prefix_tracker=PrefixTracker(state_dir=state)) as tc:
+        tc.post("/v1/messages", json=convo.body(), headers=ANTHROPIC_HEADERS)
+        convo.tool(noisy_log(1))
+        convo.tool(noisy_log(1))
         tc.post("/v1/messages", json=convo.body(), headers=ANTHROPIC_HEADERS)
     before_restart = sent[-1]["messages"]
+    assert len(json.dumps(before_restart)) < len(json.dumps(convo.body()["messages"]))  # pruned
 
     convo.tool(code_listing())
     lines_b: list[str] = []
-    with proxy(lines_b) as tc:  # fresh process: empty tracker
+    with _restartable_proxy(sent, lines_b, prefix_tracker=PrefixTracker(state_dir=state)) as tc:  # new process
         tc.post("/v1/messages", json=convo.body(), headers=ANTHROPIC_HEADERS)
     after_restart = sent[-1]["messages"]
-    assert "prefix new" in lines_b[-1]
+    assert f"prefix kept={len(before_restart)} msg (byte-identical, restored from disk)" in lines_b[-1]
     assert _dump(strip_cache_control(after_restart[: len(before_restart)])) == _dump(
         strip_cache_control(before_restart))
-    assert len(json.dumps(after_restart)) < len(json.dumps(convo.body()["messages"]))  # not re-inflated
+
+
+def test_proxy_restart_without_saved_state_passes_history_through(tmp_path):
+    """No state on disk: the new process cannot know what was sent, so it sends
+    the client's history untouched instead of re-pruning it."""
+    sent: list[dict] = []
+    convo = Convo()
+    convo.tool(noisy_log(1))
+    convo.tool(noisy_log(1))
+    lines: list[str] = []
+    with _restartable_proxy(sent, lines) as tc:  # in-memory tracker, nothing saved
+        body = convo.body()
+        tc.post("/v1/messages", json=body, headers=ANTHROPIC_HEADERS)
+    assert sent[-1]["messages"] == body["messages"]
+    assert "prefix join: 5 msg of untracked history passed through untouched" in lines[-1]
 
 
 # ---- C7: CamelCase exception names -----------------------------------------
@@ -280,7 +297,8 @@ def test_error_regex_is_not_overbroad():
 def test_source_code_with_secret_like_names_is_never_rewritten():
     code = "def login(raw):\n    password = hash_password(raw)\n    token = issue_token(user)\n    return token\n"
     assert prune_text(code * 3)["pruned"] == code * 3
-    assert "[REDACTED]" not in _compress_text("password = hash_password(raw). Then more text follows.")
+    chat = prune_messages([{"role": "tool", "content": "password = hash_password(raw). Then more text. " * 20}])
+    assert "[REDACTED]" not in chat["messages"][0]["content"]
     convo = Convo()
     convo.tool(code * 60)
     sent = prune_anthropic_tail(convo.body(), [])
@@ -307,9 +325,20 @@ def test_trimmed_logs_mark_every_gap_and_respect_the_budget():
     assert omitted + sum(1 for line in out if not line.startswith("[... ")) == 300
 
 
-def test_compression_marks_truncation():
-    assert _compress_text("One sentence. Two sentence.") == f"One sentence. {TRUNCATED}"
-    assert _compress_text("Only one sentence.") == "Only one sentence."
+def test_code_is_never_cut_at_sentence_punctuation():
+    """v0.3.1 kept only a tool result's "first sentence", which cut TSX at
+    `{open ?` and Python at `x.y`. Without offload nothing is ever truncated."""
+    tsx = "export function Menu({ open }) {\n  return <div>{open ? <List /> : null}</div>;\n}\n" * 12
+    msgs = [{"role": "user", "content": "go"}, {"role": "tool", "content": tsx},
+            *({"role": "tool", "content": f"step {i}"} for i in range(6))]
+    result = prune_messages(msgs, recency_tail=0)
+    assert result["messages"][1]["content"] == tsx
+    body = {"model": "m", "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "go"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": tsx}]},
+    ]}
+    assert prune_anthropic(body, recency_tail=0)["messages"] == body["messages"]
 
 
 def test_frames_dedup_within_one_traceback_but_chained_tracebacks_stay_whole():
@@ -405,12 +434,13 @@ def test_offload_replaces_a_planted_symlink_instead_of_writing_through_it(tmp_pa
 
 
 def test_chat_route_keeps_role_alternation_for_duplicate_assistant_turns():
+    reply = "Working on it now: reading the retry module, then the tests, then the config loader. " * 3
     msgs = [
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "Working on it now."},
+        {"role": "assistant", "content": reply},
         {"role": "user", "content": "second"},
-        {"role": "assistant", "content": "Working on it now."},
+        {"role": "assistant", "content": reply},
         {"role": "user", "content": "third"},
     ]
     result = prune_messages(msgs)

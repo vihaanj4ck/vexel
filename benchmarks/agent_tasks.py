@@ -22,6 +22,9 @@ class Step:
     args: dict = field(default_factory=dict)
     output: str = ""
     text: str = ""  # user message text when tool is None
+    # The command exited non-zero. Claude Code then sends the tool_result with
+    # `is_error: true`, and Vexel never prunes such a block.
+    is_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,12 +104,12 @@ TRACEBACK = Task(
     name="traceback-keyerror",
     prompt="The nightly invoice job crashes in production. Find the root cause. Do not change the public API of Invoice.",
     steps=(
-        Step("run", {"cmd": "python -m billing.nightly --date 2026-03-14"}, _nightly_log()),
+        Step("run", {"cmd": "python -m billing.nightly --date 2026-03-14"}, _nightly_log(), is_error=True),
         Step("read_file", {"path": "src/billing/invoice.py"}, _invoice_py()),
         Step("read_file", {"path": "config/regions.yaml"},
              "regions:\n" + "".join(f"  {r}:\n    currency: {c}\n    vat_rate: 0.{i + 1}0\n"
                                     for i, (r, c) in enumerate(zip(_REGIONS, ("USD", "EUR", "SGD", "BRL"))))),
-        Step("run", {"cmd": "python -m billing.nightly --date 2026-03-14"}, _nightly_log()),
+        Step("run", {"cmd": "python -m billing.nightly --date 2026-03-14"}, _nightly_log(), is_error=True),
     ),
     question=("Which file and line raised the exception, and which dictionary key was missing? "
               "Reply on one line as: <path>:<line> <key>"),
@@ -214,11 +217,11 @@ PYTEST = Task(
     name="pytest-noise",
     prompt="CI is red on the parser package. Find which test is failing.",
     steps=(
-        Step("run", {"cmd": "pytest -v"}, _pytest_run(0)),
+        Step("run", {"cmd": "pytest -v"}, _pytest_run(0), is_error=True),
         Step("read_file", {"path": "src/parser/escapes.py"},
              _numbered(_code(70, {33: "def decode_escapes(text):", 34: "    return text  # BUG: escapes not decoded"},
                              "escapes"))),
-        Step("run", {"cmd": "pytest -v"}, _pytest_run(1)),
+        Step("run", {"cmd": "pytest -v"}, _pytest_run(1), is_error=True),
     ),
     question="Give the pytest node id of the single failing test. Reply with the node id only.",
     answer_patterns=(r"tests/test_parser\.py::test_unicode_escape",),
@@ -288,7 +291,7 @@ REGRESSION = Task(
                  ">       assert calls == 3",
                  "E       AssertionError: assert 2 == 3",
                  "tests/test_retry.py:27: AssertionError",
-                 "1 failed, 30 passed in 0.84s"]) + "\n"),
+                 "1 failed, 30 passed in 0.84s"]) + "\n", is_error=True),
         Step("run", {"cmd": "git log --oneline -n 38"}, _git_log()),
         Step("run", {"cmd": "git show b81d07e"},
              _git_show("b81d07e", "add jitter to backoff",
@@ -321,12 +324,12 @@ BUILD = Task(
     name="build-log",
     prompt="The dashboard production build fails. Find out why.",
     steps=(
-        Step("run", {"cmd": "npm run build"}, _build_log(1)),
+        Step("run", {"cmd": "npm run build"}, _build_log(1), is_error=True),
         Step("read_file", {"path": "package.json"},
              json.dumps({"name": "dashboard", "version": "2.4.0",
                          "dependencies": {"next": "14.2.3", "react": "18.3.1", "d3-shape": "3.2.0"}}, indent=2)),
         Step(None, text="I cleared the cache; try the build once more."),
-        Step("run", {"cmd": "npm run build"}, _build_log(2)),
+        Step("run", {"cmd": "npm run build"}, _build_log(2), is_error=True),
     ),
     question=("Which module could not be resolved, and in which source file? Reply as: <module> <file>"),
     answer_patterns=(r"d3-scale", r"src/components/Chart\.tsx"),

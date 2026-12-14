@@ -1,4 +1,6 @@
-"""Offline benchmark: raw history vs Vexel cache-aware pruning.
+"""Offline robustness benchmark on synthetic traces: raw history vs Vexel's
+stateless OpenAI-route pruning. A stress test of protection rules (pinned
+constraints, errors, paths) on generated data; not a billing measurement.
 
     python benchmarks/run_benchmark.py            # Markdown summary
     python benchmarks/run_benchmark.py --json     # machine-readable
@@ -15,10 +17,11 @@ Method
 - Latency: wall time of prune_messages on a freshly JSON-decoded copy of the
   history for every request, caches carried across a trace's requests
   (the "ongoing conversation" case a proxy sees).
-- Cost: provider prefix caching is simulated. For each request the cached part
-  is the longest common prefix (by whole message) with the previous request of
-  the same trace; cached tokens are billed at (1 - discount), the rest at 1.0.
-  Pruning that rewrites earlier messages therefore pays for the cache it breaks.
+- Cost: Anthropic-style prefix caching is simulated. For each request the
+  cached part is the longest common prefix (by whole message) with the
+  previous request of the same trace, billed as a cache read (0.05x base
+  input); the rest is a 5-minute cache write (1.25x). Pruning that rewrites
+  earlier messages therefore pays for the cache it breaks.
 - Constraint retention: share of the pinned constraint strings still present
   verbatim in the pruned history at the final request.
 """
@@ -39,7 +42,9 @@ from vexel_cli import core  # noqa: E402
 
 EPOCH_THRESHOLD = 500
 RECENCY_TAIL = 4
-CACHE_DISCOUNT = 0.75  # cached prefix tokens cost 25% of normal
+# Anthropic prompt-caching multipliers (Claude Sonnet 5.5 / Opus 5.5).
+CACHE_READ = 0.05
+CACHE_WRITE = 1.25  # 5-minute TTL
 
 
 def msg_tokens(m: dict) -> int:
@@ -65,13 +70,12 @@ def billed(request: list[dict], previous: list[dict] | None) -> float:
                 break
             cached += msg_tokens(a)
     total = total_tokens(request)
-    return cached * (1 - CACHE_DISCOUNT) + (total - cached)
+    return cached * CACHE_READ + (total - cached) * CACHE_WRITE
 
 
 def run_trace(trace: dict) -> dict:
     msgs = trace["messages"]
-    for fn in (core._approx_tokens, core._redact, core._compress_text,
-               core._is_protected):
+    for fn in (core._approx_tokens, core._redact, core._is_protected):
         fn.cache_clear()
 
     prev_raw = prev_vex = None
@@ -165,8 +169,9 @@ def main() -> None:
     print()
     print(f"Prune latency over {summary['requests']} requests (warm, ongoing conversations): "
           f"median {summary['latency_median_ms']} ms, p95 {summary['latency_p95_ms']} ms.")
-    print(f"Cost is in input-token equivalents with a {int(CACHE_DISCOUNT * 100)}% discount on the cached prefix "
-          f"(epoch_token_threshold={EPOCH_THRESHOLD}, recency_tail={RECENCY_TAIL}).")
+    print(f"Cost is in base-input-token equivalents: cached prefix x{CACHE_READ}, the rest x{CACHE_WRITE} "
+          f"(Anthropic 5-minute cache writes; epoch_token_threshold={EPOCH_THRESHOLD}, recency_tail={RECENCY_TAIL}, "
+          "no offload). Synthetic traces: a robustness check, not a billing measurement.")
 
 
 if __name__ == "__main__":

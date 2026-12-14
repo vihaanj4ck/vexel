@@ -309,14 +309,17 @@ def test_lru_bound_and_ttl_eviction():
         tracker.prune(c.body("auto"))
     assert len(tracker) == 2  # the oldest conversation was evicted
 
+    # Evicted / expired with no saved state: the history is passed through untouched.
     convos[0].tool_turn(pytest_log(1))
-    assert tracker.prune(convos[0].body("auto"))["mode"] == "new"  # evicted -> starts over
+    body = convos[0].body("auto")
+    result = tracker.prune(body)
+    assert result["mode"] == "join" and result["messages"] == body["messages"]
     convos[2].tool_turn(pytest_log(1))
     assert tracker.prune(convos[2].body("auto"))["mode"] == "tail"
 
     now[0] += 61
     convos[2].tool_turn(pytest_log(2))
-    assert tracker.prune(convos[2].body("auto"))["mode"] == "new"  # expired -> starts over
+    assert tracker.prune(convos[2].body("auto"))["mode"] == "join"
     assert len(tracker) == 1
 
 

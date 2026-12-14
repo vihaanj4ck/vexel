@@ -17,14 +17,15 @@ from pathlib import Path
 
 from vexel_cli import __version__
 from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
-from vexel_cli.offload import Offloader
+from vexel_cli.offload import PROJECT_OFFLOAD_DIR, Offloader
+from vexel_cli.prefix_cache import DEFAULT_STATE_DIR
 
 STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
 LEGACY_HOOK_COMMAND = "vexel hook-post-tool"
 PROXY_HINT = (
-    "  To prune tool output automatically, run `vexel proxy` and point the agent at it,\n"
-    "  e.g. ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude"
+    "  To prune Claude Code's requests automatically, run `vexel proxy` in the project and start\n"
+    "  Claude Code with ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude"
 )
 
 
@@ -107,6 +108,27 @@ def _prune_messages_cmd(args: argparse.Namespace, messages: list[dict], wrapper:
     sys.stdout.write("\n")
 
 
+def _prune_output(text: str, max_lines: int, offload: Offloader | None) -> dict:
+    """Text-mode pruning shared by `prune` and `wrap`.
+
+    * No offload: repeated lines / frames collapse and non-error noise is
+      trimmed to `max_lines`; every distinct error / traceback line is kept.
+    * Offload: the log may be trimmed past error lines, but only once the
+      verbatim original is on disk; its pointer is appended.
+    * Offload write fails: nothing is trimmed (only exact repeats collapse)."""
+    if offload is None:
+        return prune_text(text, max_lines=max_lines)
+    result = prune_text(text, max_lines=max_lines, protect_errors=False)
+    if result["after_tokens"] >= result["before_tokens"]:
+        return result
+    pointer = offload.offload(text, result["before_tokens"])
+    if not pointer:
+        return prune_text(text, max_lines=0)
+    result["offloaded"] = pointer
+    result["pruned"] = result["pruned"].rstrip("\n") + "\n" + pointer + "\n"
+    return result
+
+
 def cmd_prune(args: argparse.Namespace) -> None:
     # Fully local: no network access on this path.
     _utf8_stdio()
@@ -124,18 +146,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
             sys.stderr.write("vexel: input is not a message array or a chat request body\n")
             sys.exit(2)
 
-    result = prune_text(text, max_lines=args.max_lines)
-
-    # Text mode keeps the pruned view and appends a pointer to the full original.
-    # With --offload-dir, lines are trimmed only once the original is on disk.
-    offload = _offloader(args)
-    if offload is not None and result["after_tokens"] < result["before_tokens"]:
-        pointer = offload.offload(text, result["before_tokens"])
-        if pointer:
-            result["offloaded"] = pointer
-            result["pruned"] = result["pruned"].rstrip("\n") + "\n" + pointer + "\n"
-        else:
-            result = prune_text(text, max_lines=0)
+    result = _prune_output(text, args.max_lines, _offloader(args))
     _record(result["before_tokens"], result["after_tokens"])
 
     if args.json:
@@ -167,7 +178,7 @@ def cmd_wrap(args: argparse.Namespace) -> None:
     combined = proc.stdout or ""
     _utf8_stdio()
     if len(combined) > CHAR_THRESHOLD:
-        result = prune_text(combined, max_lines=getattr(args, "max_lines", 80))
+        result = _prune_output(combined, getattr(args, "max_lines", 80), _offloader(args))
         _record(result["before_tokens"], result["after_tokens"])
         sys.stdout.write(result["pruned"])
     else:
@@ -191,27 +202,36 @@ def cmd_hook_post_tool(_args: argparse.Namespace) -> None:
 # ── vexel install ────────────────────────────────────────────────────────
 
 def cmd_install(args: argparse.Namespace) -> None:
-    from vexel_cli.templates import CLAUDE_SKILL, CURSOR_RULE, CURSOR_SKILL
+    from vexel_cli import templates
 
     targets = args.target
     base = Path.home() if args.is_global else Path.cwd()
+    force = getattr(args, "force", False)
 
     installed: list[str] = []
+    notes: list[str] = []
     removed = 0
 
     if targets in ("cursor", "all"):
-        _install_cursor(base, CURSOR_RULE, CURSOR_SKILL)
+        skill = base / ".cursor" / "skills" / "vexel" / "SKILL.md"
+        notes.append(_install_file(skill, templates.CURSOR_SKILL, templates.LEGACY_CURSOR_SKILLS, force))
+        rule = base / ".cursor" / "rules" / "vexel.mdc"
+        if _remove_own_file(rule, templates.LEGACY_CURSOR_RULES):
+            notes.append(f"  removed  {rule} (always-on rule from an earlier version)")
         removed += _remove_legacy_hooks(base / ".cursor" / "hooks.json")
         installed.append("Cursor")
 
     if targets in ("claude", "all"):
-        _install_claude(base, CLAUDE_SKILL)
+        skill = base / ".claude" / "skills" / "vexel" / "SKILL.md"
+        notes.append(_install_file(skill, templates.CLAUDE_SKILL, templates.LEGACY_CLAUDE_SKILLS, force))
         removed += _remove_legacy_hooks(base / ".claude" / "settings.json")
         installed.append("Claude Code")
 
     if installed:
-        print(f"Vexel installed for: {', '.join(installed)}")
+        print(f"Vexel {__version__} installed for: {', '.join(installed)}")
         print(f"  Base: {base}")
+        for note in notes:
+            print(note)
         if removed:
             print(f"  Removed {removed} `{LEGACY_HOOK_COMMAND}` hook(s) installed by an earlier version.")
         print("  No tool-output hook is installed: a PostToolUse hook cannot replace a built-in tool's output.")
@@ -220,11 +240,50 @@ def cmd_install(args: argparse.Namespace) -> None:
         print("Nothing to install.")
 
 
-def _write_if_absent(path: Path, content: str) -> bool:
+def _normalized(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip().splitlines())
+
+
+def _is_own_file(current: str, legacy: tuple[str, ...]) -> bool:
+    """True if `current` was written by some version of `vexel install`."""
+    from vexel_cli.templates import GENERATED_MARKER
+
+    return GENERATED_MARKER in current or _normalized(current) in {_normalized(t) for t in legacy}
+
+
+def _install_file(path: Path, content: str, legacy: tuple[str, ...], force: bool) -> str:
+    """Write `content` to `path`. An existing file is replaced only if Vexel
+    wrote it (marker or an exact earlier template) or with `force`; a file the
+    user wrote or edited is left alone. Returns a one-line status."""
     if path.exists():
-        return False
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current is not None and _normalized(current) == _normalized(content):
+            return f"  up to date  {path}"
+        if not force and (current is None or not _is_own_file(current, legacy)):
+            return f"  kept     {path} (not written by vexel install; --force to replace)"
+        verb = "updated "
+    else:
+        verb = "created "
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+    return f"  {verb} {path}"
+
+
+def _remove_own_file(path: Path, legacy: tuple[str, ...]) -> bool:
+    """Delete `path` if an earlier `vexel install` wrote it unchanged."""
+    try:
+        current = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not _is_own_file(current, legacy):
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
     return True
 
 
@@ -275,16 +334,6 @@ def _remove_legacy_hooks(path: Path) -> int:
     return removed
 
 
-def _install_cursor(base: Path, rule: str, skill: str) -> None:
-    cursor = base / ".cursor"
-    _write_if_absent(cursor / "rules" / "vexel.mdc", rule)
-    _write_if_absent(cursor / "skills" / "vexel" / "SKILL.md", skill)
-
-
-def _install_claude(base: Path, skill: str) -> None:
-    _write_if_absent(base / ".claude" / "skills" / "vexel" / "SKILL.md", skill)
-
-
 # ── vexel stats ──────────────────────────────────────────────────────────
 
 def cmd_stats(_args: argparse.Namespace) -> None:
@@ -317,9 +366,10 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         args.host,
         args.epoch_threshold,
         upstream=args.upstream,
-        offload_dir=args.offload_dir,
+        offload_dir=None if args.no_offload else (args.offload_dir or None),
         prefix_cache=args.prefix_cache,
         prefix_ttl=args.prefix_ttl,
+        state_dir=args.prefix_state_dir or None,
     )
 
 
@@ -331,10 +381,17 @@ def main(argv: list[str] | None = None) -> None:
         description="Deterministic context pruning for LLM agent loops",
     )
     parser.add_argument("--version", action="version", version=f"vexel {__version__}")
-    offload_default = os.environ.get("VEXEL_OFFLOAD_DIR") or None
+    env_offload = os.environ.get("VEXEL_OFFLOAD_DIR")
+    offload_default = env_offload or None
     offload_help = (
         "Opt-in: write large pruned blocks (>= 200 tokens) verbatim to <dir>/<sha256[:12]>.txt and leave a "
         "one-line pointer so the original can be read back. Local disk only (default: off, or $VEXEL_OFFLOAD_DIR)"
+    )
+    proxy_offload_help = (
+        "Where large pruned blocks (>= 200 tokens) are written verbatim before being trimmed, leaving a "
+        f"one-line pointer. Default: $VEXEL_OFFLOAD_DIR or {PROJECT_OFFLOAD_DIR} under the working directory "
+        "(inside the project, so agents can read pointers without an out-of-workspace prompt). "
+        "'' or --no-offload disables offloading"
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -362,7 +419,10 @@ def main(argv: list[str] | None = None) -> None:
                               "Needed for /v1/chat/completions; omit when only proxying Anthropic")
     p_proxy.add_argument("--upstream", default="https://api.anthropic.com",
                          help="Anthropic upstream for /v1/messages (default: https://api.anthropic.com)")
-    p_proxy.add_argument("--offload-dir", default=offload_default, metavar="DIR", help=offload_help)
+    p_proxy.add_argument("--offload-dir", default=env_offload if env_offload is not None else str(PROJECT_OFFLOAD_DIR),
+                         metavar="DIR", help=proxy_offload_help)
+    p_proxy.add_argument("--no-offload", action="store_true",
+                         help="Do not offload: without a recoverable original, tail pruning stays near-lossless")
     p_proxy.add_argument("--port", type=int, default=4000, help="Local port (default: 4000)")
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_proxy.add_argument("--epoch-threshold", type=int, default=500,
@@ -372,19 +432,33 @@ def main(argv: list[str] | None = None) -> None:
                               "(in memory, LRU) so cached prefixes are replayed exactly and only new messages are "
                               "pruned. 0 disables it (default: 128)")
     p_proxy.add_argument("--prefix-ttl", type=float, default=3600.0, metavar="SECONDS",
-                         help="Forget a tracked conversation after this many idle seconds (default: 3600)")
+                         help="Drop a tracked conversation from memory after this many idle seconds; a saved "
+                              "record is reloaded from --prefix-state-dir when it comes back (default: 3600)")
+    p_proxy.add_argument("--prefix-state-dir", default=os.environ.get("VEXEL_STATE_DIR", str(DEFAULT_STATE_DIR)),
+                         metavar="DIR",
+                         help="Save tracked prefixes here (atomic writes, kept 7 days, at most 512 files) so a "
+                              "restarted proxy replays exactly what it sent before. '' keeps them in memory only; "
+                              "then history from before a restart is passed through unpruned "
+                              f"(default: $VEXEL_STATE_DIR or {DEFAULT_STATE_DIR})")
 
     p_wrap = sub.add_parser("wrap", help="Run a command and prune its output")
-    p_wrap.add_argument("--max-lines", type=int, default=80, help="Max output lines")
+    p_wrap.add_argument("--max-lines", type=int, default=80,
+                        help="Line budget for non-error lines (default: 80). Distinct error / traceback lines are "
+                             "always kept unless the full output was offloaded")
+    p_wrap.add_argument("--offload-dir", default=offload_default, metavar="DIR", help=offload_help)
     p_wrap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (after --)")
 
     sub.add_parser("hook-post-tool", help="Deprecated no-op (kept so hooks installed by v0.3.0 exit cleanly)")
 
     p_install = sub.add_parser(
-        "install", help="Install Vexel rules / skills for Cursor and Claude Code (and remove v0.3.0 hooks)"
+        "install",
+        help="Install the Vexel skill for Claude Code / Cursor; refreshes files an earlier version wrote and "
+             "removes v0.3.0 hooks and the old always-on Cursor rule",
     )
     p_install.add_argument("--global", dest="is_global", action="store_true", help="Install to home directory")
     p_install.add_argument("--target", choices=["cursor", "claude", "all"], default="all", help="IDE target")
+    p_install.add_argument("--force", action="store_true",
+                           help="Also replace skill files that were not written by vexel install")
 
     sub.add_parser("stats", help="Show cumulative token savings")
 

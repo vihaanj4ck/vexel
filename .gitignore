@@ -85,4 +85,7 @@ backend/tests/.pytest_basetemp/
 .cursor/rules/vexel.mdc
 .cursor/skills/vexel/
 
+# Project-local Vexel offload files written by `vexel proxy`
+.vexel/
+
 benchmarks/results/latest.json

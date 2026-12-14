@@ -1,5 +1,7 @@
 # Live controlled comparison: observed, not a general benchmark
 
+> **Archived (v0.3.2).** This records a historical, mostly rate-limited comparison of the backend optimizer under a model configuration that no longer exists. It is not evidence for the current backend or for `vexel-cli`. Current measurements are in the [repository README](../../README.md).
+
 Source: observed live tool results and the measurements documented below. The temporary repetition JSON was discarded by the sandbox during code generation and is not available as an evidence artifact. This is the `null-config-crash` controlled debugging fixture, not a verified repair of a real application. The runs used `gemini-3-flash-preview`, temperature 0, up to three steps **per arm**, `use_analyzer=true`, and four attempted baseline-versus-Vexel pairs via `POST /v1/demo/run` in `execution_mode="llm"` (with `attempt_llm=false`). The arms run independently. Only **one of four attempted pairs** completed both arms successfully; repetitions 2, 3, and 4 encountered provider `rate_limited` failures. Do not treat attempted pairs as successful replicates.
 
 ## Repetition 1 — the only comparable pair
