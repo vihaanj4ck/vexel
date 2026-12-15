@@ -21,6 +21,17 @@ The proxy applies a filter only to a tool result it can offload first, so
 the verbatim original stays one pointer away, and only when the filter saves
 at least `MIN_SAVING_SHARE` of the block and `MIN_SAVING_TOKENS` tokens:
 small error messages are always sent raw.
+
+Failing test runs get a much higher floor. When a tool result is flagged as
+an error (`is_error`) and is pytest or jest / vitest output (`TEST_ORDER_KINDS`),
+it is rewritten only if that saves at least `MIN_ERROR_TEST_SAVING_TOKENS`
+(4,000) tokens. Dropping the passing lines of a failing run also drops the
+execution order around the failure (which tests ran before it, in what
+order), and order-dependent failures (shared state, fixtures, test
+pollution) are diagnosed from exactly that. Below the floor the output is
+sent verbatim. Above it, the trimmed text says that the full execution order
+is in the offloaded file and can be searched with Grep. Passing runs and
+failing tsc / cargo / build logs keep the `MIN_SAVING_TOKENS` floor.
 """
 
 from __future__ import annotations
@@ -33,6 +44,10 @@ from vexel_cli.core import ERROR_RE, _approx_tokens, _collapse_runs
 
 MIN_SAVING_SHARE = 0.15
 MIN_SAVING_TOKENS = 120
+# Failing pytest / jest runs: execution order matters for diagnosis, so trim
+# only when it pays off a lot (see the module docstring).
+MIN_ERROR_TEST_SAVING_TOKENS = 4_000
+TEST_ORDER_KINDS = frozenset({"pytest", "jest"})
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # `path/to/file.ext:12` / `file.ts(12,5)` / `File "x.py", line 3` / `--> src/main.rs:4:5`
@@ -239,7 +254,25 @@ def filter_output(text: str, kind: str | None = None) -> FilterResult | None:
     return FilterResult(kind, filtered, dropped, deduped, _approx_tokens(text), _approx_tokens(filtered))
 
 
-def worthwhile(before: int, after: int, *, share: float = MIN_SAVING_SHARE, tokens: int = MIN_SAVING_TOKENS) -> bool:
-    """Is replacing a block worth it: saves >= `share` of it and >= `tokens`?"""
+def min_saving_tokens(kind: str | None = None, *, is_error: bool = False) -> int:
+    """The token floor a rewrite must save: `MIN_ERROR_TEST_SAVING_TOKENS` for
+    a failing (`is_error`) test run whose execution order matters
+    (`TEST_ORDER_KINDS`), else `MIN_SAVING_TOKENS`."""
+    return MIN_ERROR_TEST_SAVING_TOKENS if is_error and kind in TEST_ORDER_KINDS else MIN_SAVING_TOKENS
+
+
+def worthwhile(
+    before: int,
+    after: int,
+    *,
+    share: float = MIN_SAVING_SHARE,
+    tokens: int | None = None,
+    kind: str | None = None,
+    is_error: bool = False,
+) -> bool:
+    """Is replacing a block worth it: saves >= `share` of it and >= `tokens`?
+    With `tokens` unset, the floor is `min_saving_tokens(kind, is_error=is_error)`,
+    which is `MIN_SAVING_TOKENS` (120) unless this is a failing test run."""
+    floor = min_saving_tokens(kind, is_error=is_error) if tokens is None else tokens
     saved = before - after
-    return saved >= tokens and saved >= before * share
+    return saved >= floor and saved >= before * share

@@ -4,7 +4,7 @@
 
 *Local Claude Code cost & cache-break forensics, plus safe, error-aware tail trimming. MIT licensed. No account, no cloud gateway: one local proxy on `127.0.0.1`.*
 
-- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.4.0`)
+- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.4.1`)
 - **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app) (a separate demo of the backend optimizer)
 - **Repository:** [github.com/vihaanj4ck/vexel](https://github.com/vihaanj4ck/vexel)
 
@@ -131,7 +131,7 @@ Vexel runs a deterministic triage pass (`KEEP` / `COMPRESS` / `DROP`): no model 
 1. **Immutable system prefix.** `tools`, `system`, leading `system` / `developer` messages and pinned constraints are never changed or dropped.
 2. **Exact-byte deduplication only.** A tool result or assistant message becomes a stub only if it is byte-for-byte identical to an earlier one, at least 40 tokens long, and the stub is shorter. The stub names its source. Two traces that differ by one line number are never merged.
 3. **Explicit, recoverable elision.** Repeated lines become `[×N]` and skipped spans become `[... N lines omitted ...]`. Lossy trimming happens only after the original was written to the offload directory (the pointer is appended). If that write fails, the block is sent untrimmed. Content is never redacted or summarized.
-4. **Errors are kept, noise is not.** User messages, `tool_use`, `thinking` / `redacted_thinking`, images and every `cache_control` marker pass through untouched. A new tool result, including an `is_error` one, is trimmed only if all of these hold: offload is on, the verbatim original was written to disk first, and the trim saves at least 15% and 120 tokens. Every error line, stack frame, assertion diff and `file:line` pointer stays in place. Command-specific filters recognize pytest, jest / vitest, cargo, tsc and npm / vite / webpack output and drop only what they know is noise: passing tests, progress bars, download chatter and repeated warnings (`[×N]`). Each drop is marked, e.g. `[vexel: 118 passing/skipped/progress lines omitted]`. Without offload, an `is_error` result is never changed.
+4. **Errors are kept, noise is not.** User messages, `tool_use`, `thinking` / `redacted_thinking`, images and every `cache_control` marker pass through untouched. A new tool result, including an `is_error` one, is trimmed only if all of these hold: offload is on, the verbatim original was written to disk first, and the trim saves at least 15% and 120 tokens. A failing (`is_error`) pytest or jest / vitest run must save at least **4,000** tokens: below that it is sent verbatim, so the agent sees the full execution order without an extra turn to read the offloaded original back (see [the failing-test floor](#the-failing-test-floor-v041)). Every error line, stack frame, assertion diff and `file:line` pointer stays in place. Command-specific filters recognize pytest, jest / vitest, cargo, tsc and npm / vite / webpack output and drop only what they know is noise: passing tests, progress bars, download chatter and repeated warnings (`[×N]`). Each drop is marked, e.g. `[vexel: 118 passing/skipped/progress lines omitted]`. Without offload, an `is_error` result is never changed.
 
 ### Cost and cache-break forensics
 
@@ -189,7 +189,7 @@ Since v0.4.0 this route uses the same tail-only `PrefixTracker`. Messages sent b
 
 ### Live Overnight Test (Claude Code / Anthropic API)
 
-*Measured with v0.3.1 / v0.3.2. It has not been re-run with v0.4.0 (see the last bullet below).*
+*Measured with v0.3.1 / v0.3.2. It has not been re-run with v0.4.x (see the last bullet below).*
 
 Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl 36000 --offload-dir .vexel/offload`) across **10 sequential phases** of one `--continue` session to build **PulseQueue** from scratch: a local task queue and DAG workflow engine (FastAPI, SQLite WAL, CLI, React/TypeScript dashboard; 43 source files, 9,532 LOC, 426 passing `pytest` tests, clean `ruff`, `mypy` and Vite build).
 
@@ -212,7 +212,7 @@ Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl
   - The session had no byte-identical repeated tool outputs (zero exact duplicates of 40 tokens or more), so deduplication had nothing to do.
   - The 8 failing command results were `is_error` blocks, which v0.3 skipped by design.
   - Everything saved came from offloading and trimming 7 large passing outputs. With offload off, the same replay saves nothing.
-  - v0.4.0 also trims large `is_error` output behind an offload, and its filters drop more passing-test noise, so it would save somewhat more on this session. The session was dominated by code Claude wrote, so expect a small single-digit percentage at most. This has not been measured.
+  - v0.4.x also trims large `is_error` output behind an offload (failing test runs only above the 4,000-token floor), and its filters drop more passing-test noise, so it would save somewhat more on this session. The session was dominated by code Claude wrote, so expect a small single-digit percentage at most. This has not been measured.
   - The range comes from two estimates. The low end ($0.093) replays the transcript through the v0.3.2 pruner. The high end ($0.114) prices the token counts the v0.3.1 proxy logged. Both price removed tail tokens as one 1-hour cache write plus a cache read on each later request.
 - **The token gap.** The v0.3.1 proxy logged 5.36M cumulative conversation tokens (−9.54%), while Anthropic reported 35.6M cache-read tokens. Claude Code's system prompt and tool schemas explain part of the gap. The rest is that v0.3.1's counter left out `tool_use` inputs and `thinking` blocks, which made its percentages look larger than they were. v0.3.2 counts both, as unprunable tokens.
 - **Invariant recall is not a Vexel result.** The 8 Phase-1 invariants lived in user messages, which Vexel never edits, and they crossed one Claude Code auto-compaction. The recall shows that Vexel did not get in the way. It does not show that Vexel's pruning preserved anything.
@@ -228,32 +228,33 @@ Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl
 
 Offloading is on, failing commands are sent with `is_error: true` (as Claude Code does), and every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.05× and the rest as a cache write at 1.25× (5-minute TTL) or 2× (1-hour TTL). The dry-run fails if any arm rewrites an already-sent prefix, loses one of the 10 facts, or leaves an offload pointer that does not read back the original.
 
-**Conversation tail only** (what Vexel can prune), v0.4.0:
+**Conversation tail only** (what Vexel can prune), v0.4.1:
 
 | Arm | Input tokens | Reduction | Cost, 5-min writes | Cost, 1-hour writes | Prefix rewrites | Facts visible | Pointers verified |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline | 124,240 | — | 45,866 | 70,649 | 0 | 10 / 10 | — |
-| vexel-chat | 53,744 | 56.7% | 17,431 (−62.0%) | 26,645 (−62.3%) | **0** (v0.3.2: 2) | 10 / 10 | 10 / 10 |
-| **vexel-messages** | **57,826** | **53.5%** | **20,085 (−56.2%)** | **30,829 (−56.4%)** | **0** | **10 / 10** | **10 / 10** |
+| vexel-chat | 72,146 | 41.9% | 25,712 (−43.9%) | 39,526 (−44.1%) | **0** (v0.3.2: 2) | 10 / 10 | 8 / 8 |
+| **vexel-messages** | **76,228** | **38.6%** | **28,366 (−38.2%)** | **43,710 (−38.1%)** | **0** | **10 / 10** | **8 / 8** |
 | stateless-messages | 124,240 | 0.0% | 45,866 (±0%) | 70,649 (±0%) | 0 | 10 / 10 | — |
 
 Per task on `vexel-messages`, tokens / cost:
 
-| Task | v0.3.2 | v0.4.0 |
+| Task | v0.3.2 | v0.4.1 |
 | --- | ---: | ---: |
 | build-log | 0% / 0% | 86.7% / −87.7% |
-| pytest-noise | 0% / 0% | 78.0% / −78.5% |
 | traceback-keyerror | 1.1% | 48.5% / −49.1% |
 | repeated-file-reads | 35.0% / −44.7% | 35.0% / −44.7% |
 | multi-file-navigation | 34.6% / −30.6% | 34.6% / −30.6% |
+| pytest-noise | 0% / 0% | 0% / 0% (v0.4.0: 78.0% / −78.5%) |
 | regression-hunt | 0% / 0% | 0% / 0% |
 
-**Why v0.4.0 is so much higher here, and why that is not a real-world number:**
+**Why v0.4.x is higher than v0.3.2 here, and why that is not a real-world number:**
 
-- **Almost all of the gain is failing output.** The pytest-noise, build-log and traceback tasks are dominated by large `is_error` results: 100+ `PASSED` lines around one failure, an npm/vite build with hundreds of progress and download lines, a traceback re-run several times. v0.3.2 never touched them. v0.4.0 writes each one to the offload directory first, then keeps every error line, frame, assertion and `file:line` and drops the noise. Tasks without such output (file reads, navigation, regression hunt) are unchanged.
+- **Almost all of the gain is failing output.** The build-log and traceback tasks are dominated by large `is_error` results: an npm/vite build with hundreds of progress and download lines, a traceback re-run several times. v0.3.2 never touched them. v0.4.x writes each one to the offload directory first, then keeps every error line, frame, assertion and `file:line` and drops the noise. Tasks without such output (file reads, navigation, regression hunt) are unchanged.
+- **pytest-noise is back to 0% on purpose.** Its failing runs (100+ `PASSED` lines around one failure) save less than 4,000 tokens each, so v0.4.1 sends them verbatim. v0.4.0 trimmed them (78.0% here, −14.2% net cost below), but in live runs that cost more than it saved: see [the failing-test floor](#the-failing-test-floor-v041).
 - **The tasks are scripted to be noisy.** They show what the filters do to that kind of output. They do not show how much of a real session is that kind of output. In the overnight session above it was a small share.
 - **Regression-hunt still saves 0%.** Its outputs are small and distinct, and nothing is trimmed below the 15% / 120-token minimum.
-- **`vexel-chat` now has 0 prefix rewrites**, down from 2. It also dedups one repeated error that `/v1/messages` keeps, so its traceback row differs (59.7%).
+- **`vexel-chat` now has 0 prefix rewrites**, down from 2 in v0.3.2. It also dedups one repeated error that `/v1/messages` keeps, so its traceback row differs (59.7%).
 - v0.3.1 reported 51.2% for a different reason: its benchmark sent failing output without `is_error`, and its chat route cut older tool output to the first sentence. v0.3.2 removed both.
 
 **With Claude Code's fixed prefix.** Claude Code also sends roughly 15,000 tokens of system prompt and tool definitions on every request. Vexel never prunes them, and Anthropic caches them. The benchmark adds them to every arm as a computed projection, not a measurement.
@@ -261,12 +262,25 @@ Per task on `vexel-messages`, tokens / cost:
 | Arm | Net tokens | Net cost | Sonnet 5.5, 5-min / 1-hour writes | Opus 5.5, 5-min / 1-hour writes |
 | --- | ---: | ---: | ---: | ---: |
 | Baseline | — | — | $0.3662 / $0.5508 | $0.7324 / $1.1015 |
-| vexel-chat | 10.4% | −15.7% | $0.3093 (−15.5%) / $0.4627 (−16.0%) | $0.6186 (−15.5%) / $0.9255 (−16.0%) |
-| **vexel-messages** | **9.8%** | **−14.2%** | **$0.3146 (−14.1%) / $0.4711 (−14.5%)** | **$0.6293 (−14.1%) / $0.9422 (−14.5%)** |
+| vexel-chat | 7.7% | −11.1% | $0.3259 (−11.0%) / $0.4885 (−11.3%) | $0.6518 (−11.0%) / $0.9770 (−11.3%) |
+| **vexel-messages** | **7.1%** | **−9.6%** | **$0.3312 (−9.6%) / $0.4969 (−9.8%)** | **$0.6624 (−9.6%) / $0.9938 (−9.8%)** |
 
-(v0.3.2: vexel-messages 2.2% / −2.4%.) Dollars include output tokens at list prices (Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20 per MTok in / out). These are short sessions of 5–7 requests. Over a longer session the fixed prefix stays a small cache read each turn while the prunable tail keeps growing.
+(vexel-messages was 2.2% / −2.4% in v0.3.2, and 9.8% / −14.2% in v0.4.0 before the failing-test floor.) Dollars include output tokens at list prices (Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20 per MTok in / out). These are short sessions of 5–7 requests. Over a longer session the fixed prefix stays a small cache read each turn while the prunable tail keeps growing.
 
-**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it comes back only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). Here all 10 stay visible in every arm, and all 10 offload pointers read back their originals. Median prune time is about 0.25 ms per request (`/v1/messages`).
+**Visible vs. pointer-recoverable evidence.** The dry-run checks that each of the 10 facts a task's answer needs survives. A fact is **visible** if it is still in the final context the model reads. It is **via pointer only** if it comes back only when the model follows an offload pointer (`[Vexel offloaded N tokens -> PATH]`). Here all 10 stay visible in every arm, and all 8 offload pointers read back their originals. Median prune time is about 0.18 ms per request (`/v1/messages`).
+
+#### The failing-test floor (v0.4.1)
+
+A failing pytest or jest / vitest run flagged `is_error` is trimmed only if that saves at least 4,000 tokens. Smaller failing runs are sent verbatim, with every `PASSED` line in place.
+
+The order in which tests ran is what diagnoses order-dependent failures: shared state, fixture leaks, one test polluting the next. When v0.4.0 dropped the passing lines of a small failing suite, the agent often followed the offload pointer to read that order back. Each such recovery is an extra tool call and an extra turn, and on a small suite it costs more than the trim saved. Above 4,000 tokens the trim still pays, and the trimmed text says so above the pointer: `[vexel: failing test run trimmed; the full execution order (every test, in run order) is in the offloaded file below - search it with Grep]`. Passing test runs, and failing tsc / cargo / npm / vite build logs, keep the 120-token floor.
+
+**Live A/B verification.** The suite had 193 pytest tests. Six of them leaked state, forming 3 decoy pairs that all fail with the same assertion (`115 == 100`). A deterministic SHA-256 shuffle in `conftest.py` meant neither grep nor file names could reveal the order the tests ran in. Each pair was one run of plain `claude` and one of `vexel claude`, both on `claude-opus-5-5`. Both arms solved every run with the exact root cause, and neither had a cache break.
+
+| Version | Pairs | Baseline | Vexel | `.vexel/offload/` read |
+| --- | ---: | ---: | ---: | ---: |
+| v0.4.0 | 4 | $0.4444 | $0.4752 (+6.9%; 22.3 vs 15.3 avg turns) | 4/4 Vexel runs |
+| v0.4.1 | 3 | $0.4639 | $0.4604 (−0.7%; Vexel won 2/3 pairs) | 0/3 Vexel runs |
 
 ```bash
 # offline, deterministic, CI-safe
@@ -294,7 +308,7 @@ These exercise correctness under load (no errors, no prefix rewrites, constraint
 
 The live column predates v0.3.2, whose chat route no longer cuts older tool output to its first sentence. Expect lower savings on 0.3.2, as the offline column shows.
 
-**Synthetic debugging traces** (`benchmarks/run_benchmark.py`): 10 traces replayed as 200 requests through the stateless chat pruner (`vexel prune`, `vexel proxy --stateless-chat`), epoch threshold 500, no offload. That path is unchanged in v0.4.0.
+**Synthetic debugging traces** (`benchmarks/run_benchmark.py`): 10 traces replayed as 200 requests through the stateless chat pruner (`vexel prune`, `vexel proxy --stateless-chat`), epoch threshold 500, no offload. That path is unchanged in v0.4.x.
 
 | Metric | Result |
 | --- | --- |
@@ -388,7 +402,7 @@ Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://local
 
 `.github/workflows/ci.yml` runs on every push and pull request to `main`:
 
-- **CLI tests** (`cli/tests`, Linux and Windows, Python 3.10–3.13): 268 passed, 1 skipped locally for v0.4.0 (Windows, Python 3.11; v0.3.2: 165 passed, 1 skipped);
+- **CLI tests** (`cli/tests`, Linux and Windows, Python 3.10–3.13): 279 passed, 1 skipped locally for v0.4.1 (Windows, Python 3.11; v0.3.2: 165 passed, 1 skipped);
 - **backend tests** (`backend/tests`): 675 passed, 5 skipped;
 - the offline benchmarks, including the agent benchmark's dry-run checks;
 - the Next.js production build.

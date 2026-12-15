@@ -14,7 +14,7 @@ from typing import Any, Callable
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
 # recorded prefix: a prefix sent by an older pruner is still replayed exactly as
 # it was sent; only messages appended afterwards are pruned with the new rules.
-PRUNER_VERSION = "0.4.0"
+PRUNER_VERSION = "0.4.1"
 
 SECRET = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*)"
@@ -796,8 +796,15 @@ def apply_patch(msg: dict[str, Any], patch: Patch) -> dict[str, Any]:
     return out
 
 
+# Above the pointer of a trimmed failing pytest / jest run (filters.TEST_ORDER_KINDS).
+TEST_ORDER_NOTE = (
+    "[vexel: failing test run trimmed; the full execution order (every test, in run order) "
+    "is in the offloaded file below - search it with Grep]"
+)
+
+
 def _offload_rewrite(
-    text: str, tokens: int, offload: Any, *, error: bool, max_lines: int
+    text: str, tokens: int, offload: Any, *, error: bool, max_lines: int, is_error: bool = False
 ) -> tuple[str, str, str | None] | None:
     """Lossy rewrite of one tail tool result, applied only once the verbatim
     original is written to `offload`: (rendered text ending with the pointer,
@@ -810,20 +817,27 @@ def _offload_rewrite(
     An unrecognized error result (`error`) gets the same diagnostic-keeping
     trim. Either rewrite must save >= 15% and >= 120 tokens, so short error
     messages always stay raw. An unrecognized non-error log is trimmed as in
-    v0.3 (it must save >= 10%)."""
+    v0.3 (it must save >= 10%).
+
+    `is_error` is the tool result's own error flag. A failing pytest / jest run
+    must save >= `filters.MIN_ERROR_TEST_SAVING_TOKENS` (4,000) by either
+    route, so its execution order is sent verbatim unless trimming pays off a
+    lot; when it is trimmed, `TEST_ORDER_NOTE` precedes the pointer."""
     from vexel_cli import filters  # local import: filters imports this module
 
     body: str | None = None
     name: str | None = None
     result = filters.filter_output(text)
+    kind = result.kind if result is not None else None
     if result is not None:
         lines = result.text.splitlines(keepends=True)
         candidate = "".join(_trim(lines, max_lines, protect=filters.is_diagnostic))
-        if filters.worthwhile(tokens, _approx_tokens(candidate)):
-            body, name = candidate, result.kind
+        if filters.worthwhile(tokens, _approx_tokens(candidate), kind=kind, is_error=is_error):
+            body, name = candidate, kind
     if body is None and error:
+        # `kind` again: a failing test run the filter declined keeps its higher floor here too.
         trimmed = prune_text(text, max_lines=max_lines, protect_errors=True, protect=filters.is_diagnostic)
-        if filters.worthwhile(tokens, trimmed["after_tokens"]):
+        if filters.worthwhile(tokens, trimmed["after_tokens"], kind=kind, is_error=is_error):
             body, name = trimmed["pruned"], "error_trim"
     elif body is None:
         trimmed = prune_text(text, max_lines=max_lines, protect_errors=False)
@@ -834,6 +848,8 @@ def _offload_rewrite(
     pointer = offload.offload(text, tokens)  # trim only once the original is safely on disk
     if not pointer:
         return None
+    if is_error and kind in filters.TEST_ORDER_KINDS:
+        body = body.rstrip("\n") + "\n" + TEST_ORDER_NOTE
     return body.rstrip("\n") + "\n" + pointer, pointer, name
 
 
@@ -921,7 +937,8 @@ def prune_anthropic_tail(
                 elif tokens >= tail_min_tokens:
                     if offload is not None:
                         # Lossy, kept only if the verbatim original is written first.
-                        rewrite = _offload_rewrite(text, tokens, offload, error=False, max_lines=tail_max_lines)
+                        rewrite = _offload_rewrite(text, tokens, offload, error=False, max_lines=tail_max_lines,
+                                                   is_error=False)
                         if rewrite is not None:
                             rendered, pointer, used_filter = rewrite
                             action, reason = "COMPRESS", "offloaded"
@@ -932,7 +949,8 @@ def prune_anthropic_tail(
                 seen.setdefault(text, _tool_use_id(msg, block))
             elif role == "tool" and kind == "error" and offload is not None and text.strip():
                 # is_error: only with a recoverable original; otherwise sent as received.
-                rewrite = _offload_rewrite(text, tokens, offload, error=True, max_lines=tail_max_lines)
+                rewrite = _offload_rewrite(text, tokens, offload, error=True, max_lines=tail_max_lines,
+                                           is_error=True)  # the block's own is_error flag
                 if rewrite is not None:
                     rendered, pointer, used_filter = rewrite
                     action, reason = "COMPRESS", "offloaded"
@@ -1058,7 +1076,9 @@ def prune_chat_tail(
                         offload, "COMPRESS", "duplicate_stubbed", duplicate_stub(seen[text]), text, tokens
                     )
                 elif offload is not None and (error or tokens >= tail_min_tokens):
-                    rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines)
+                    # Chat `tool` messages carry no error flag: the error-text check stands in for it.
+                    rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines,
+                                               is_error=error)
                     if rewrite is not None:
                         rendered, pointer, used_filter = rewrite
                         action, reason = "COMPRESS", "offloaded"

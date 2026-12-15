@@ -26,10 +26,11 @@ from vexel_cli.proxy import create_app  # noqa: E402
 UPSTREAM = "https://upstream.test/v1"
 
 NOISY = "\n".join(
-    [f"tests/test_mod_{i}.py::test_case_{i} PASSED" for i in range(120)]
+    # 600 passing lines: a failing run must save >= 4,000 tokens to be trimmed (v0.4.1).
+    [f"tests/test_mod_{i}.py::test_case_{i} PASSED" for i in range(600)]
     + ["FAILED tests/test_core.py::test_flush - AssertionError: assert 3 == 4",
        "  File \"src/core.py\", line 88, in flush", "E   assert 3 == 4",
-       "=== 1 failed, 120 passed in 4.20s ==="]
+       "=== 1 failed, 600 passed in 4.20s ==="]
 )
 LISTING = "Listing src/. " + "module alpha beta gamma delta epsilon. " * 60
 
@@ -89,7 +90,7 @@ def test_multi_turn_chat_never_rewrites_a_sent_prefix(proxy):
     # And the tail was actually trimmed: the pytest noise never reached the upstream whole.
     last = upstream.bodies[-1]["messages"]
     sent_text = "\n".join(m["content"] or "" for m in last)
-    assert sent_text.count("PASSED") < 120 and "AssertionError: assert 3 == 4" in sent_text
+    assert sent_text.count("PASSED") < 600 and "AssertionError: assert 3 == 4" in sent_text
     assert 'File "src/core.py", line 88' in sent_text and "[vexel" in sent_text
 
 

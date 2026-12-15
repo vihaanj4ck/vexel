@@ -264,7 +264,7 @@ def test_error_result_is_untouched_without_offload():
 
 def test_error_result_is_untouched_when_the_offload_write_fails(tmp_path):
     warnings: list[str] = []
-    body = _convo(pytest_verbose())
+    body = _convo(pytest_verbose(600))  # big enough to clear the v0.4.1 failing-test floor
     result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(_unwritable(tmp_path),
                                                                              warn=warnings.append))
     assert _result_block(result) == body["messages"][2]["content"][0]
@@ -272,7 +272,7 @@ def test_error_result_is_untouched_when_the_offload_write_fails(tmp_path):
 
 
 def test_error_result_is_filtered_only_behind_a_verified_pointer(tmp_path):
-    raw = pytest_verbose()
+    raw = pytest_verbose(600)  # saves > 4,000 tokens: the v0.4.1 failing-test floor
     body = _convo(raw)
     result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(tmp_path / "off"))
     block = _result_block(result)
@@ -337,3 +337,126 @@ def test_a_joined_session_never_filters_existing_error_history(tmp_path):
 def test_markers_are_plain_ascii_brackets():
     out = filter_output(pytest_verbose()).text
     assert "[vexel: " in out and "passing/skipped/progress lines omitted]" in out
+
+
+# ---- v0.4.1: failing test runs keep their execution order --------------------------------
+#
+# Dropping the PASSED lines of a *failing* pytest / jest run also drops the order
+# the tests ran in, which is what diagnoses order-dependent failures (shared
+# state, fixtures, test pollution). Such a run is trimmed only if that saves
+# >= 4,000 tokens; everything else keeps the 120-token floor.
+
+from vexel_cli import filters  # noqa: E402
+from vexel_cli.core import TEST_ORDER_NOTE, prune_chat_tail  # noqa: E402
+
+
+def passing_pytest(n: int) -> str:
+    lines = ["============================= test session starts ==============================",
+             "platform linux -- Python 3.12.4, pytest-8.3.2, pluggy-1.5.0", f"collecting ... collected {n} items", ""]
+    lines += [f"tests/test_api.py::test_endpoint_{i:03d} PASSED{' ' * 8}[{(i + 1) * 100 // n:3d}%]" for i in range(n)]
+    lines += ["", f"============================== {n} passed in 3.20s =============================="]
+    return "\n".join(lines) + "\n"
+
+
+def _offloaded_files(directory: Path) -> list[Path]:
+    return [p for p in directory.iterdir() if p.suffix == ".txt"] if directory.exists() else []
+
+
+def test_min_saving_tokens_and_worthwhile_floors():
+    assert filters.MIN_ERROR_TEST_SAVING_TOKENS == 4_000 and filters.TEST_ORDER_KINDS == {"pytest", "jest"}
+    for kind in ("pytest", "jest"):
+        assert filters.min_saving_tokens(kind, is_error=True) == 4_000
+        assert filters.min_saving_tokens(kind, is_error=False) == 120
+    for kind in ("tsc", "cargo", "build", None):
+        assert filters.min_saving_tokens(kind, is_error=True) == 120
+    assert filters.min_saving_tokens() == 120
+    # Backwards compatible: the positional form and an explicit `tokens` behave as before.
+    assert worthwhile(1_000, 800) and not worthwhile(1_000, 900)
+    assert worthwhile(1_000, 800, tokens=150) and not worthwhile(1_000, 800, tokens=300)
+    assert not worthwhile(6_000, 3_000, kind="pytest", is_error=True)  # saves 3,000 < 4,000
+    assert worthwhile(10_000, 5_000, kind="jest", is_error=True)
+    assert worthwhile(6_000, 3_000, kind="pytest", is_error=False)
+    assert worthwhile(6_000, 3_000, kind="pytest", is_error=True, tokens=120)  # explicit floor wins
+
+
+def test_small_failing_pytest_run_is_sent_verbatim(tmp_path):
+    raw = pytest_verbose(65)
+    assert 1_300 < _approx_tokens(raw) < 1_700  # ~1.5k tokens; the filter alone would save ~850
+    body = _convo(raw, is_error=True)
+    result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(tmp_path / "off"))
+    assert _result_block(result) == body["messages"][2]["content"][0]  # execution order intact
+    assert result["offloaded_blocks"] == 0 and not _offloaded_files(tmp_path / "off")
+
+
+def test_small_passing_pytest_run_is_still_trimmed(tmp_path):
+    raw = passing_pytest(110)
+    assert 1_300 < _approx_tokens(raw) < 1_700
+    result = prune_anthropic_tail(copy.deepcopy(_convo(raw, is_error=False)), [], offload=Offloader(tmp_path / "off"))
+    content = _result_block(result)["content"]
+    assert content.count("PASSED") < 110 and "110 passed in 3.20s" in content
+    assert TEST_ORDER_NOTE not in content
+    pointers = find_pointers(content)
+    assert len(pointers) == 1 and read_pointer(pointers[0]) == raw
+
+
+def test_the_is_error_flag_decides_not_the_text(tmp_path):
+    raw = pytest_verbose(65)  # contains FAILED, but the tool result is not flagged is_error
+    result = prune_anthropic_tail(copy.deepcopy(_convo(raw, is_error=False)), [], offload=Offloader(tmp_path / "off"))
+    content = _result_block(result)["content"]
+    assert content != raw and find_pointers(content) and TEST_ORDER_NOTE not in content
+
+
+def test_large_failing_pytest_run_is_trimmed_with_an_execution_order_note(tmp_path):
+    raw = pytest_verbose(600)
+    assert filter_output(raw).saved_tokens >= 4_000
+    body = _convo(raw, is_error=True)
+    result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(tmp_path / "off"))
+    block = _result_block(result)
+    content = block["content"]
+    assert block["is_error"] is True and result["offloaded_blocks"] == 1
+    lines = content.rstrip("\n").splitlines()
+    pointers = find_pointers(content)
+    assert len(pointers) == 1 and lines[-1] == pointers[0] and read_pointer(pointers[0]) == raw
+    assert lines[-2] == TEST_ORDER_NOTE and "Grep" in TEST_ORDER_NOTE and "execution order" in TEST_ORDER_NOTE
+    for needle in ("E       KeyError: 'GATEWAY_URL'", "E         + {'id': 1, 'total': 18}", "tests/test_api.py:41",
+                   "tests/conftest.py:14: KeyError", "1 failed, 594 passed, 6 skipped, 1 error"):
+        assert needle in content
+
+
+@pytest.mark.parametrize("make", [jest_run, vitest_run], ids=["jest", "vitest"])
+def test_small_failing_jest_runs_are_sent_verbatim(make, tmp_path):
+    raw = make()
+    assert filter_output(raw).kind == "jest" and 120 < filter_output(raw).saved_tokens < 4_000
+    body = _convo(raw, is_error=True)
+    result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(tmp_path / "off"))
+    assert _result_block(result) == body["messages"][2]["content"][0]
+
+
+@pytest.mark.parametrize("make, kind", [(tsc_build, "tsc"), (cargo_build, "cargo"), (npm_install, "build")])
+def test_failing_build_logs_keep_the_120_token_floor(make, kind, tmp_path):
+    raw = make()
+    res = filter_output(raw)
+    assert res.kind == kind and 120 <= res.saved_tokens < 4_000  # would be refused under the test floor
+    result = prune_anthropic_tail(copy.deepcopy(_convo(raw, is_error=True)), [], offload=Offloader(tmp_path / "off"))
+    content = _result_block(result)["content"]
+    assert content != raw and TEST_ORDER_NOTE not in content
+    pointers = find_pointers(content)
+    assert len(pointers) == 1 and read_pointer(pointers[0]) == raw
+    decision = next(d for d in result["decisions"] if d["message_index"] == 2)
+    assert decision["filter"] == kind
+
+
+def test_chat_route_applies_the_same_floor(tmp_path):
+    def tool(content: str) -> list[dict]:
+        return [{"role": "user", "content": "run the tests"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": content}]
+
+    small = pytest_verbose(65)
+    out = prune_chat_tail(tool(small), [], offload=Offloader(tmp_path / "a"))
+    assert out["messages"][-1]["content"] == small
+    big = pytest_verbose(600)
+    out = prune_chat_tail(tool(big), [], offload=Offloader(tmp_path / "b"))
+    sent = out["messages"][-1]["content"]
+    assert TEST_ORDER_NOTE in sent and read_pointer(find_pointers(sent)[0]) == big
