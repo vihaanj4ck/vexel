@@ -73,8 +73,9 @@ DEFAULT_EPOCH_THRESHOLD = 500
 DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
 RECENCY_TAIL = 4
 # Running a tool or reading a reply takes longer than httpx's default of 5 seconds, after
-# which every turn would pay for a new TLS handshake.
-KEEPALIVE_SECONDS = 300.0
+# which every turn would pay for a new TLS handshake. Much longer, and a router may have
+# silently dropped the connection by the time it is used again.
+KEEPALIVE_SECONDS = 60.0
 
 # Only these request headers reach the upstream (lower-case).
 FORWARD_HEADERS = (

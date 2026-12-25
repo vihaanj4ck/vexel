@@ -112,7 +112,7 @@ def test_cookies_are_passed_on_one_by_one_and_never_kept(path, stream):
     assert not any("cookie" in r.headers for r in upstream.requests)
 
 
-def test_idle_connections_are_reused_for_minutes(monkeypatch):
+def test_idle_connections_are_reused_for_a_minute(monkeypatch):
     from httpcore._async import http11
 
     late = [0.0]
@@ -129,7 +129,7 @@ def test_idle_connections_are_reused_for_minutes(monkeypatch):
         url = "http://127.0.0.1:%d/" % server.sockets[0].getsockname()[1]
         seen = []
         async with upstream_client() as client:
-            for wait in (0, 200, 280, 400):
+            for wait in (0, 30, 50, 70):
                 late[0] += wait
                 assert (await client.get(url)).text == "ok"
                 seen.append(len(connections))
