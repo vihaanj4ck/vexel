@@ -10,7 +10,7 @@
 
 ---
 
-## What Vexel Does (In Plain English)
+## What Vexel Does
 
 Imagine a consultant who bills **by the word**: not only for what they say, but for every page you hand them. Before every question you hand over the **entire conversation so far**, including the same 40-page log you have already shown them four times. That is how AI coding agents work.
 
