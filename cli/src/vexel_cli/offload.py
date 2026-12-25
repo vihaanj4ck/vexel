@@ -15,23 +15,40 @@ A directory Vexel creates gets a `.gitignore` of `*`, so offloaded tool output
 is never committed by accident. Files are written through an exclusive,
 owner-only temp file and renamed into place, so a planted symlink is replaced,
 never written through.
+
+Files are removed by `vexel clean`, and by a proxy when it starts: those in a
+`.vexel/offload` directory that nothing has used for `VEXEL_OFFLOAD_TTL_DAYS` days
+(30; 0: never) and that no conversation used since then points to. Both only ever delete
+regular files named like an offload file, and follow no links.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import re
+import stat
 import sys
 import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 OFFLOAD_MIN_TOKENS = 200
 # `vexel proxy`'s default offload directory, relative to the working directory.
 PROJECT_OFFLOAD_DIR = Path(".vexel") / "offload"
 
+CLEAN_DAYS = 14.0  # `vexel clean`
+GC_TTL_DAYS = 30.0  # the proxy; $VEXEL_OFFLOAD_TTL_DAYS
+GC_MAX_FILES = 5_000  # per start
+GC_SECONDS = 20.0
+_DAY = 86_400.0
+
+_NAME = re.compile(r"[0-9a-f]{12}\.txt")
 _POINTER = re.compile(r"^\[Vexel offloaded (\d+) tokens -> (.+)\]$")
 
 
@@ -54,6 +71,7 @@ class Offloader:
         self.failed = False  # True once a write has failed
         self._warn = warn or _stderr
         self._ready = False
+        self.lock = threading.Lock()  # a file is not collected while it is being offloaded again
 
     def _prepare(self) -> None:
         if self._ready:
@@ -69,7 +87,9 @@ class Offloader:
 
     def _write(self, path: Path, data: bytes) -> None:
         if path.is_file() and not path.is_symlink():
-            return  # content-addressed: already written
+            with contextlib.suppress(OSError):
+                os.utime(path)  # content-addressed: already written. Its age is the time since its last use
+            return
         fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -89,8 +109,10 @@ class Offloader:
         data = text.encode("utf-8", errors="replace")
         path = self.directory / f"{hashlib.sha256(data).hexdigest()[:12]}.txt"
         try:
-            self._prepare()
-            self._write(path, data)
+            with self.lock:
+                self._prepare()
+                self._write(path, data)
+                self.files.add(path.name)
         except Exception as exc:  # noqa: BLE001 - any failure: keep the block untrimmed
             if not self.failed:
                 self._warn(
@@ -101,7 +123,6 @@ class Offloader:
             return None
         self.count += 1
         self.tokens += tokens
-        self.files.add(path.name)
         return f"[Vexel offloaded {tokens} tokens -> {path}]"
 
     def fingerprint(self) -> str:
@@ -141,3 +162,171 @@ def read_pointer(pointer: str) -> str | None:
         return Path(match.group(2)).read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+# ---- removing old files -----------------------------------------------------------
+
+
+@dataclass
+class Cleaned:
+    files: int = 0
+    bytes: int = 0
+    failed: int = 0  # in use, or not ours to delete
+
+
+def is_link(path: str | os.PathLike[str]) -> bool:
+    """True for a symbolic link and for a Windows junction."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == getattr(
+        stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
+def offload_dir_of(directory: str | os.PathLike[str]) -> Path:
+    """The offload directory of a project (or `directory`, if it is one itself).
+    Raises ValueError if it is reached through a link: its files are elsewhere."""
+    path = Path(directory).expanduser()
+    if path.absolute().parts[-2:] != PROJECT_OFFLOAD_DIR.parts:
+        path = path / PROJECT_OFFLOAD_DIR
+    for part in (path.parent, path):
+        if is_link(part):
+            raise ValueError(f"{part} is a link; nothing was removed")
+    return path
+
+
+def _offload_files(directory: Path, cutoff: float | None) -> Iterator[tuple[Path, int]]:
+    """(path, size) of the offload files last used at `cutoff` or before (None: all)."""
+    with contextlib.suppress(OSError), os.scandir(directory) as entries:
+        for entry in entries:
+            if not _NAME.fullmatch(entry.name):
+                continue
+            with contextlib.suppress(OSError):
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and (cutoff is None or info.st_mtime <= cutoff):
+                    yield Path(entry.path), info.st_size
+
+
+def clean(directory: Path, older_than_days: float | None = CLEAN_DAYS, *, dry_run: bool = False) -> Cleaned:
+    """Remove the offload files in `directory` not used for that many days (None:
+    all of them). Anything else in there is left alone."""
+    done = Cleaned()
+    cutoff = None if older_than_days is None else time.time() - older_than_days * _DAY
+    for path, size in list(_offload_files(directory, cutoff)):
+        try:
+            if not dry_run:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            done.failed += 1
+            continue
+        done.files += 1
+        done.bytes += size
+    return done
+
+
+def _referenced(state_dir: str | os.PathLike[str] | None, cutoff: float, deadline: float) -> set[str] | None:
+    """Names of the offload files that conversations used since `cutoff` point to, or
+    None if that could not be found out (in time)."""
+    names: set[str] = set()
+    if not state_dir:
+        return names
+    pattern = re.compile(_NAME.pattern.encode())
+    try:
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                if time.monotonic() > deadline:
+                    return None
+                if entry.name.endswith(".json"):
+                    with contextlib.suppress(FileNotFoundError):  # expired just now
+                        if entry.stat().st_mtime <= cutoff:
+                            continue
+                        names.update(m.decode() for m in pattern.findall(Path(entry.path).read_bytes()))
+    except FileNotFoundError:
+        return names
+    except OSError:
+        return None
+    return names
+
+
+def ttl_days(warn: Callable[[str], None] = _stderr) -> float:
+    """$VEXEL_OFFLOAD_TTL_DAYS; a value that makes no sense removes nothing."""
+    raw = os.environ.get("VEXEL_OFFLOAD_TTL_DAYS", "").strip()
+    if not raw:
+        return GC_TTL_DAYS
+    with contextlib.suppress(ValueError):
+        days = float(raw)
+        if math.isfinite(days) and days >= 0:
+            return days
+    warn(f"vexel: VEXEL_OFFLOAD_TTL_DAYS={raw!r} is not a number of days; old offload files are kept")
+    return 0.0
+
+
+def collect(offload: Offloader, days: float, state_dir: str | os.PathLike[str] | None = None) -> Cleaned:
+    """Remove files not used for `days` days from a `.vexel/offload` directory, except
+    those offloaded by this process or named in a conversation used since then. Never raises OSError."""
+    done = Cleaned()
+    deadline = time.monotonic() + GC_SECONDS
+    if days <= 0 or offload.directory.parts[-2:] != PROJECT_OFFLOAD_DIR.parts:
+        return done  # a directory the user chose: only `vexel clean` or the user empties it
+    cutoff = time.time() - days * _DAY
+    old = [entry for entry, _ in zip(_offload_files(offload.directory, cutoff), range(GC_MAX_FILES))]
+    keep = _referenced(state_dir, cutoff, deadline) if old else None
+    if keep is None:
+        return done
+    for path, size in old:
+        if time.monotonic() > deadline:
+            break
+        with offload.lock:
+            if path.name in keep or path.name in offload.files:
+                continue
+            try:
+                if path.lstat().st_mtime > cutoff:
+                    continue  # used again since
+                path.unlink()
+            except OSError:  # in use, or already gone: next time
+                done.failed += 1
+                continue
+        done.files += 1
+        done.bytes += size
+    return done
+
+
+def start_collecting(offload: Offloader | None, state_dir: str | os.PathLike[str] | None = None,
+                     log: Callable[[str], None] = _stderr) -> threading.Thread | None:
+    """`collect` in the background, so that a proxy starts as fast as without it."""
+    days = ttl_days(log) if offload is not None else 0.0
+    if offload is None or not days:
+        return None
+
+    def run() -> None:
+        with contextlib.suppress(Exception):
+            done = collect(offload, days, state_dir)
+            if done.files:
+                log(f"vexel: {describe(done, days, offload.directory)}")
+
+    thread = threading.Thread(target=run, name="vexel-offload-gc", daemon=True)
+    thread.start()
+    return thread
+
+
+def _size(n: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1000:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} GB"
+
+
+def describe(done: Cleaned, days: float | None, directory: Path, *, dry_run: bool = False) -> str:
+    """`Removed 18 offload files (4.2 MB) older than 14 days from .vexel/offload`"""
+    with contextlib.suppress(ValueError):
+        directory = directory.absolute().relative_to(Path.cwd())
+    age = "" if days is None else f" older than {days:g} day{'' if days == 1 else 's'}"
+    failed = f"; {done.failed} could not be removed" if done.failed else ""
+    if not done.files:
+        return f"No offload files{age} in {directory.as_posix()}{failed}"
+    files = f"{done.files} offload file{'' if done.files == 1 else 's'} ({_size(done.bytes)}){age}"
+    return f"{'Would remove' if dry_run else 'Removed'} {files} from {directory.as_posix()}{failed}"

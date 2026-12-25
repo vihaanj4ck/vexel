@@ -464,7 +464,7 @@ def _upstream(opts: LaunchOptions, env: dict[str, str]) -> str:
 
 
 def run(argv: list[str], *, stderr: Any = None) -> int:
-    from vexel_cli.offload import PROJECT_OFFLOAD_DIR
+    from vexel_cli.offload import PROJECT_OFFLOAD_DIR, start_collecting
     from vexel_cli.prefix_cache import DEFAULT_STATE_DIR
     from vexel_cli.proxy import build_proxy
 
@@ -493,7 +493,7 @@ def run(argv: list[str], *, stderr: Any = None) -> int:
     if not opts.log_file:
         sweep_logs()
     log = FileLog(log_path)
-    app, stats, _info = build_proxy(None, upstream=upstream, offload_dir=offload_dir or None,
+    app, stats, info = build_proxy(None, upstream=upstream, offload_dir=offload_dir or None,
                                     state_dir=state_dir or None, log=log.write)
     try:
         sock = bind_socket(opts.port)
@@ -509,6 +509,7 @@ def run(argv: list[str], *, stderr: Any = None) -> int:
         proxy.stop()
         log.close()
         return 1
+    start_collecting(info["offload"], state_dir, log.write)
     log.write(f"vexel claude: proxy {proxy.url} -> {upstream}; offload={offload_dir or 'off'}; "
               f"claude={' '.join(command)}")
     env["ANTHROPIC_BASE_URL"] = proxy.url

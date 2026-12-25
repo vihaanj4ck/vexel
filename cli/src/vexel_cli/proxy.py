@@ -634,7 +634,7 @@ def serve(
     the stats store (`stats_path`, default ~/.vexel/stats.json)."""
     import uvicorn
 
-    from vexel_cli.offload import outside
+    from vexel_cli.offload import outside, start_collecting
 
     app, stats, info = build_proxy(
         target, epoch_threshold, upstream, offload_dir, prefix_cache, prefix_ttl, state_dir,
@@ -648,6 +648,7 @@ def serve(
             file=sys.stderr,
             flush=True,
         )
+    start_collecting(offload, state_dir)
     routes = []
     if target:
         routes.append(f"chat/completions -> {target.rstrip('/')}")

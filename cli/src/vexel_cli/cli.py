@@ -1,7 +1,7 @@
 """Vexel CLI — local Claude Code token usage & cache-break forensics plus safe,
 cache-aware tail pruning for LLM agent loops.
 
-Everything runs locally. `vexel prune` / `wrap` / `statusline` use only the
+Everything runs locally. `vexel prune` / `wrap` / `statusline` / `clean` use only the
 standard library; `vexel proxy` / `vexel claude` additionally use httpx,
 starlette and uvicorn (installed with the package) and talk only to the
 upstream you point them at.
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from vexel_cli import __version__
 from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
-from vexel_cli.offload import PROJECT_OFFLOAD_DIR, Offloader
+from vexel_cli.offload import CLEAN_DAYS, PROJECT_OFFLOAD_DIR, Offloader
 from vexel_cli.prefix_cache import DEFAULT_STATE_DIR
 from vexel_cli.storage import read_json_object, update_json
 from vexel_cli.system import child_command
@@ -436,6 +436,29 @@ def cmd_proxy(args: argparse.Namespace) -> None:
     )
 
 
+# ── vexel clean ──────────────────────────────────────────────────────────
+
+def _days(value: str) -> float:
+    days = float(value)
+    if not 0 <= days < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return days
+
+
+def cmd_clean(args: argparse.Namespace) -> None:
+    from vexel_cli.offload import clean, describe, offload_dir_of
+
+    try:
+        if not Path(args.dir).expanduser().is_dir():
+            raise ValueError(f"{args.dir} is not a directory")
+        directory = offload_dir_of(args.dir)
+    except ValueError as exc:
+        sys.stderr.write(f"vexel clean: {exc}\n")
+        sys.exit(1)
+    days = None if args.all else args.older_than
+    print(describe(clean(directory, days, dry_run=args.dry_run), days, directory, dry_run=args.dry_run))
+
+
 # ── vexel claude / vexel statusline ──────────────────────────────────────
 
 def cmd_claude(argv: list[str]) -> None:
@@ -571,6 +594,20 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("stats", help="Show cumulative savings: prune / wrap runs and proxy sessions "
                                  "(token usage, cache breaks, tokens saved)")
 
+    p_clean = sub.add_parser(
+        "clean",
+        help="Delete old offloaded originals of a project (.vexel/offload); a pointer to a deleted file can no "
+             "longer be read back",
+    )
+    which = p_clean.add_mutually_exclusive_group()
+    which.add_argument("--older-than", type=_days, default=CLEAN_DAYS, metavar="DAYS",
+                       help="Only files not used for this many days; 0: every file up to now "
+                            f"(default: {CLEAN_DAYS:g})")
+    which.add_argument("--all", action="store_true", help="Every offload file, whatever its age")
+    p_clean.add_argument("--dry-run", action="store_true", help="Only say how many files and bytes would go")
+    p_clean.add_argument("--dir", default=".", metavar="PATH",
+                         help="The project directory (default: the current one)")
+
     args = parser.parse_args(argv)
 
     if args.command == "prune":
@@ -583,6 +620,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_install(args)
     elif args.command == "stats":
         cmd_stats(args)
+    elif args.command == "clean":
+        cmd_clean(args)
     elif args.command == "proxy":
         cmd_proxy(args)
     else:
