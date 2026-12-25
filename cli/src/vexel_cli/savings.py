@@ -8,7 +8,8 @@ that part of the prompt on that request:
 * `cache_write`  that part was written to the cache (the turn the block was
                  appended, or a turn after a cache break or expiry)
 * `cache_read`   that part was read from the cache
-* `uncached_in`  that part was billed as plain input (no caching)
+* `uncached_in`  that part was billed as plain input (no caching), or a chat
+                 reply did not report its usage
 
 Nothing is extrapolated: a prompt that was never sent is never counted, and a
 block that left the history (`/compact`, a rewind, a new conversation) is simply

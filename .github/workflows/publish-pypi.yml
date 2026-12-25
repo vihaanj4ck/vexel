@@ -12,9 +12,15 @@ permissions:
 
 jobs:
   test:
-    name: CLI tests before release
-    runs-on: ubuntu-latest
+    name: CLI tests before release (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # `build` needs this job, so nothing is published unless every combination passes.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,7 +28,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
 
       - name: Install the CLI
         run: |

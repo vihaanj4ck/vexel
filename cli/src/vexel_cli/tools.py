@@ -4,8 +4,10 @@ Only shell output (`Bash`, `PowerShell`, ...) is ever trimmed. `Read`, `Grep`,
 `Glob`, `WebFetch`, MCP tools and anything unrecognized return what the model
 asked for, so their results are forwarded whole. A result is matched to its
 call by id (`tool_use_id` on /v1/messages, `tool_call_id` on
-/v1/chat/completions); a result whose call is not in the request has an unknown
-origin and is not trimmed either.
+/v1/chat/completions): the nearest call before it with that id, because some
+servers number the calls of every turn from `call_0` or leave the id empty. A
+result whose call is not in the request has an unknown origin and is not
+trimmed either.
 
 Everything here depends only on the request, never on the disk or on earlier
 requests, so the same history always gets the same decisions.
@@ -17,6 +19,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any, NamedTuple
+
+from vexel_cli.shell_reads import prints_offload
 
 # Compared case-insensitively against the whole tool name. MCP tools are named
 # `mcp__server__tool` and so never match.
@@ -45,37 +49,49 @@ class ToolCall(NamedTuple):
     input: Any  # the arguments: a dict, or the raw string when it is not valid JSON
 
 
-def anthropic_tool_calls(messages: list[dict[str, Any]]) -> dict[str, ToolCall]:
-    """`tool_use` id -> call, over a /v1/messages history. The first call with
-    an id wins, so appending messages never changes an earlier decision."""
+def anthropic_tool_calls(msg: dict[str, Any]) -> dict[str, ToolCall]:
+    """`tool_use` id -> call, for one /v1/messages message. Merged into a running
+    dict message by message, it gives each result the nearest call before it, and
+    appending messages never changes an earlier decision."""
     calls: dict[str, ToolCall] = {}
-    for msg in messages:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                call_id, name = block.get("id"), block.get("name")
-                if isinstance(call_id, str) and isinstance(name, str):
-                    calls.setdefault(call_id, ToolCall(name, block.get("input")))
+    content = msg.get("content")
+    for block in content if isinstance(content, list) else ():
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            _add_call(calls, block.get("id"), block.get("name"), block.get("input"))
     return calls
 
 
-def chat_tool_calls(messages: list[dict[str, Any]]) -> dict[str, ToolCall]:
-    """`tool_calls[].id` -> call, over a /v1/chat/completions history."""
+def chat_tool_calls(msg: dict[str, Any]) -> dict[str, ToolCall]:
+    """`tool_calls[].id` -> call, for one /v1/chat/completions message."""
     calls: dict[str, ToolCall] = {}
-    for msg in messages:
-        entries = msg.get("tool_calls") if isinstance(msg, dict) else None
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            function = entry.get("function") if isinstance(entry, dict) else None
-            if not isinstance(function, dict):
-                continue
-            call_id, name = entry.get("id"), function.get("name")
-            if isinstance(call_id, str) and isinstance(name, str):
-                calls.setdefault(call_id, ToolCall(name, _arguments(function.get("arguments"))))
+    entries = msg.get("tool_calls")
+    for entry in entries if isinstance(entries, list) else ():
+        function = entry.get("function") if isinstance(entry, dict) else None
+        if isinstance(function, dict):
+            _add_call(calls, entry.get("id"), function.get("name"), _arguments(function.get("arguments")))
     return calls
+
+
+def _add_call(calls: dict[str, ToolCall], call_id: Any, name: Any, arguments: Any) -> None:
+    """Parallel calls that share an id cannot be told apart, so they count as one
+    call with the arguments of all, and as a shell call only if every one is."""
+    if not (isinstance(call_id, str) and isinstance(name, str)):
+        return
+    call, other = ToolCall(name, arguments), calls.get(call_id)
+    if other is not None:
+        call = ToolCall(other.name if is_shell(call) else name, [other.input, arguments])
+    calls[call_id] = call
+
+
+def same_call(a: ToolCall | None, b: ToolCall | None) -> bool:
+    """The same tool with the same arguments. Unknown arguments are never the same."""
+    if a is None or b is None or a.input is None or a.name.lower() != b.name.lower():
+        return False
+
+    def arguments(value: Any) -> Any:
+        return {k: v for k, v in value.items() if k != "description"} if isinstance(value, dict) else value
+
+    return arguments(a.input) == arguments(b.input)
 
 
 def _arguments(raw: Any) -> Any:
@@ -120,33 +136,47 @@ def references_offload(call: ToolCall | None, directory: Path | str | None = Non
     return False
 
 
-# Shell commands that name an offload file without reading it.
-_NOT_READERS = frozenset({
-    "ls", "dir", "get-childitem", "gci", "find", "stat", "du", "test", "[", "test-path", "rm", "del", "erase",
-    "remove-item", "ri", "mv", "cp", "touch", "mkdir", "chmod", "git", "echo", "cd", "pushd", "set-location",
-})
-_NOT_READER_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "glob", "ls"})
-_COMMAND_SPLIT = re.compile(r"&&|\|\||[;|\n]")
-_CD = re.compile(r"^\s*(?:cd|pushd|set-location)\b")
+# The arguments of a non-shell tool that hold a path, and tools that take one without returning its content.
+_PATH_KEYS = frozenset({"file_path", "filepath", "path", "paths", "file", "files", "filename", "notebook_path",
+                        "absolute_path", "target_file", "relative_workspace_path"})
+_NOT_READER_TOOLS = re.compile(r"write|edit|create|delete|remove|move|replace|list|^(?:glob|ls)$")
 
 
 def reads_offload(call: ToolCall | None, directory: Path | str | None = None) -> bool:
-    """True if a call reads offloaded output back: a `Read` / `Grep` of an
-    offload file, or a shell command such as `cat`, `Get-Content` or `sed` on
-    one. Listing, copying or deleting the files is not a read."""
+    """True if a call reads offloaded output back: a tool such as `Read` or `Grep`
+    whose path argument is in the offload directory, or a shell command that prints
+    a file of it (see `shell_reads`). Text that only mentions the directory (a
+    prompt, a search pattern, a commit message) is not a read, nor is listing,
+    copying or deleting the files."""
     if call is None or not references_offload(call, directory):
         return False
-    if not is_shell(call):
-        return call.name.lower() not in _NOT_READER_TOOLS
-    inside = False  # a `cd` into the offload directory came first
-    for value in _strings(call.input):
-        for part in _COMMAND_SPLIT.split(value):
-            words = part.strip().lower().split()
-            here = references_offload(ToolCall(call.name, part), directory)
-            if words and (here or inside) and words[0] not in _NOT_READERS:
-                return True
-            inside = inside or (here and bool(_CD.match(part.lower())))
-    return False
+
+    def names(text: str) -> bool:
+        return references_offload(ToolCall("", text), directory)
+
+    if is_shell(call):
+        def is_file(text: str) -> bool:
+            return bool(_OFFLOAD_FILE.search(_slashes(text)))
+
+        powershell = call.name.lower() in ("powershell", "pwsh")
+        return any(prints_offload(c, names, is_file, powershell=powershell) for c in _commands(call.input))
+    if _NOT_READER_TOOLS.search(call.name.lower()):
+        return False
+    inputs = call.input if isinstance(call.input, list) else [call.input]
+    return any(names(path) for i in inputs if isinstance(i, dict)
+               for key, value in i.items() if key.lower() in _PATH_KEYS for path in _strings(value))
+
+
+def _commands(value: Any) -> list[str]:
+    """The command lines in a shell call's arguments. A list of strings is one
+    command given as its words (`["bash", "-lc", "cat x"]`)."""
+    if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+        return [" ".join(w if re.fullmatch(r"[^\s\"';|&()<>]+", w) else f"'{w}'" for w in value)[:_MAX_ARGUMENT_CHARS]]
+    if isinstance(value, dict):
+        return [c for key, v in value.items() if key != "description" for c in _commands(v)]
+    if isinstance(value, list):
+        return [c for v in value for c in _commands(v)]
+    return _strings(value)
 
 
 def describe(call: ToolCall | None) -> str:

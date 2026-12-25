@@ -74,13 +74,15 @@ class Convo:
         self.messages: list[dict] = [{"role": "user", "content": [{"type": "text", "text": "Fix the retry bug."}]}]
         self.tools = [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]
         self.n = 0
+        self.first: dict[str, int] = {}  # output -> the call that first printed it
 
     def tool(self, output, *, is_error: bool = False, thinking: bool = False) -> None:
         self.n += 1
         tid = f"toolu_{self.n:02d}"
         blocks = [{"type": "thinking", "thinking": f"step {self.n}", "signature": f"s{self.n}"}] if thinking else []
         blocks += [{"type": "text", "text": f"Step {self.n}."},
-                   {"type": "tool_use", "id": tid, "name": "Bash", "input": {"n": self.n}}]
+                   {"type": "tool_use", "id": tid, "name": "Bash",
+                    "input": {"n": self.first.setdefault(str(output), self.n)}}]  # a repeat is the same call again
         self.messages.append({"role": "assistant", "content": blocks})
         result = {"type": "tool_result", "tool_use_id": tid, "content": output}
         if is_error:

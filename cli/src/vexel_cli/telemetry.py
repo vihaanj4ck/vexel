@@ -125,7 +125,7 @@ class ProxyStats:
         self.total = Totals()
         self.sessions: OrderedDict[str, Totals] = OrderedDict()
         self.ledger = SavingsLedger()
-        self._read_back: OrderedDict[tuple[str | None, str], None] = OrderedDict()  # calls already counted
+        self._read_back: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # calls already counted
         self._lock = threading.Lock()
 
     # ---- recording -------------------------------------------------------
@@ -178,9 +178,10 @@ class ProxyStats:
         pruned, offloaded, filtered = _pruned(result)
         with self._lock:
             saved = dict.fromkeys(SAVED_KEYS, 0)
-            if ok and norm is not None:
+            if ok and (norm is not None or not anthropic):
+                # Most chat streams carry no usage: what was trimmed was still not sent.
                 saved = self.ledger.credit(
-                    result, norm, anthropic=anthropic, model=model or "",
+                    result, norm or dict.fromkeys(USAGE_KEYS, 0), anthropic=anthropic, model=model or "",
                     chains=fp.messages if fp is not None else (),
                     breakpoint=cache_breakpoint(body) if anthropic else None,
                 )
@@ -198,8 +199,8 @@ class ProxyStats:
                 if norm is not None:
                     for k in USAGE_KEYS:
                         bucket.usage[k] += norm[k]
-                    for k in SAVED_KEYS:
-                        bucket.saved[k] += saved[k]
+                for k in SAVED_KEYS:
+                    bucket.saved[k] += saved[k]
                 if event is not None:
                     bucket.add_break(event)
         return lines
@@ -210,7 +211,7 @@ class ProxyStats:
         new = 0
         for d in result.get("decisions") or []:
             call_id = d.get("read_back")
-            key = (conversation, call_id)
+            key = (conversation, call_id, d.get("message_index"))  # some servers reuse ids
             if not isinstance(call_id, str) or key in self._read_back:
                 continue
             self._read_back[key] = None

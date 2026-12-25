@@ -48,6 +48,7 @@ class Convo:
     def __init__(self, first: str = "Fix the build.") -> None:
         self.messages: list[dict] = [{"role": "user", "content": [{"type": "text", "text": first}]}]
         self.n = 0
+        self.first: dict[str, int] = {}  # output -> the call that first printed it
 
     def tool(self, output, *, is_error: bool = False) -> None:
         self.n += 1
@@ -55,7 +56,9 @@ class Convo:
         self.messages.append({"role": "assistant", "content": [
             {"type": "thinking", "thinking": f"plan step {self.n}", "signature": f"sig-{self.n}"},
             {"type": "text", "text": f"Step {self.n}."},
-            {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"npm run build #{self.n}"}},
+            {"type": "tool_use", "id": tid, "name": "Bash", "input": {
+                # a repeated output comes from the same command run again
+                "command": f"npm run build #{self.first.setdefault(str(output), self.n)}"}},
         ]})
         result = {"type": "tool_result", "tool_use_id": tid, "content": output}
         if is_error:

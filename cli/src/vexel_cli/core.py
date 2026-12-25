@@ -19,6 +19,7 @@ from vexel_cli.tools import (
     is_shell,
     reads_offload,
     references_offload,
+    same_call,
 )
 
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
@@ -311,6 +312,15 @@ class _Source(NamedTuple):
     pointer: str | None = None
 
 
+def _is_trimmed_text(trimmed: dict[str, ToolCall | None], text: str, call: ToolCall | None) -> bool:
+    """Is `text` the original of a result that was trimmed (`trimmed`: stripped
+    text -> its call), now returned by a different call? Then that call may be
+    reading the offload file without naming it (`cat $F`, a background task's
+    output), so its result is sent whole. The same call run again is a repeat."""
+    key = text.strip()
+    return key in trimmed and not same_call(trimmed[key], call)
+
+
 def _source_stub(source: _Source, tokens: int, role: str = "tool") -> str:
     """Stub for a repeat (`tokens` long) of `source`. Names the earlier call in
     words too, and the file holding the full text if the first copy was
@@ -383,8 +393,8 @@ class _Triager:
       tail becomes a pointer to its verbatim copy on disk (`offload_candidate`;
       if the write fails the block is kept as is).
 
-    A result read back from the offload directory (`offload_read`) is never
-    changed at all."""
+    A result read back from the offload directory (`offload_read`), or equal to
+    the original of a trimmed one (`offload_content`), is never changed at all."""
 
     def __init__(
         self, *, triage_end: int, recency_tail: int, dedup_min_tokens: int, offload_enabled: bool = False
@@ -395,6 +405,7 @@ class _Triager:
         self.offload_enabled = offload_enabled
         self.seen: dict[str, _Source] = {}  # exact text -> the tool call that first produced it
         self.duplicate_of = _Source()  # source of the last duplicate found
+        self.trimmed: dict[str, ToolCall | None] = {}  # see _is_trimmed_text
 
     def decide(
         self,
@@ -418,6 +429,8 @@ class _Triager:
 
         if offload_read:
             reason = "offload_read"
+        elif role == "tool" and _is_trimmed_text(self.trimmed, content, source.call):
+            reason = "offload_content"
         elif idx >= self.triage_end:
             reason = "epoch_pending"
         elif role in ("assistant", "tool"):
@@ -517,10 +530,11 @@ def prune_messages(
     triage_end = n_prefix + _epoch_triage_count(messages[n_prefix:], epoch_token_threshold)
     triager = _Triager(triage_end=triage_end, recency_tail=recency_tail, dedup_min_tokens=dedup_min_tokens,
                        offload_enabled=offload is not None)
-    calls = chat_tool_calls(messages)
+    calls: dict[str, ToolCall] = {}  # the latest call with each id
     offload_dir = getattr(offload, "directory", None)
 
     for idx, msg in enumerate(messages):
+        calls.update(chat_tool_calls(msg))
         role = msg.get("role", "")
         kind = msg.get("kind") if isinstance(msg.get("kind"), str) else None
         content = msg.get("content")
@@ -552,6 +566,7 @@ def prune_messages(
             )
             if pointer:
                 triager.seen[content] = _Source(call_id, call, pointer)
+                triager.trimmed[content.strip()] = call
 
         result_tokens = _content_tokens(result_content) if action != "DROP" else 0
         after_tokens += result_tokens
@@ -788,7 +803,7 @@ def prune_anthropic(
     triage_end = n_frozen + _epoch_count_from_sizes(sizes, epoch_token_threshold)
     triager = _Triager(triage_end=triage_end, recency_tail=recency_tail, dedup_min_tokens=dedup_min_tokens,
                        offload_enabled=offload is not None)
-    calls = anthropic_tool_calls(messages)
+    calls: dict[str, ToolCall] = {}  # the latest call with each id
     offload_dir = getattr(offload, "directory", None)
 
     system_tokens = _anthropic_system_tokens(body.get("system"))
@@ -797,6 +812,7 @@ def prune_anthropic(
     output: list[dict[str, Any]] = []
 
     for i, msg in enumerate(messages):
+        calls.update(anthropic_tool_calls(msg))
         fixed = _anthropic_fixed_tokens(msg)
         before_tokens += fixed
         after_tokens += fixed
@@ -817,6 +833,7 @@ def prune_anthropic(
                 action, reason, rendered, pointer = _apply_offload(offload, action, reason, rendered, text, tokens)
                 if pointer:
                     triager.seen[text] = source._replace(pointer=pointer)
+                    triager.trimmed[text.strip()] = source.call
                 if rendered != text:
                     if out_msg is msg:
                         out_msg = dict(msg)
@@ -988,7 +1005,8 @@ def prune_anthropic_tail(
     * a non-error `tool_result` text (of any tool) that repeats an earlier
       non-error tool result byte for byte becomes a stub naming the earlier
       `tool_use_id` and call;
-    * a result read back from the offload directory is never changed;
+    * a result read back from the offload directory is never changed, nor is the
+      original of a trimmed result when another call returns it;
     * everything below applies to shell tools only (`tools.is_shell`); `Read`,
       `Grep`, `WebFetch`, `Glob`, MCP and unknown tools are sent whole;
     * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
@@ -1017,12 +1035,14 @@ def prune_anthropic_tail(
     before_tokens = after_tokens = system_tokens
     tail_before = tail_after = 0
     seen: dict[str, _Source] = {}  # exact non-error tool result text -> the call that first returned it
-    calls = anthropic_tool_calls(messages)
+    trimmed: dict[str, ToolCall | None] = {}  # see _is_trimmed_text
+    calls: dict[str, ToolCall] = {}  # the latest call with each id
     offload_dir = getattr(offload, "directory", None)
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []
 
     for i, msg in enumerate(messages):
+        calls.update(anthropic_tool_calls(msg))
         units = _anthropic_units(msg)
         fixed = _anthropic_fixed_tokens(msg)
         before_tokens += fixed
@@ -1033,9 +1053,13 @@ def prune_anthropic_tail(
                 tokens, result_tokens = _approx_tokens(text), _approx_tokens(out_unit[4])
                 before_tokens += tokens
                 after_tokens += result_tokens
-                if role == "tool" and kind != "error" and text.strip():  # exactly as the tail branch
+                if role == "tool" and text.strip():  # exactly as the tail branch
                     source = _tool_source(msg, block, calls)
-                    seen.setdefault(text, source._replace(pointer=_sent_pointer(text, out_unit[4])))
+                    pointer = _sent_pointer(text, out_unit[4])
+                    if pointer:
+                        trimmed.setdefault(text.strip(), source.call)
+                    if kind != "error":
+                        seen.setdefault(text, source._replace(pointer=pointer))
                 decisions.append({
                     "role": role, "action": "KEEP", "reason": "prefix_replay",
                     "original_tokens": tokens, "resulting_tokens": result_tokens,
@@ -1053,6 +1077,8 @@ def prune_anthropic_tail(
                 reason = "offload_read"
                 if kind != "error" and text.strip():
                     seen.setdefault(text, source)
+            elif role == "tool" and _is_trimmed_text(trimmed, text, source.call):
+                reason = "offload_content"
             elif role == "tool" and kind != "error" and text.strip():
                 min_after = tokens * (1 - TAIL_MIN_SAVING)
                 if tokens >= dedup_min_tokens and text in seen:
@@ -1077,6 +1103,8 @@ def prune_anthropic_tail(
                 if rewrite is not None:
                     rendered, pointer, used_filter = rewrite
                     action, reason = "COMPRESS", "offloaded"
+            if pointer:
+                trimmed.setdefault(text.strip(), source.call)
             if rendered != text:
                 if out_msg is msg:
                     out_msg = dict(msg)
@@ -1153,8 +1181,8 @@ def prune_chat_tail(
 
     * an exact repeat of an earlier tool output (>= `dedup_min_tokens`) becomes
       a stub naming the earlier `tool_call_id` and call;
-    * output read back from the offload directory is never changed, and output
-      of anything but a shell tool (`tools.is_shell`) is never trimmed;
+    * output read back from the offload directory is never changed (nor is the
+      original of a trimmed output when another call returns it), and output of anything but a shell tool (`tools.is_shell`) is never trimmed;
     * a large shell output (>= `tail_min_tokens`) is trimmed only after its
       original is offloaded (command-aware filter, or a trim to
       `tail_max_lines`; output that contains error lines keeps all of them);
@@ -1167,12 +1195,14 @@ def prune_chat_tail(
     n_replay = min(len(replay), len(messages))
     before_tokens = after_tokens = tail_before = tail_after = 0
     seen: dict[str, _Source] = {}
-    calls = chat_tool_calls(messages)
+    trimmed: dict[str, ToolCall | None] = {}  # see _is_trimmed_text
+    calls: dict[str, ToolCall] = {}  # the latest call with each id
     offload_dir = getattr(offload, "directory", None)
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []
 
     for i, msg in enumerate(messages):
+        calls.update(chat_tool_calls(msg))
         units = _anthropic_units(msg)
         fixed = _chat_fixed_tokens(msg)
         before_tokens += fixed
@@ -1185,7 +1215,10 @@ def prune_chat_tail(
                 before_tokens += tokens
                 after_tokens += result_tokens
                 if role == "tool" and text.strip():
-                    seen.setdefault(text, source._replace(pointer=_sent_pointer(text, out_unit[4])))
+                    pointer = _sent_pointer(text, out_unit[4])
+                    if pointer:
+                        trimmed.setdefault(text.strip(), source.call)
+                    seen.setdefault(text, source._replace(pointer=pointer))
                 decisions.append({
                     "role": role, "action": "KEEP", "reason": "prefix_replay",
                     "original_tokens": tokens, "resulting_tokens": result_tokens,
@@ -1202,6 +1235,8 @@ def prune_chat_tail(
                 reason = "offload_read"
                 if text.strip():
                     seen.setdefault(text, source)
+            elif role == "tool" and _is_trimmed_text(trimmed, text, source.call):
+                reason = "offload_content"
             elif role == "tool" and text.strip():
                 error, shell = _has_error(text), is_shell(source.call)
                 if tokens >= dedup_min_tokens and text in seen:
@@ -1217,6 +1252,8 @@ def prune_chat_tail(
                     if lossless["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
                         action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
                 seen.setdefault(text, source._replace(pointer=pointer))
+            if pointer:
+                trimmed.setdefault(text.strip(), source.call)
             if rendered != text:
                 if out_msg is msg:
                     out_msg = dict(msg)

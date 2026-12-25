@@ -76,6 +76,7 @@ class Conversation:
     def __init__(self, first: str = "Fix the failing parser test.") -> None:
         self.messages: list[dict] = [{"role": "user", "content": [{"type": "text", "text": first}]}]
         self.n = 0
+        self.first: dict[str, int] = {}  # output -> the call that first printed it
 
     def tool_turn(self, output: str, *, name: str = "Bash", is_error: bool = False, extra: list | None = None) -> None:
         self.n += 1
@@ -83,7 +84,9 @@ class Conversation:
         self.messages.append({"role": "assistant", "content": [
             *(extra or []),
             {"type": "text", "text": f"Running step {self.n}."},
-            {"type": "tool_use", "id": tool_id, "name": name, "input": {"command": f"step {self.n}"}},
+            {"type": "tool_use", "id": tool_id, "name": name, "input": {
+                # a repeated output comes from the same command run again
+                "command": f"step {self.first.setdefault(str(output), self.n)}"}},
         ]})
         result = {"type": "tool_result", "tool_use_id": tool_id, "content": output}
         if is_error:
