@@ -8,7 +8,8 @@ Routes:
                              (cache_control-aware: the cached prefix is never touched;
                              with prefix tracking, a prefix sent on an earlier turn is
                              replayed exactly and only the new tail is pruned; history
-                             the tracker never saw is passed through untouched)
+                             the tracker never saw is passed through untouched).
+                             Message threads and Resumable Messages: see threads.py
   everything else under /v1  relayed unchanged and streamed as it arrives
                              (Anthropic-looking requests go to `--upstream`, the rest
                              to `--target`)
@@ -52,7 +53,8 @@ from vexel_cli.prefix_cache import (
     chat_conversation_key,
     conversation_key,
 )
-from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats
+from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats, client_session
+from vexel_cli.threads import StreamedReply, has_resumption, reply_message, thread_type
 from vexel_cli.usage import fmt_tokens
 
 DEFAULT_EPOCH_THRESHOLD = 500
@@ -217,13 +219,19 @@ class UsageTap:
     """Reads usage (and the model) out of an SSE stream as it is relayed, line
     by line, without buffering, delaying or altering a single byte of it.
     Anthropic sends input / cache usage in `message_start` and the final
-    output count in `message_delta`; later values update earlier ones."""
+    output count in `message_delta`; later values update earlier ones.
+
+    `on_reply`: also put the assistant message together, and pass it on as soon as
+    it is complete (before the client sees its end, and can continue its thread)."""
 
     _MAX_LINE = 1 << 20
 
-    def __init__(self) -> None:
+    def __init__(self, on_reply: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.usage: dict[str, int] = {}
         self.model: str | None = None
+        self.reply: dict[str, Any] | None = None
+        self._on_reply = on_reply
+        self._streamed = StreamedReply() if on_reply is not None else None
         self._buf = b""
 
     def feed(self, chunk: bytes) -> None:
@@ -239,7 +247,9 @@ class UsageTap:
 
     def _line(self, line: bytes) -> None:
         line = line.strip()
-        if not line.startswith(b"data:") or (b"usage" not in line and b"message_start" not in line):
+        if not line.startswith(b"data:"):
+            return
+        if self._streamed is None and b"usage" not in line and b"message_start" not in line:
             return
         try:
             event = json.loads(line[5:])
@@ -248,6 +258,12 @@ class UsageTap:
         self.usage.update(extract_usage(event))
         if self.model is None:
             self.model = extract_model(event)
+        if self._streamed is not None and self.reply is None:
+            with contextlib.suppress(Exception):  # an unexpected event must not stop the stream
+                self._streamed.feed(event)
+                self.reply = self._streamed.message()
+                if self.reply is not None:
+                    self._on_reply(self.reply)
 
 
 def format_log_line(
@@ -267,6 +283,15 @@ def format_log_line(
             f"tail {result['tail_messages']} msg {result['tail_before_tokens']:,} -> "
             f"{result['tail_after_tokens']:,} tok  "
         )
+    elif mode == "thread" and result["thread_known"]:
+        extras += (
+            f"thread {result['held_messages']} msg held by the API  "
+            f"tail {len(result['messages'])} msg {result['tail_before_tokens']:,} -> {result['tail_after_tokens']:,} tok  "
+        )
+    elif mode == "thread":
+        extras += "thread not seen before: passed through untouched  "
+    elif mode == "resumption":
+        extras += "resumption: passed through untouched  "
     elif mode == "new":
         extras += "prefix new  "
     elif mode == "join":
@@ -349,6 +374,7 @@ def create_app(
         model: str | None,
         anthropic: bool,
         origin: dict[str, Any],
+        reply: dict[str, Any] | None = None,
     ) -> None:
         """One request finished (or failed): log it and account it. Never raises."""
         extra: list[str] = []
@@ -360,7 +386,8 @@ def create_app(
                 if isinstance(messages, list) and messages:
                     key = conversation_key(sent) if anthropic else chat_conversation_key(messages)
                 extra = telemetry.record(body=sent, result=result, status=status, usage=usage or None,
-                                         model=model, anthropic=anthropic, conversation=key, **origin)
+                                         model=model, anthropic=anthropic, conversation=key, reply=reply,
+                                         **origin)
         except Exception:  # noqa: BLE001 - accounting must never break a request
             extra = []
         emit(format_log_line(result, prune_ms, status, stream, usage))
@@ -379,6 +406,12 @@ def create_app(
         origin: dict[str, Any],
     ) -> Response:
         headers.setdefault("content-type", "application/json")
+        threaded = anthropic and thread_type(sent) is not None
+
+        def answered(reply: dict[str, Any]) -> None:
+            if tracker is not None:
+                tracker.note_reply(result, reply)
+
         try:
             if stream:
                 resp = await http.send(
@@ -393,20 +426,25 @@ def create_app(
 
         if not stream:
             usage: dict[str, int] = {}
-            model = None
+            model = reply = None
             if resp.status_code < 400:
                 with contextlib.suppress(ValueError):
                     data = resp.json()
                     usage, model = extract_usage(data), extract_model(data)
-            done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic, origin)
+                    reply = reply_message(data) if threaded else None
+            if reply is not None:
+                with contextlib.suppress(Exception):
+                    answered(reply)
+            done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic, origin, reply)
             return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
 
-        tap = UsageTap()
+        tap = UsageTap(answered if threaded and resp.status_code < 400 else None)
 
         def finished() -> None:
             # Runs on normal end, client disconnect and errors alike.
             tap.finish()
-            done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic, origin)
+            done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic, origin,
+                 tap.reply)
 
         return StreamingResponse(
             _relay_raw(resp, tap.feed, finished),  # relayed exactly as received, chunk by chunk
@@ -416,25 +454,29 @@ def create_app(
             background=BackgroundTask(resp.aclose),
         )
 
-    def prune(body: dict[str, Any], raw: bytes, anthropic: bool) -> tuple[bytes, dict[str, Any], float, dict[str, Any]]:
+    def prune(body: dict[str, Any], raw: bytes, anthropic: bool,
+              session: str | None = None) -> tuple[bytes, dict[str, Any], float, dict[str, Any]]:
         """(bytes to forward, telemetry, prune ms, body forwarded). A body Vexel
         did not change is forwarded as the client's exact bytes. Fails open: a
         body Vexel cannot parse is forwarded untouched rather than rejected."""
-        pruned, result, prune_ms = _prune(body, anthropic)
+        pruned, result, prune_ms = _prune(body, anthropic, session)
         if pruned is body or pruned == body:
             return raw, result, prune_ms, body
         return _encode_json(pruned), result, prune_ms, pruned
 
-    def _prune(body: dict[str, Any], anthropic: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
+    def _prune(body: dict[str, Any], anthropic: bool,
+               session: str | None) -> tuple[dict[str, Any], dict[str, Any], float]:
         messages = body.get("messages")
         if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
             return body, dict(_EMPTY_RESULT), 0.0
+        if anthropic and tracker is None and (has_resumption(body) or thread_type(body) == "continue"):
+            return body, dict(_EMPTY_RESULT), 0.0  # nothing is remembered that would make a change safe
         start = time.perf_counter()
         try:
             if anthropic:
                 options = {"epoch_token_threshold": epoch_threshold, "recency_tail": RECENCY_TAIL, "offload": offload}
                 if tracker is not None:
-                    result = tracker.prune(body, **options)
+                    result = tracker.prune(body, session=session, **options)
                 else:
                     result = prune_anthropic(body, **options)
                 pruned = result["body"]
@@ -474,7 +516,8 @@ def create_app(
         if isinstance(parsed, JSONResponse):
             return parsed
         body, raw = parsed
-        payload, result, prune_ms, sent = prune(body, raw, True)
+        session = json.dumps(client_session(body, origin["headers"]))
+        payload, result, prune_ms, sent = prune(body, raw, True, session)
         url = _with_query(f"{anthropic_base}/v1/messages", request)
         stream = bool(body.get("stream"))
         return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True, sent, origin)

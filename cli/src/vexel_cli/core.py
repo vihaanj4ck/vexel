@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Callable, NamedTuple
 
@@ -985,6 +986,18 @@ def _offload_rewrite(
     return body.rstrip("\n") + "\n" + pointer, pointer, name
 
 
+@dataclass
+class TailContext:
+    """What the decision for a message depends on from the messages before it."""
+
+    seen: dict[str, _Source] = field(default_factory=dict)  # non-error tool result text -> the call that first returned it
+    trimmed: dict[str, ToolCall | None] = field(default_factory=dict)  # see _is_trimmed_text
+    calls: dict[str, ToolCall] = field(default_factory=dict)  # the latest call with each id
+
+    def copy(self) -> TailContext:
+        return TailContext(dict(self.seen), dict(self.trimmed), dict(self.calls))
+
+
 def prune_anthropic_tail(
     body: dict[str, Any],
     replay: list[Patch],
@@ -993,6 +1006,7 @@ def prune_anthropic_tail(
     dedup_min_tokens: int = 40,
     tail_min_tokens: int = TAIL_MIN_TOKENS,
     tail_max_lines: int = TAIL_MAX_LINES,
+    context: TailContext | None = None,
 ) -> dict[str, Any]:
     """Replay a known prefix exactly as it was sent before; prune only the tail.
 
@@ -1028,15 +1042,17 @@ def prune_anthropic_tail(
     User and assistant text, `tool_use`, `thinking`, images, `tools` and
     `system` are never changed, and `cache_control` fields stay on the blocks
     that carry them.
+
+    `context`: what came before `messages` when the request does not carry it (a
+    message thread). It is updated with these messages.
     """
     messages: list[dict[str, Any]] = body["messages"]
     n_replay = min(len(replay), len(messages))
     system_tokens = _anthropic_system_tokens(body.get("system"))
     before_tokens = after_tokens = system_tokens
     tail_before = tail_after = 0
-    seen: dict[str, _Source] = {}  # exact non-error tool result text -> the call that first returned it
-    trimmed: dict[str, ToolCall | None] = {}  # see _is_trimmed_text
-    calls: dict[str, ToolCall] = {}  # the latest call with each id
+    context = TailContext() if context is None else context
+    seen, trimmed, calls = context.seen, context.trimmed, context.calls
     offload_dir = getattr(offload, "directory", None)
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []

@@ -13,7 +13,8 @@ that part of the prompt on that request:
 
 Nothing is extrapolated: a prompt that was never sent is never counted, and a
 block that left the history (`/compact`, a rewind, a new conversation) is simply
-not in the next request.
+not in the next request. A message thread sends only its new messages, but the API
+reads and bills the whole conversation, so the blocks it holds are credited too.
 
 Which part was read is decided from the API's own numbers. After each
 successful turn the ledger remembers how many tokens the cache held up to the
@@ -36,8 +37,9 @@ _SLACK_TOKENS = 64
 
 def trimmed_blocks(result: dict[str, Any]) -> list[tuple[int, int, int, bool]]:
     """(message index, block index, tokens saved, replayed) of every block that
-    this request carries in trimmed form, new or replayed from prefix state."""
-    blocks = []
+    this request carries in trimmed form: new, replayed from prefix state, or held
+    by the API as part of a message thread."""
+    blocks = [(message, block, saved, True) for message, block, saved in result.get("held_blocks") or ()]
     for d in result.get("decisions") or []:
         saved = int(d.get("original_tokens", 0)) - int(d.get("resulting_tokens", 0))
         if saved > 0:

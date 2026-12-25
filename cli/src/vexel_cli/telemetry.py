@@ -6,6 +6,10 @@ Everything here is token counts and hashes; no content and no prices.
 
 `tokens` are the API's own numbers. `vexel.saved_*_tokens` are estimates: see
 `savings.py` for how each forwarded prompt is credited.
+
+Requests of a message thread carry only their new messages; what the API held
+before them is remembered by response id, as hashes, so that they are accounted
+like any other turn.
 """
 
 from __future__ import annotations
@@ -21,9 +25,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from vexel_cli.core import cache_breakpoint
-from vexel_cli.forensics import BreakEvent, CacheForensics, fingerprint, format_break
+from vexel_cli.forensics import (
+    BreakEvent, CacheForensics, Fingerprint, fingerprint, format_break, with_reply,
+)
 from vexel_cli.savings import SAVED_KEYS, SavingsLedger
 from vexel_cli.storage import update_json
+from vexel_cli.threads import MAX_THREADS, previous_message_id, resumes_a_turn, thread_type
 from vexel_cli.usage import USAGE_KEYS, usage_from_tap
 
 DEFAULT_STATS_PATH = Path.home() / ".vexel" / "stats.json"
@@ -113,6 +120,12 @@ def _claude_session(body: dict[str, Any]) -> str | None:
     return match.group(1)[:64] if match else None
 
 
+def client_session(body: dict[str, Any], headers: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """(Claude Code's session id, the id of the subagent), None where not given."""
+    return (_claude_session(body) or headers.get("x-claude-code-session-id"),
+            headers.get("x-claude-code-agent-id"))
+
+
 class ProxyStats:
     """Thread-safe aggregate of every request the proxy forwarded."""
 
@@ -126,6 +139,8 @@ class ProxyStats:
         self.sessions: OrderedDict[str, Totals] = OrderedDict()
         self.ledger = SavingsLedger()
         self._read_back: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # calls already counted
+        self._threads: OrderedDict[str, tuple[Fingerprint, str | None]] = OrderedDict()  # response id -> held, parent
+        self._threaded: OrderedDict[tuple[str | None, str | None], None] = OrderedDict()  # who has used threads
         self._lock = threading.Lock()
 
     # ---- recording -------------------------------------------------------
@@ -153,11 +168,13 @@ class ProxyStats:
         conversation: str | None = None,
         headers: Mapping[str, str] | None = None,
         started: float | None = None,
+        reply: dict[str, Any] | None = None,
     ) -> list[str]:
         """Account one finished request. `body` is what went upstream (for the
         forensics fingerprint); `usage` is the proxy's tap dict (in/out/...);
         `headers` are the client's `TELEMETRY_HEADERS` (lower-case names) and
-        `started` is when the request arrived.
+        `started` is when the request arrived; `reply` is the complete assistant
+        message a message thread was answered with.
         Returns extra log lines (cache breaks)."""
         body = body if isinstance(body, dict) else {}
         model = model or (body.get("model") if isinstance(body.get("model"), str) else None)
@@ -167,12 +184,24 @@ class ProxyStats:
         event = None
         fp = None
         headers = headers or {}
-        session = _claude_session(body) or headers.get("x-claude-code-session-id")
-        if anthropic and ok and norm is not None and body.get("messages"):
+        session, agent = client_session(body, headers)
+        thread = thread_type(body) if anthropic else None
+        orphan = False  # continues a response this proxy did not see: nothing to compare with
+        if anthropic and ok and (body.get("messages") or thread):
             with contextlib.suppress(Exception), self._lock:  # forensics must never fail a request
-                fp = fingerprint(body, headers)
-                event = self.forensics.observe(body, norm, fp=fp, session=session, started=started,
-                                               agent=headers.get("x-claude-code-agent-id"))
+                parent, _ = self._threads.get(previous_message_id(body) or "", (None, None))
+                orphan = thread == "continue" and parent is None
+                if thread:
+                    self._threaded[session, agent] = None
+                    self._threaded.move_to_end((session, agent))
+                    while len(self._threaded) > MAX_THREADS:
+                        self._threaded.popitem(last=False)
+                fp = fingerprint(body, headers, parent=parent if thread == "continue" else None,
+                                 by_reply=(session, agent) in self._threaded)
+                if thread and reply:
+                    self._remember_thread(reply, fp, previous_message_id(body))
+                event = self.forensics.observe(body, norm, fp=fp, session=session, started=started, agent=agent,
+                                               check=not orphan and not resumes_a_turn(body))
             if event is not None:
                 lines.append(format_break(event))
         pruned, offloaded, filtered = _pruned(result)
@@ -182,10 +211,12 @@ class ProxyStats:
                 # Most chat streams carry no usage: what was trimmed was still not sent.
                 saved = self.ledger.credit(
                     result, norm or dict.fromkeys(USAGE_KEYS, 0), anthropic=anthropic, model=model or "",
-                    chains=fp.messages if fp is not None else (),
-                    breakpoint=cache_breakpoint(body) if anthropic else None,
+                    # Without the start of the thread, the positions of its blocks are not those of `fp`.
+                    chains=fp.messages if fp is not None and not (orphan and result.get("held_messages")) else (),
+                    breakpoint=(result.get("cache_breakpoint") if thread == "continue" else cache_breakpoint(body))
+                    if anthropic else None,
                 )
-            reads = self._new_read_backs(result, conversation)
+            reads = self._new_read_backs(result, result.get("conversation") or conversation)
             for bucket in self._buckets(session):
                 bucket.requests += 1
                 if not ok:
@@ -204,6 +235,14 @@ class ProxyStats:
                 if event is not None:
                     bucket.add_break(event)
         return lines
+
+    def _remember_thread(self, reply: dict[str, Any], fp: Fingerprint, parent: str | None) -> None:
+        self._threads[reply["id"]] = (with_reply(fp, reply), parent)
+        _, before = self._threads.get(parent or "", (None, None))
+        if before:  # was continued by `parent`, so it cannot be continued again
+            self._threads.pop(before, None)
+        while len(self._threads) > MAX_THREADS:
+            self._threads.popitem(last=False)
 
     def _new_read_backs(self, result: dict[str, Any], conversation: str | None) -> int:
         """Calls in this request that read an offloaded file and were not counted
@@ -304,6 +343,6 @@ def _pruned(result: dict[str, Any]) -> tuple[int, int, int]:
     decisions = result.get("decisions") or []
     offloaded = sum(1 for d in decisions if d.get("reason") == "offloaded")
     filtered = sum(1 for d in decisions if d.get("filter"))
-    before, after = ("tail_before_tokens", "tail_after_tokens") if result.get("mode") in ("tail", "new") else (
+    before, after = ("tail_before_tokens", "tail_after_tokens") if result.get("mode") in ("tail", "new", "thread") else (
         "before_tokens", "after_tokens")
     return max(0, int(result.get(before, 0)) - int(result.get(after, 0))), offloaded, filtered

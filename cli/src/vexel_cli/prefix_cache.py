@@ -27,6 +27,12 @@ unchanged history), and only the newly appended, uncached tail is pruned.
   client's current ones; only text content is replayed from the record.
 * Messages are chained: message i matches only if every message before it
   matched too, so a rewind, edit or branch replays just the shared part.
+* A message thread (`threads.py`) sends only its new messages. They are pruned
+  with the context the thread had, and how each tool result was sent is added to
+  the conversation's record. When the thread ends, the client sends the whole
+  history again, with Claude's replies in the client's own form, so there the
+  results are recognized one by one and replayed as they were sent.
+* A request with `resumption` is sent as received, and recorded that way.
 * Memory is bounded: at most `max_conversations` (LRU) with a TTL, and at most
   `max_entries` recorded messages per conversation. Nothing here is imported
   by `backend/`.
@@ -38,6 +44,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -47,7 +54,9 @@ from typing import Any, Callable
 from vexel_cli.core import (
     PRUNER_VERSION,
     Patch,
+    TailContext,
     _prefix_length,
+    cache_breakpoint,
     chat_has_history,
     message_patch,
     prune_anthropic,
@@ -56,7 +65,9 @@ from vexel_cli.core import (
     uses_message_caching,
 )
 from vexel_cli.offload import offload_fingerprint
+from vexel_cli.savings import trimmed_blocks
 from vexel_cli.storage import write_atomic
+from vexel_cli.threads import ThreadBook, ThreadState, has_resumption, previous_message_id, thread_type
 
 DEFAULT_MAX_CONVERSATIONS = 128
 DEFAULT_TTL_SECONDS = 3600.0  # in memory; Anthropic's longest cache TTL is 1 hour
@@ -67,6 +78,8 @@ DEFAULT_MAX_STATE_FILES = 4096  # a month of sessions, each subagent being a con
 STATE_FORMAT = 1
 _SWEEP_EVERY = 64  # writes between two cleanups of the state directory
 _TMP_GRACE_SECONDS = 3600.0
+_RESULT = "result:"  # prefix of the record entries that belong to one tool result, not to a chain
+_STUB_SOURCE = re.compile(r"\[vexel: duplicate of earlier tool_result ([^\s\]]+)")
 
 
 def strip_cache_control(value: Any) -> Any:
@@ -92,6 +105,11 @@ def conversation_key(body: dict[str, Any]) -> str:
     Recorded rewrites depend only on the messages, so sharing them is safe."""
     messages = body.get("messages") or [None]
     return _digest({"first": messages[0]})
+
+
+def _unknown_thread_key(session: str | None) -> str:
+    """Where results sent on a thread this proxy does not know are recorded."""
+    return _digest({"unknown thread": session})
 
 
 def chat_conversation_key(messages: list[dict[str, Any]]) -> str:
@@ -126,6 +144,46 @@ def has_history(messages: list[dict[str, Any]]) -> bool:
         ):
             return True
     return False
+
+
+def _tool_results(msg: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    content = msg.get("content")
+    return [(j, b) for j, b in enumerate(content if isinstance(content, list) else ())
+            if isinstance(b, dict) and b.get("type") == "tool_result"]
+
+
+def _result_key(block: dict[str, Any]) -> str:
+    return _RESULT + _digest([block.get("tool_use_id"), block.get("content"), bool(block.get("is_error"))])
+
+
+def sent_on_thread(messages: list[dict[str, Any]], earlier: set[Any], records: list[dict[str, Patch]]) -> list[Patch]:
+    """How `messages` were sent, as far as the tool results in them are on record.
+    Only tool results are ever rewritten, so any other message is sent as it is.
+    Stops before a result that is new or was changed, and before a duplicate stub
+    whose source is no longer in the history (`earlier`: the ids of the tool results
+    before `messages`)."""
+    out: list[Patch] = []
+    pending: list[Patch] = []  # messages without results; they count once a known result follows
+    sources = set(earlier)
+    for msg in messages:
+        patch: list[tuple[int, int | None, str]] = []
+        results = _tool_results(msg)
+        for j, block in results:
+            key = _result_key(block)
+            entry = next((r[key] for r in records if key in r), None)
+            if entry is None:
+                return out
+            for _, sub, text in entry:
+                stub = _STUB_SOURCE.match(text)
+                if stub and stub.group(1) not in sources:
+                    return out
+                patch.append((j, sub, text))
+            sources.add(block.get("tool_use_id"))
+        pending.append(tuple(patch))
+        if results:
+            out += pending
+            pending = []
+    return out
 
 
 class _Conversation:
@@ -188,6 +246,7 @@ class PrefixTracker:
         self._warn = warn or (lambda m: print(m, file=sys.stderr, flush=True))
         self._writes = 0
         self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
+        self.threads = ThreadBook()
 
     def __len__(self) -> int:
         return len(self._conversations)
@@ -324,11 +383,18 @@ class PrefixTracker:
             conv.last_used = now
         return conv
 
-    def match(self, body: dict[str, Any]) -> tuple[str, list[str], list[Patch]]:
+    def match(self, body: dict[str, Any], session: str | None = None) -> tuple[str, list[str], list[Patch]]:
         """(conversation key, chain hashes, recorded patches of the longest
         matching prefix). Read-only apart from LRU / TTL bookkeeping and
         loading a saved record from disk."""
-        return self._match(conversation_key(body), body["messages"])
+        key, chains, replay = self._match(conversation_key(body), body["messages"])
+        if replay and len(replay) < len(chains):
+            # Sent on a thread since: by a known one, or by one this proxy did not know.
+            found = (self._conversations.get(key), self._lookup(_unknown_thread_key(session), self._clock()))
+            earlier = {b.get("tool_use_id") for m in body["messages"][: len(replay)] for _, b in _tool_results(m)}
+            replay += sent_on_thread(body["messages"][len(replay):], earlier,
+                                     [c.patches for c in found if c is not None])
+        return key, chains, replay
 
     def _match(self, key: str, messages: list[dict[str, Any]]) -> tuple[str, list[str], list[Patch]]:
         now = self._clock()
@@ -381,10 +447,76 @@ class PrefixTracker:
             self._save(key, conv)
         self._evict(now)
 
+    def _record_results(self, key: str, raw: list[dict[str, Any]], sent: list[dict[str, Any]], offload: Any) -> None:
+        """Remember how each tool result of a thread's new messages was sent."""
+        now = self._clock()
+        conv = self._lookup(key, now)
+        if conv is None:
+            conv = self._conversations[key] = _Conversation(now, self.pruner_version, offload_fingerprint(offload))
+        for raw_msg, sent_msg in zip(raw, sent):
+            patch = message_patch(raw_msg, sent_msg) or ()
+            for j, block in _tool_results(raw_msg):
+                entry = tuple((0, sub, text) for at, sub, text in patch if at == j)
+                if conv.patches.get(_result_key(block)) != entry:
+                    conv.patches[_result_key(block)] = entry
+                    conv.unsaved = True
+        if len(conv.patches) > 2 * self.max_entries:
+            results = [k for k in conv.patches if k.startswith(_RESULT)]
+            for k in results[: len(conv.patches) - 2 * self.max_entries]:
+                del conv.patches[k]
+        if conv.unsaved:
+            self._save(key, conv)
+        self._evict(now)
+
+    def note_reply(self, result: dict[str, Any], reply: dict[str, Any]) -> None:
+        """The request `prune` returned `result` for was answered with `reply`: its id
+        can now be continued."""
+        state = result.get("thread")
+        if isinstance(state, ThreadState):
+            self.threads.add(state, reply, self._clock())
+
+    def _prune_continue(self, body: dict[str, Any], session: str | None, offload: Any,
+                        dedup_min_tokens: int) -> dict[str, Any]:
+        """The new messages of a thread. The API holds what came before them, so they
+        are all there is to prune, whether or not they carry a breakpoint."""
+        messages = body["messages"]
+        previous = previous_message_id(body)
+        parent = self.threads.get(previous, self._clock())
+        key = parent.key if parent is not None else _unknown_thread_key(session)
+        context = parent.context.copy() if parent is not None else TailContext()
+        replay: list[Patch] = []
+        conv = self._lookup(key, self._clock())
+        if conv is not None and not has_resumption(body):  # the same request again, after a lost response
+            replay = sent_on_thread(messages, {source.id for source in context.seen.values()}, [conv.patches])
+        if parent is None or has_resumption(body):
+            replay += [()] * (len(messages) - len(replay))
+        result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens,
+                                      context=context)
+        self._record_results(key, messages, result["messages"], offload)
+
+        held = parent.messages if parent is not None else 0
+        for decision in result["decisions"]:
+            decision["message_index"] += held
+        blocks = parent.trimmed if parent is not None else ()
+        result.update(mode="thread", held_messages=held, held_blocks=blocks, thread_known=parent is not None,
+                      conversation=key)
+        at = cache_breakpoint(body)
+        if body.get("cache_control") is not None:
+            at = (held + len(messages) - 1, 1 << 30)
+        elif at is not None:
+            at = (held + at[0], at[1])
+        elif parent is not None:
+            at = parent.breakpoint
+        result["cache_breakpoint"] = at
+        result["thread"] = ThreadState(
+            key, held + len(messages), context, tuple(b[:3] for b in trimmed_blocks(result)), at, previous)
+        return result
+
     def prune(
         self,
         body: dict[str, Any],
         *,
+        session: str | None = None,
         epoch_token_threshold: int = 0,
         recency_tail: int = 0,
         offload: Any = None,
@@ -404,9 +536,18 @@ class PrefixTracker:
         * already has history the tracker never saw (`mode="join"`): it is
           forwarded untouched and recorded as sent, so retroactive pruning can
           never rewrite turns the upstream already has.
+
+        A request with `resumption` is forwarded and recorded as received
+        (`mode="resumption"`). On a message thread only the new messages are in the
+        request (`mode="thread"`); the API keeps the history whether or not it is
+        cached, so a thread is always tracked. `session`: any name for the client's
+        session, to find what was sent on a thread the proxy did not know.
         """
         messages = body["messages"]
-        if not uses_message_caching(body) or not messages:
+        thread, untouched = thread_type(body), has_resumption(body)
+        if thread == "continue":
+            return self._prune_continue(body, session, offload, dedup_min_tokens)
+        if not messages or not (thread or untouched or uses_message_caching(body)):
             result = prune_anthropic(
                 body, epoch_token_threshold=epoch_token_threshold, recency_tail=recency_tail,
                 offload=offload, dedup_min_tokens=dedup_min_tokens,
@@ -414,17 +555,23 @@ class PrefixTracker:
             result.update(mode="stateless", prefix_replayed=0)
             return result
 
-        key, chains, replay = self.match(body)
+        key, chains, replay = self.match(body, session)
         conv = self._conversations.get(key)
-        if not replay and has_history(messages):
+        context = TailContext()
+        join = not replay and has_history(messages)
+        if join or untouched:
             # Mid-session join: every message is replayed as an unchanged patch.
-            result = prune_anthropic_tail(body, [()] * len(messages), dedup_min_tokens=dedup_min_tokens)
+            replay = [()] * len(messages)
+        result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens,
+                                      context=context)
+        if thread:
+            result["thread"] = ThreadState(key, len(messages), context, tuple(b[:3] for b in trimmed_blocks(result)),
+                                           cache_breakpoint(body))
+        if untouched:
+            result.update(mode="resumption", prefix_replayed=0)
+        elif join:
             result.update(mode="join", prefix_replayed=0, joined_messages=len(messages))
-            self.record(key, chains, messages, messages, offload)
-            return result
-
-        result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens)
-        if replay:
+        elif replay:
             assert conv is not None
             result["prefix_source"] = conv.source
             result["recorded_pruner_version"] = conv.pruner_version

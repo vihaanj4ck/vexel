@@ -32,6 +32,11 @@ uncached input instead.
 Hashes ignore `cache_control` markers (they move every turn) and treat a string
 as the one text block it is shorthand for (Claude Code sends the same message
 in both forms). No content is stored.
+
+A message thread sends only its new messages. Its fingerprint goes on from the one
+of the response it continues, with that request's `system` and `tools`. Claude's
+replies are then identified by their tool calls (or their text), because the API's
+form of a reply is not byte for byte the one the client sends back later.
 """
 
 from __future__ import annotations
@@ -93,6 +98,15 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
 
 
+def _message_digest(message: Any, by_reply: bool) -> str:
+    if not by_reply or not isinstance(message, dict) or message.get("role") != "assistant":
+        return _digest(message)
+    blocks = [b for b in _blocks(message.get("content")) or () if isinstance(b, dict)]
+    calls = [b.get("id") for b in blocks if b.get("type") == "tool_use"]
+    text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+    return _digest(["reply", calls or "".join(text.split())])
+
+
 @dataclass(frozen=True)
 class Fingerprint:
     settings: tuple[tuple[str, str], ...]  # name -> value or hash, for _SETTINGS + _WEAK_SETTINGS
@@ -131,6 +145,10 @@ def _breakpoints(body: dict[str, Any]) -> tuple[int, str]:
     return 0, "5m"
 
 
+def _chain(prev: str, digest: str) -> str:
+    return hashlib.sha256((prev + digest).encode("ascii")).hexdigest()[:32]
+
+
 def _settings(body: dict[str, Any], headers: Mapping[str, str], ttl: str) -> dict[str, str]:
     output = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
     thinking = body.get("thinking")
@@ -153,24 +171,44 @@ def _settings(body: dict[str, Any], headers: Mapping[str, str], ttl: str) -> dic
     }
 
 
-def fingerprint(body: dict[str, Any], headers: Mapping[str, str] | None = None) -> Fingerprint:
-    """`headers`: the request's headers, lower-case names (`anthropic-beta` is used)."""
+def fingerprint(body: dict[str, Any], headers: Mapping[str, str] | None = None, *,
+                parent: Fingerprint | None = None, by_reply: bool = False) -> Fingerprint:
+    """`headers`: the request's headers, lower-case names (`anthropic-beta` is used).
+    `parent`: what a message thread held before this request (see `with_reply`).
+    `by_reply`: identify Claude's replies as on a thread."""
     messages = body.get("messages") or []
-    each = tuple(_digest(m) for m in messages)
+    held = len(parent.messages) if parent is not None else 0
+    each = tuple(_message_digest(m, by_reply) for m in messages)
     chains: list[str] = []
-    prev = ""
+    prev = parent.messages[-1] if held else ""
     for digest in each:
-        prev = hashlib.sha256((prev + digest).encode("ascii")).hexdigest()[:32]
+        prev = _chain(prev, digest)
         chains.append(prev)
     covered, ttl = _breakpoints(body)
+    covered += held
+    if parent is None:
+        settings = _settings(body, headers or {}, ttl)
+    else:
+        before = dict(parent.settings)
+        if covered == held and not isinstance(body.get("cache_control"), dict):
+            covered, ttl = parent.cached_messages, before["cache_ttl"]  # the API keeps the breakpoints it was sent
+        settings = {**_settings(body, headers or {}, ttl), "tools": before["tools"], "system": before["system"]}
     return Fingerprint(
-        settings=tuple(_settings(body, headers or {}, ttl).items()),
-        messages=tuple(chains),
-        each=each,
-        replies=tuple(i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "assistant"),
+        settings=tuple(settings.items()),
+        messages=(parent.messages if parent is not None else ()) + tuple(chains),
+        each=(parent.each if parent is not None else ()) + each,
+        replies=(parent.replies if parent is not None else ()) + tuple(
+            held + i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "assistant"),
         cached_messages=covered,
         ttl=TTL_1H_SECONDS if ttl == "1h" else TTL_5M_SECONDS,
     )
+
+
+def with_reply(fp: Fingerprint, reply: dict[str, Any]) -> Fingerprint:
+    """`fp` once the API has added its reply to the thread."""
+    digest = _message_digest(reply, True)
+    return replace(fp, messages=(*fp.messages, _chain(fp.messages[-1] if fp.messages else "", digest)),
+                   each=(*fp.each, digest), replies=(*fp.replies, len(fp.messages)))
 
 
 def changed_settings(prev: Fingerprint, cur: Fingerprint) -> list[str]:
@@ -343,11 +381,13 @@ class CacheForensics:
         session: str | None = None,
         agent: str | None = None,
         started: float | None = None,
+        check: bool = True,
     ) -> BreakEvent | None:
         """Compare this turn (the body as sent upstream, plus its normalized
         usage) with what its conversation left in the cache, then remember it.
         Only turns with usage (successful responses) count. `started`: when the
-        request was sent (a TTL runs from the start of a request)."""
+        request was sent (a TTL runs from the start of a request). `check` False:
+        only remember it, for a request whose cache reads say nothing about a break."""
         if usage is None:
             return None
         fp = fp or fingerprint(body, headers)
@@ -368,7 +408,7 @@ class CacheForensics:
                 best = (branch, n, same)
             if same and (own is None or n >= own[1]):
                 own = (branch, n)
-        event = self._check(key, best[0], best[1], own, fp, usage, now) if best is not None else None
+        event = self._check(key, best[0], best[1], own, fp, usage, now) if check and best is not None else None
         parent = own
         if own is None and best is not None and best[0].fp.model == fp.model:
             # A changed setting that turned out not to matter: the cache was read all the same.
