@@ -15,7 +15,7 @@ const csp = [
   `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
-  "font-src 'self' data:", // next/font self-hosts Google fonts at build time
+  "font-src 'self' data:", // fonts are bundled from @fontsource
   `connect-src 'self' ${apiOrigin}${dev ? " ws: wss:" : ""}`,
   "worker-src 'self' blob:",
   "object-src 'none'",

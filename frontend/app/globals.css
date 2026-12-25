@@ -3,6 +3,28 @@
 :root {
   --vexel-canvas: #090a0f;
   --vexel-ink: #e8eaf0;
+  /* The fonts are bundled from @fontsource (see layout.tsx): no download at build time. */
+  --font-ibm-plex-sans: "IBM Plex Sans", "IBM Plex Sans Fallback";
+  --font-jetbrains-mono: "JetBrains Mono", "JetBrains Mono Fallback";
+}
+
+/* Arial scaled to each font's metrics, so text does not shift when the font loads. */
+@font-face {
+  font-family: "IBM Plex Sans Fallback";
+  src: local("Arial");
+  ascent-override: 101.32%;
+  descent-override: 27.18%;
+  line-gap-override: 0%;
+  size-adjust: 101.17%;
+}
+
+@font-face {
+  font-family: "JetBrains Mono Fallback";
+  src: local("Arial");
+  ascent-override: 75.79%;
+  descent-override: 22.29%;
+  line-gap-override: 0%;
+  size-adjust: 134.59%;
 }
 
 @theme inline {
