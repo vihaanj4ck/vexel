@@ -30,11 +30,11 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from vexel_cli.system import bypass_proxy_locally, child_command, open_url
 from vexel_cli.usage import fmt_tokens
 
 LOG_DIR = Path.home() / ".vexel" / "logs"
@@ -143,11 +143,11 @@ def parse_args(argv: list[str]) -> LaunchOptions:
 
 # ---- finding Claude Code -----------------------------------------------------
 
-_NPM_SHIM_SCRIPT = re.compile(r'"%(?:~?dp0%|dp0%)\\?([^"%]+?\.(?:c?js|mjs))"', re.I)
+_NPM_SHIM_SCRIPT = re.compile(r'"%(?:~?dp0%|dp0%)(?!\\?node\.exe")\\?([^"%]+?\.(?:c?js|mjs|exe))"', re.I)
 
 
 def _unwrap_npm_cmd(path: str) -> list[str] | None:
-    """[node, script] for an npm-generated `claude.cmd` shim, so the Ctrl+C that
+    """[node, script] (or [program]) for an npm-generated `claude.cmd` shim, so the Ctrl+C that
     Claude Code handles itself never reaches a cmd.exe batch wrapper (which
     would ask "Terminate batch job (Y/N)?"). None if it is not such a shim."""
     try:
@@ -161,6 +161,8 @@ def _unwrap_npm_cmd(path: str) -> list[str] | None:
     script = base / match.group(1).replace("\\", os.sep)
     if not script.is_file():
         return None
+    if script.suffix.lower() == ".exe":
+        return [str(script)]
     local_node = base / "node.exe"
     node = str(local_node) if local_node.is_file() else shutil.which("node")
     return [node, str(script)] if node else None
@@ -314,7 +316,7 @@ class _LineHandler(logging.Handler):
 
 def health(url: str, timeout: float = 1.0) -> bool:
     try:
-        with urllib.request.urlopen(f"{url}/health", timeout=timeout) as resp:  # noqa: S310 - local URL
+        with open_url(f"{url}/health", timeout) as resp:
             return resp.status == 200
     except (OSError, ValueError):
         return False
@@ -329,8 +331,9 @@ def run_child(cmd: list[str], env: dict[str, str]) -> int:
     Ctrl+C reaches Claude Code directly (same console / process group) and
     Claude Code decides what it means, so Vexel ignores SIGINT while it runs.
     A termination signal sent to Vexel is passed on to Claude Code. The child
-    is never left running: if it outlives us, it is terminated, then killed."""
-    proc = subprocess.Popen(cmd, env=env)  # stdin / stdout / stderr inherited: full TTY passthrough
+    is never left running: if it outlives us, it is terminated, then killed.
+    Raises ValueError for arguments a Windows batch wrapper cannot take."""
+    proc = subprocess.Popen(child_command(cmd), env=env)  # stdin / stdout / stderr inherited: full TTY passthrough
 
     def forward(_signum: int, _frame: Any) -> None:
         with contextlib.suppress(OSError):
@@ -486,11 +489,12 @@ def run(argv: list[str], *, stderr: Any = None) -> int:
               f"claude={' '.join(command)}")
     env["ANTHROPIC_BASE_URL"] = proxy.url
     env["VEXEL_PROXY_URL"] = proxy.url
+    bypass_proxy_locally(env)
     print(f"vexel: proxy {proxy.url} -> {upstream}  (log: {log_path})", file=err, flush=True)
     code = 1
     try:
         code = run_child([*command, *opts.claude_args], env)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"vexel: could not start Claude Code ({exc})", file=err)
         code = 127
     finally:

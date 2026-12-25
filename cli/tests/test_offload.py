@@ -144,7 +144,7 @@ def test_cli_prune_text_appends_pointer_and_keeps_pruned_view(tmp_path, monkeypa
 def test_offload_dir_defaults_off_and_reads_env(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     out = _run(["prune", "--recency-tail", "2"], json.dumps(_messages()), monkeypatch, capsys)
-    assert "[Vexel offloaded" not in out and list(tmp_path.iterdir()) == [tmp_path / "stats.json"]
+    assert "[Vexel offloaded" not in out and {p.name for p in tmp_path.iterdir()} == {"stats.json", "stats.json.lock"}
 
     env_dir = tmp_path / "from-env"
     monkeypatch.setenv("VEXEL_OFFLOAD_DIR", str(env_dir))

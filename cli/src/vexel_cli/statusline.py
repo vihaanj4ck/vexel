@@ -22,15 +22,14 @@ import json
 import os
 import sys
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from vexel_cli.forensics import cause_label
+from vexel_cli.system import LOCAL_HOSTS, open_url
 from vexel_cli.usage import fmt_tokens
 
 TIMEOUT_SECONDS = 0.15
-LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 SNIPPET = {"statusLine": {"type": "command", "command": "vexel statusline", "padding": 0}}
 
 
@@ -71,7 +70,7 @@ def fetch_stats(base: str, session: str | None = None, timeout: float = TIMEOUT_
     if session:
         url += "?" + urllib.parse.urlencode({"session": session})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - local proxy URL
+        with open_url(url, timeout) as resp:
             data = json.loads(resp.read(1 << 20))
     except Exception:  # noqa: BLE001 - any failure degrades to the fallback line
         return None
@@ -79,10 +78,15 @@ def fetch_stats(base: str, session: str | None = None, timeout: float = TIMEOUT_
 
 
 def render(stats: dict[str, Any] | None) -> str:
-    """The status line for a `/vexel/stats` reply (or a session bucket of it)."""
+    """The status line for a `/vexel/stats` reply: this session's bucket if one was
+    asked for. The proxy's totals are shown only if its requests name no session."""
     if not stats:
         return "vexel | proxy offline"
-    data = stats.get("session") if isinstance(stats.get("session"), dict) and stats["session"].get("requests") else stats
+    data = stats
+    if isinstance(stats.get("session"), dict) and stats["session"].get("requests"):
+        data = stats["session"]
+    elif "session" in stats and stats.get("sessions_seen"):
+        data = {}  # other sessions are using this proxy, this one has not yet
     try:
         if not data.get("requests"):
             return "vexel | ready | no requests yet"

@@ -21,6 +21,8 @@ from vexel_cli import __version__
 from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
 from vexel_cli.offload import PROJECT_OFFLOAD_DIR, Offloader
 from vexel_cli.prefix_cache import DEFAULT_STATE_DIR
+from vexel_cli.storage import read_json_object, update_json
+from vexel_cli.system import child_command
 
 STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
@@ -44,26 +46,28 @@ def _utf8_stdio() -> None:
 
 
 def _load_stats() -> dict:
-    if STATS_PATH.exists():
-        try:
-            return json.loads(STATS_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
-    return {"runs": 0, "before_tokens": 0, "after_tokens": 0, "saved_tokens": 0}
-
-
-def _save_stats(stats: dict) -> None:
-    STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATS_PATH.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+    """The stats store, for reading. Damage is reported here and repaired (with a
+    backup) by the next run that writes to it."""
+    empty = {"runs": 0, "before_tokens": 0, "after_tokens": 0, "saved_tokens": 0}
+    try:
+        stats = read_json_object(STATS_PATH)
+    except OSError as exc:
+        sys.stderr.write(f"vexel: cannot read {STATS_PATH} ({type(exc).__name__})\n")
+        return empty
+    if stats is None:
+        sys.stderr.write(f"vexel: {STATS_PATH} is not valid JSON; the next run keeps it as a backup and starts again\n")
+        return empty
+    return stats or empty
 
 
 def _record(before: int, after: int) -> None:
-    s = _load_stats()
-    s["runs"] = s.get("runs", 0) + 1
-    s["before_tokens"] = s.get("before_tokens", 0) + before
-    s["after_tokens"] = s.get("after_tokens", 0) + after
-    s["saved_tokens"] = s.get("saved_tokens", 0) + (before - after)
-    _save_stats(s)
+    def change(stats: dict) -> None:
+        for key, value in (("runs", 1), ("before_tokens", before), ("after_tokens", after),
+                           ("saved_tokens", before - after)):
+            current = stats.get(key, 0)
+            stats[key] = (current if isinstance(current, (int, float)) else 0) + value
+
+    update_json(STATS_PATH, change)
 
 
 # ── vexel prune ──────────────────────────────────────────────────────────
@@ -172,8 +176,13 @@ def cmd_wrap(args: argparse.Namespace) -> None:
         cmd = cmd[1:]
     # One stream, in the order the command wrote it; decoded as UTF-8 whatever
     # the console code page, so no output can crash the decode.
+    try:
+        command = child_command(cmd)
+    except ValueError as exc:
+        sys.stderr.write(f"vexel: cannot run {cmd[0]} ({exc})\n")
+        sys.exit(2)
     proc = subprocess.run(
-        cmd,
+        command,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",

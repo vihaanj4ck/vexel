@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import tempfile
+import re
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping
 from vexel_cli.core import cache_breakpoint
 from vexel_cli.forensics import BreakEvent, CacheForensics, fingerprint, format_break
 from vexel_cli.savings import SAVED_KEYS, SavingsLedger
+from vexel_cli.storage import update_json
 from vexel_cli.usage import USAGE_KEYS, usage_from_tap
 
 DEFAULT_STATS_PATH = Path.home() / ".vexel" / "stats.json"
@@ -95,16 +96,21 @@ class Totals:
 
 
 def _claude_session(body: dict[str, Any]) -> str | None:
-    """Claude Code's session id from `metadata.user_id` (`..._session_<uuid>`), if present."""
+    """Claude Code's session id from `metadata.user_id`, if present. Current versions
+    send JSON (`{"device_id": ..., "session_id": "<uuid>"}`), older ones
+    `user_<hash>_account_<uuid>_session_<uuid>`."""
     metadata = body.get("metadata")
     user = metadata.get("user_id") if isinstance(metadata, dict) else None
     if not isinstance(user, str):
         return None
-    marker = user.rfind("session_")
-    if marker < 0:
-        return None
-    sid = user[marker + len("session_"):].strip("\"'}{ ")
-    return sid[:64] or None
+    if user.lstrip().startswith("{"):
+        try:
+            sid = json.loads(user).get("session_id")
+        except (ValueError, RecursionError):
+            return None
+        return sid.strip()[:64] or None if isinstance(sid, str) else None
+    match = re.search(r"(?:^|_)session_([\w-]+)$", user.strip())
+    return match.group(1)[:64] if match else None
 
 
 class ProxyStats:
@@ -225,6 +231,7 @@ class ProxyStats:
                 data["vexel"]["offload_files"] = len(getattr(self.offload, "files", ()))
                 data["vexel"]["offload_dir"] = str(getattr(self.offload, "directory", ""))
             data["vexel"]["savings_label"] = "estimated tokens kept out of prompts actually sent"
+            data["sessions_seen"] = len(self.sessions)
             if session is not None:
                 bucket = self.sessions.get(session)
                 data["session"] = bucket.snapshot() if bucket is not None else None
@@ -239,30 +246,17 @@ class ProxyStats:
         if not snap["requests"]:
             return False
         target = Path(path) if path else DEFAULT_STATS_PATH
+
+        def change(data: dict[str, Any]) -> None:
+            proxy = data.get("proxy")
+            if not isinstance(proxy, dict):
+                proxy = data["proxy"] = {}
+            merge_session(proxy, snap, ended_at=self._clock())
+
         try:
-            data = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
-            if not isinstance(data, dict):
-                data = {}
-        except (OSError, ValueError):
-            data = {}
-        proxy = data.get("proxy") if isinstance(data.get("proxy"), dict) else {}
-        merge_session(proxy, snap, ended_at=self._clock())
-        data["proxy"] = proxy
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".stats.", suffix=".tmp", dir=target.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(data, fh, indent=2)
-                    fh.write("\n")
-                os.replace(tmp, target)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
+            return update_json(target, change)
         except Exception:  # noqa: BLE001 - stats must never crash shutdown
             return False
-        return True
 
 
 def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: float) -> None:
