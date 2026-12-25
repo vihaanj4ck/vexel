@@ -508,7 +508,7 @@ def run_proxy(args) -> int:
         app = create_app("http://upstream.invalid/v1", epoch_threshold=args.epoch_threshold,
                          client=httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
                          log=log_lines.append)
-        client = TestClient(app, base_url="http://proxy")
+        client = TestClient(app, base_url="http://127.0.0.1:4000")
         url = "/v1/chat/completions"
     else:
         client = httpx.Client(base_url=args.proxy_url, timeout=args.timeout)

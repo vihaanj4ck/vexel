@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from vexel_cli import __version__
 from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
@@ -73,6 +74,11 @@ def _record(before: int, after: int) -> None:
 
 # ── vexel prune ──────────────────────────────────────────────────────────
 
+def _fail(message: str, code: int) -> NoReturn:
+    sys.stderr.write(f"vexel: {message}\n")
+    sys.exit(code)
+
+
 def _as_messages(text: str) -> tuple[list[dict], dict | None] | None:
     """Return (messages, wrapper) if `text` is a message array or a chat request
     body with a `messages` array; None means treat it as plain text."""
@@ -110,11 +116,11 @@ def _prune_messages_cmd(args: argparse.Namespace, messages: list[dict], wrapper:
         result = prune_messages(messages, **options)
     _record(result["before_tokens"], result["after_tokens"])
     if args.json:
-        json.dump({k: v for k, v in result.items() if k != "messages"}, sys.stdout, indent=2)
+        output = json.dumps({k: v for k, v in result.items() if k != "messages"}, indent=2)
     else:
         pruned = {**wrapper, "messages": result["messages"]} if wrapper is not None else result["messages"]
-        json.dump(pruned, sys.stdout, indent=2, ensure_ascii=False)
-    sys.stdout.write("\n")
+        output = json.dumps(pruned, indent=2, ensure_ascii=False)
+    sys.stdout.write(output + "\n")
 
 
 def _prune_output(text: str, max_lines: int, offload: Offloader | None) -> dict:
@@ -142,18 +148,23 @@ def cmd_prune(args: argparse.Namespace) -> None:
     # Fully local: no network access on this path.
     _utf8_stdio()
     if args.file and args.file != "-":
-        text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        try:
+            text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            _fail(f"cannot read {args.file} ({'it is a directory' if Path(args.file).is_dir() else exc.strerror or exc})", 1)
     else:
         text = sys.stdin.read()
 
     if args.mode != "text":
-        parsed = _as_messages(text)
-        if parsed is not None:
-            _prune_messages_cmd(args, *parsed)
-            return
+        try:
+            parsed = _as_messages(text)
+            if parsed is not None:
+                _prune_messages_cmd(args, *parsed)
+                return
+        except RecursionError:
+            _fail("the JSON input is nested too deeply (--mode text treats it as plain text)", 2)
         if args.mode == "messages":
-            sys.stderr.write("vexel: input is not a message array or a chat request body\n")
-            sys.exit(2)
+            _fail("input is not a message array or a chat request body", 2)
 
     result = _prune_output(text, args.max_lines, _offloader(args))
     _record(result["before_tokens"], result["after_tokens"])
@@ -175,20 +186,26 @@ def cmd_wrap(args: argparse.Namespace) -> None:
     cmd = args.cmd
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
+    if not cmd or not cmd[0].strip():
+        _fail("wrap needs a command to run, e.g. `vexel wrap -- pytest -x`", 2)
     # One stream, in the order the command wrote it; decoded as UTF-8 whatever
     # the console code page, so no output can crash the decode.
     try:
         command = child_command(cmd)
     except ValueError as exc:
-        sys.stderr.write(f"vexel: cannot run {cmd[0]} ({exc})\n")
-        sys.exit(2)
-    proc = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-    )
+        _fail(f"cannot run {cmd[0]} ({exc})", 2)
+    try:
+        proc = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError:
+        _fail(f"command not found: {cmd[0]}", 127)
+    except (OSError, ValueError) as exc:  # not executable, a NUL in an argument, ...
+        _fail(f"cannot run {cmd[0]} ({getattr(exc, 'strerror', None) or exc})", 126)
     combined = proc.stdout or ""
     _utf8_stdio()
     if len(combined) > CHAR_THRESHOLD:
@@ -435,6 +452,7 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         prefix_ttl=args.prefix_ttl,
         state_dir=args.prefix_state_dir or None,
         chat_prefix_tracking=not args.stateless_chat,
+        allow_hosts=args.allow_host,
     )
 
 
@@ -445,6 +463,12 @@ def _days(value: str) -> float:
     if not 0 <= days < float("inf"):
         raise argparse.ArgumentTypeError("must be 0 or more")
     return days
+
+
+def _port(value: str) -> int:
+    if not value.strip().isdecimal() or not 1 <= int(value) <= 65535:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a port number (1-65535)")
+    return int(value)
 
 
 def cmd_clean(args: argparse.Namespace) -> None:
@@ -561,8 +585,12 @@ def main(argv: list[str] | None = None) -> None:
                          metavar="DIR", help=proxy_offload_help)
     p_proxy.add_argument("--no-offload", action="store_true",
                          help="Do not offload: without a recoverable original, tail pruning stays near-lossless")
-    p_proxy.add_argument("--port", type=int, default=4000, help="Local port (default: 4000)")
+    p_proxy.add_argument("--port", type=_port, default=4000, help="Local port, 1-65535 (default: 4000)")
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_proxy.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                         help="Also answer requests whose Host or Origin is NAME, e.g. host.docker.internal; can be "
+                              "repeated. By default only 127.0.0.1, localhost and [::1] are answered (and, with another "
+                              "--host, IP addresses), so that no web page can reach the proxy")
     p_proxy.add_argument("--epoch-threshold", type=int, default=500,
                          help="Tail tokens per compaction epoch, with --stateless-chat (default: 500)")
     p_proxy.add_argument("--prefix-cache", type=int, default=128, metavar="N",

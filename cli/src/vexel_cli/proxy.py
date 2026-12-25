@@ -20,7 +20,11 @@ Routes:
                              breaks with causes and wasted cache-write tokens, tokens saved
 
 Query strings (`?beta=true`, `?api-version=...`) are forwarded as received. A
-request Vexel did not change is forwarded as the client's exact bytes.
+request Vexel did not change is forwarded as the client's exact bytes. So is one
+with a `Content-Encoding`: Vexel does not look into compressed bodies.
+
+Only requests addressed to this machine are answered (`LocalOnly`): a web page the
+user has open must not be able to use a local model server or read the stats.
 
 Privacy: request headers are forwarded to the upstream only and are never
 logged or persisted. The log lines carry token counts, prune latency, cache
@@ -33,15 +37,20 @@ text plus hashes) to `~/.vexel/sessions`, and session totals to
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
+import re
 import sys
 import time
+from http import cookiejar
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Iterable
 
 import httpx
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -55,6 +64,7 @@ from vexel_cli.prefix_cache import (
     chat_conversation_key,
     conversation_key,
 )
+from vexel_cli.system import LOCAL_HOSTS
 from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats, client_session
 from vexel_cli.threads import StreamedReply, reply_message, thread_expired, thread_type
 from vexel_cli.usage import fmt_tokens
@@ -62,11 +72,15 @@ from vexel_cli.usage import fmt_tokens
 DEFAULT_EPOCH_THRESHOLD = 500
 DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
 RECENCY_TAIL = 4
+# Running a tool or reading a reply takes longer than httpx's default of 5 seconds, after
+# which every turn would pay for a new TLS handshake.
+KEEPALIVE_SECONDS = 300.0
 
 # Only these request headers reach the upstream (lower-case).
 FORWARD_HEADERS = (
     "authorization",
     "content-type",
+    "content-encoding",
     "accept",
     "openai-organization",
     "openai-project",
@@ -79,6 +93,7 @@ ANTHROPIC_FORWARD_HEADERS = (
     "x-api-key",
     "authorization",  # OAuth / gateway bearer tokens
     "content-type",
+    "content-encoding",
     "accept",
     "user-agent",  # client identity (e.g. claude-cli/...), not python-httpx
     "x-app",
@@ -96,6 +111,67 @@ _DROP_RESPONSE_HEADERS = {
 _EMPTY_RESULT: dict[str, Any] = {
     "before_tokens": 0, "after_tokens": 0, "saved_pct": 0.0, "cache_safe": True, "offloaded_blocks": 0,
 }
+_HOST = re.compile(r"(\[[0-9a-fA-F:.]+\]|[^\[\]:/@\s]+)(?::\d{1,5})?")
+
+
+def _host_name(value: str) -> str | None:
+    """The host in a `Host` header or the authority of an origin, without its port."""
+    match = _HOST.fullmatch(value.strip())
+    return match.group(1).strip("[]").lower() if match else None
+
+
+class LocalOnly:
+    """Answers only requests that were addressed to this machine, else 403.
+
+    A web page can point its own domain name at 127.0.0.1 (DNS rebinding) and so read
+    what a local server returns; its requests still carry that name as `Host`. And it can
+    send requests to 127.0.0.1 directly, which carry its `Origin`. Neither may reach a
+    local model server through `--target`, or the stats.
+
+    `hosts`: further names to accept. A proxy that was bound to another address than
+    loopback (`bind`) is meant to be reached from outside, so it also accepts any IP
+    address as `Host`: rebinding needs a name."""
+
+    def __init__(self, app: Any, hosts: Iterable[str] = (), bind: str = "127.0.0.1") -> None:
+        self.app = app
+        self.hosts = LOCAL_HOSTS | {h.strip("[]").lower() for h in hosts}
+        self.any_address = bind.strip("[]").lower() not in LOCAL_HOSTS
+        if self.any_address:
+            self.hosts |= {bind.strip("[]").lower()}
+
+    def _known(self, authority: str) -> bool:
+        name = _host_name(authority)
+        if name is None or name in self.hosts:
+            return name is not None
+        if self.any_address:
+            with contextlib.suppress(ValueError):
+                return bool(ipaddress.ip_address(name))
+        return False
+
+    def _refusal(self, headers: Headers) -> str | None:
+        for host in headers.getlist("host"):
+            if not self._known(host):
+                return "this Host"
+        for origin in headers.getlist("origin"):
+            scheme, _, authority = origin.partition("://")
+            if scheme not in ("http", "https") or not self._known(authority):
+                return "this Origin"
+        return None
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and (what := self._refusal(Headers(scope=scope))) is not None:
+            message = (f"vexel proxy only answers local requests, and {what} is not local. If it is yours, start the "
+                       "proxy with `vexel proxy --allow-host NAME`")
+            await _error(message, 403, scope["path"].startswith("/v1/messages"))(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def upstream_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(600.0, connect=10.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_SECONDS),
+    )
 
 
 def _upstream_headers(
@@ -127,11 +203,19 @@ def _encode_json(body: dict[str, Any]) -> bytes:
         return json.dumps(body, separators=(",", ":")).encode("ascii")
 
 
-def _response_headers(resp: httpx.Response, *, raw: bool = False) -> dict[str, str]:
-    """Headers to copy back to the client. `raw`: the body is relayed as the
-    upstream's undecoded bytes, so its content-encoding still applies."""
+def _with_headers(response: Response, resp: httpx.Response, *, raw: bool = False) -> Response:
+    """`response` with the upstream's headers, one by one: a header that is there several
+    times (`Set-Cookie`) stays so. `raw`: the body is relayed as the upstream's undecoded
+    bytes, so its content-encoding still applies."""
     drop = _DROP_RESPONSE_HEADERS - {"content-encoding"} if raw else _DROP_RESPONSE_HEADERS
-    return {k: v for k, v in resp.headers.items() if k.lower() not in drop}
+    response.raw_headers += [(name.lower(), value) for name, value in resp.headers.raw
+                             if name.decode("latin-1").lower() not in drop]
+    return response
+
+
+def _encoded(request: Request) -> bool:
+    """Is the request body compressed?"""
+    return request.headers.get("content-encoding", "").strip().lower() not in ("", "identity")
 
 
 async def _once(data: bytes) -> AsyncIterator[bytes]:
@@ -255,7 +339,7 @@ class UsageTap:
             return
         try:
             event = json.loads(line[5:])
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         self.usage.update(extract_usage(event))
         if self.model is None:
@@ -345,13 +429,16 @@ def create_app(
     prefix_tracker: PrefixTracker | None | bool = True,
     chat_prefix_tracking: bool = True,
     stats: ProxyStats | None | bool = True,
+    allow_hosts: Iterable[str] = (),
+    bind: str = "127.0.0.1",
 ) -> Starlette:
     """`prefix_tracker`: True (default) for a fresh in-memory `PrefixTracker`,
     a tracker instance to share one, or False / None for none: then /v1/messages is
     forwarded unchanged and /v1/chat/completions is pruned statelessly.
     `chat_prefix_tracking`: also use it for /v1/chat/completions (tail-only;
     False restores v0.3's stateless chat pruning). `stats`: True for a fresh
-    `ProxyStats`, an instance to share one, False / None to keep none."""
+    `ProxyStats`, an instance to share one, False / None to keep none.
+    `allow_hosts`, `bind`: see `LocalOnly`."""
     base = target.rstrip("/") if target else None
     if prefix_tracker is True:
         prefix_tracker = PrefixTracker()
@@ -360,7 +447,10 @@ def create_app(
         stats = ProxyStats(offload=offload)
     telemetry = stats if isinstance(stats, ProxyStats) else None
     anthropic_base = _anthropic_base(upstream)
-    http = client or httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
+    http = client or upstream_client()
+    # The client is shared by everyone who uses this proxy, so it must not remember cookies:
+    # one API key's session cookie would go out with another's requests.
+    http.cookies = cookiejar.CookieJar(cookiejar.DefaultCookiePolicy(allowed_domains=[]))
     emit = log or (lambda line: print(line, file=sys.stderr, flush=True))
 
     async def read_body(request: Request, anthropic: bool) -> tuple[dict[str, Any], bytes] | JSONResponse:
@@ -369,6 +459,8 @@ def create_app(
             body = json.loads(raw)
         except ValueError:
             return _error("invalid JSON body", 400, anthropic)
+        except RecursionError:
+            return _error("the JSON body is nested too deeply", 400, anthropic)
         if not isinstance(body, dict):
             return _error("body must be a JSON object", 400, anthropic)
         return body, raw
@@ -440,18 +532,18 @@ def create_app(
             usage: dict[str, int] = {}
             model = reply = None
             if resp.status_code < 400:
-                with contextlib.suppress(ValueError):
+                with contextlib.suppress(ValueError, RecursionError):
                     data = resp.json()
                     usage, model = extract_usage(data), extract_model(data)
                     reply = reply_message(data) if threaded else None
             elif resp.status_code == 404 and threaded:
-                with contextlib.suppress(ValueError):
+                with contextlib.suppress(ValueError, RecursionError):
                     result["thread_expired"] = thread_expired(resp.json())
             if reply is not None:
                 with contextlib.suppress(Exception):
                     answered(reply)
             done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic, origin, reply)
-            return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
+            return _with_headers(Response(resp.content, status_code=resp.status_code), resp)
 
         tap = UsageTap(answered if threaded and resp.status_code < 400 else None)
 
@@ -461,13 +553,12 @@ def create_app(
             done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic, origin,
                  tap.reply)
 
-        return StreamingResponse(
+        return _with_headers(StreamingResponse(
             _relay_raw(resp, tap.feed, finished),  # relayed exactly as received, chunk by chunk
             status_code=resp.status_code,
-            headers=_response_headers(resp, raw=True),
             # Also covers a response whose body iterator never started.
             background=BackgroundTask(resp.aclose),
-        )
+        ), resp, raw=True)
 
     def prune(body: dict[str, Any], raw: bytes, anthropic: bool,
               session: str | None = None) -> tuple[bytes, dict[str, Any], float, dict[str, Any]]:
@@ -519,6 +610,8 @@ def create_app(
     async def chat_completions(request: Request) -> Response:
         if base is None:
             return _error("vexel proxy has no --target configured for /v1/chat/completions", 404, False)
+        if _encoded(request):
+            return await relay_encoded(request, "chat/completions")
         origin = origin_of(request)
         parsed = await read_body(request, False)
         if isinstance(parsed, JSONResponse):
@@ -529,7 +622,14 @@ def create_app(
         stream = bool(body.get("stream"))
         return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False, sent, origin)
 
+    async def relay_encoded(request: Request, path: str) -> Response:
+        """A compressed body goes out as it came in: not read, so not trimmed or counted."""
+        emit(f"vexel  /v1/{path}: compressed request forwarded unchanged, not trimmed or counted")
+        return await relay(request, path, await request.body())
+
     async def anthropic_messages(request: Request) -> Response:
+        if _encoded(request):
+            return await relay_encoded(request, "messages")
         origin = origin_of(request)
         parsed = await read_body(request, True)
         if isinstance(parsed, JSONResponse):
@@ -547,7 +647,7 @@ def create_app(
         is trimmed, recorded or counted."""
         raw = await request.body()
         with contextlib.suppress(ValueError, RecursionError):
-            body = json.loads(raw)
+            body = json.loads(raw) if not _encoded(request) else None
             if isinstance(body, dict):
                 sent = replay(body, json.dumps(client_session(body, origin_of(request)["headers"])))
                 if sent is not body:
@@ -576,12 +676,11 @@ def create_app(
             )
         except httpx.HTTPError as exc:
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
-        return StreamingResponse(
+        return _with_headers(StreamingResponse(
             _relay_raw(resp),
             status_code=resp.status_code,
-            headers=_response_headers(resp, raw=True),
             background=BackgroundTask(resp.aclose),
-        )
+        ), resp, raw=True)
 
     async def health(_request: Request) -> Response:
         return JSONResponse({"ok": True, "service": "vexel-proxy", "version": __version__})
@@ -609,6 +708,7 @@ def create_app(
             Route("/v1/messages/count_tokens", count_tokens, methods=["POST"]),
             Route("/v1/{path:path}", passthrough, methods=["GET", "POST", "DELETE"]),
         ],
+        middleware=[Middleware(LocalOnly, hosts=tuple(allow_hosts), bind=bind)],
         lifespan=lifespan,
     )
     app.state.vexel_stats = telemetry
@@ -626,6 +726,8 @@ def build_proxy(
     *,
     chat_prefix_tracking: bool = True,
     log: Callable[[str], None] | None = None,
+    allow_hosts: Iterable[str] = (),
+    bind: str = "127.0.0.1",
 ) -> tuple[Starlette, ProxyStats, dict[str, Any]]:
     """The app `vexel proxy` / `vexel claude` serve, its live stats, and a
     description of its configuration (for the start-up banner)."""
@@ -643,7 +745,7 @@ def build_proxy(
     app = create_app(
         target, upstream=upstream, epoch_threshold=epoch_threshold, offload=offload,
         prefix_tracker=tracker if tracker is not None else False, chat_prefix_tracking=chat_prefix_tracking,
-        stats=stats, log=log,
+        stats=stats, log=log, allow_hosts=allow_hosts, bind=bind,
     )
     info = {"offload": offload, "tracker": tracker, "prefix_cache": prefix_cache, "prefix_ttl": prefix_ttl}
     return app, stats, info
@@ -662,6 +764,7 @@ def serve(
     *,
     chat_prefix_tracking: bool = True,
     stats_path: str | None = None,
+    allow_hosts: Iterable[str] = (),
 ) -> None:
     """`offload_dir` / `state_dir`: None or "" disables offloading / saving
     prefix state to disk. On shutdown the session's totals are folded into
@@ -672,7 +775,7 @@ def serve(
 
     app, stats, info = build_proxy(
         target, epoch_threshold, upstream, offload_dir, prefix_cache, prefix_ttl, state_dir,
-        chat_prefix_tracking=chat_prefix_tracking,
+        chat_prefix_tracking=chat_prefix_tracking, allow_hosts=allow_hosts, bind=host,
     )
     offload, tracker = info["offload"], info["tracker"]
     if offload is not None and outside(offload.directory, Path.cwd()):

@@ -84,6 +84,8 @@ $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
 
 Also set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in terminal 2 to have compactions recognized and counted, and usage grouped by prompt. Without it, Claude Code sends only its session and agent ids. (`vexel claude` sets it.) Vexel reads these headers and does not forward them.
 
+The proxy answers only requests that were addressed to this machine: the `Host` must be `127.0.0.1`, `localhost` or `[::1]`, and so must the `Origin` if there is one (browsers send it). Everything else gets a 403, so a web page you have open cannot use your `--target` (a local Ollama, say) or read `/vexel/stats`, not even by pointing its own domain at `127.0.0.1` (DNS rebinding). If you reach the proxy under another name, for example from a container, start it with `--allow-host host.docker.internal` (repeatable). With `--host` set to a non-loopback address, IP addresses are accepted as `Host` too.
+
 `--upstream https://my-gateway` sends Anthropic traffic to another Anthropic-compatible gateway. `--target <url>` serves the OpenAI route on the same port at the same time.
 
 ### OpenAI-compatible SDKs and Ollama (`/v1/chat/completions`)
@@ -107,7 +109,7 @@ On both routes, `tools`, `system`, leading system/developer messages, user messa
 - **Failing test runs.** A failing pytest, jest / vitest, go test, unittest or cargo test run is rewritten only if that saves at least **4,000 tokens** (`filters.MIN_ERROR_TEST_SAVING_TOKENS`). Below that it is sent verbatim, `PASSED` lines and all. The execution order is what diagnoses order-dependent failures, and on a small suite an agent that has to follow the pointer to read the order back spends an extra turn that costs more than the trim saved. Above the floor, a note precedes the pointer: `[vexel: failing test run trimmed; the full execution order (every test, in run order) is in the offloaded file below - search it with Grep]`. Since 0.4.2 the text decides, with or without `is_error` (`pytest | tail` exits 0). Failing tsc / cargo / build logs keep the 120-token floor.
 - **Very long lines.** Lines over 4,000 characters are matched on their first and last 2,000 characters, so minified or base64 output cannot stall the proxy. An error word in the middle of such a line is not seen; the original is still offloaded before anything is trimmed.
 
-Requests Vexel does not change are forwarded as the client's exact bytes, and query strings are kept. SSE streams are relayed as they arrive. `/v1/messages/count_tokens` gets the history as `/v1/messages` sent it, with nothing new trimmed, recorded or counted in the stats. Other `/v1/*` routes (`/v1/responses`, `/v1/messages/batches`, …) are streamed through unpruned.
+Requests Vexel does not change are forwarded as the client's exact bytes, and query strings are kept. SSE streams are relayed as they arrive. A compressed request (`Content-Encoding: gzip`, `br`, ...) is forwarded as it is, neither trimmed nor counted. Cookies set by the upstream reach the client that caused them and are not kept by the proxy. `/v1/messages/count_tokens` gets the history as `/v1/messages` sent it, with nothing new trimmed, recorded or counted in the stats. Other `/v1/*` routes (`/v1/responses`, `/v1/messages/batches`, …) are streamed through unpruned.
 
 ### Prefix tracking on `/v1/messages`
 

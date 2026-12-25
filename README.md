@@ -112,6 +112,8 @@ $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
 
 Set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` for Claude Code as well: only then does it tell a gateway about compactions. `vexel claude` does that for you.
 
+The proxy answers only requests addressed to `127.0.0.1`, `localhost` or `[::1]`, and refuses web pages from anywhere else (403), so no site you visit can reach your upstream or your stats through it. `--allow-host NAME` adds a name, e.g. `host.docker.internal`.
+
 The proxy logs a `CACHE BREAK` line when one happens, serves the same numbers as `vexel claude` at `http://127.0.0.1:4000/vexel/stats`, and adds its session to `vexel stats` when it stops.
 
 By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off. Tail pruning is then near-lossless, and error results are never touched. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only, so a session with trimmed output may not survive a proxy restart: see [above](#2-run-claude-code-through-vexel-one-command)).
@@ -382,7 +384,7 @@ Other OpenAI-compatible tools may work by overriding their base URL, but they ar
 | --- | --- |
 | `vexel claude [args]` | Run Claude Code behind an in-process proxy on a free port and print a token / cache receipt on exit (`--no-offload`, `--port`, `--upstream`, `--quiet-receipt`, `--log-file`, `--claude-bin`; everything else goes to `claude`) |
 | `vexel statusline` | One status line for Claude Code: cache hit rate, breaks, cache tokens read / written, tokens saved (`--snippet` prints the settings.json entry, `--url`) |
-| `vexel proxy` | Local proxy for Anthropic `/v1/messages` and OpenAI-compatible routes, with `GET /health` and `GET /vexel/stats` (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`, `--stateless-chat`) |
+| `vexel proxy` | Local proxy for Anthropic `/v1/messages` and OpenAI-compatible routes, with `GET /health` and `GET /vexel/stats` (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`, `--stateless-chat`, `--allow-host`) |
 | `vexel stats` | Cumulative savings from `prune` / `wrap`, plus the proxy sessions' token usage (main thread and subagents), cache hit rate, breaks, compactions and read-backs |
 | `vexel clean` | Delete old offloaded originals of a project that no recent conversation points to (`--older-than DAYS`, default 14; `--all`, `--dry-run`, `--dir`, `--prefix-state-dir`) |
 | `vexel prune` | Prune text, a message array or a chat / Anthropic request body offline (`--mode`, `--max-lines`, `--offload-dir`, `--epoch-threshold`, `--recency-tail`) |
