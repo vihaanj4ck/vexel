@@ -20,7 +20,7 @@ pytest.importorskip("starlette")
 from starlette.testclient import TestClient  # noqa: E402
 
 from vexel_cli import cli as cli_mod  # noqa: E402
-from vexel_cli.forensics import CacheForensics, cause_label, classify, fingerprint, format_break  # noqa: E402
+from vexel_cli.forensics import CacheForensics, cause_label, edited_message, fingerprint, format_break, shared_messages  # noqa: E402
 from vexel_cli.proxy import UsageTap, create_app, extract_usage  # noqa: E402
 from vexel_cli.telemetry import ProxyStats  # noqa: E402
 from vexel_cli.usage import normalize_usage, usage_from_tap  # noqa: E402
@@ -115,7 +115,7 @@ def test_append_only_turns_and_moving_breakpoints_are_not_breaks():
     (lambda b: b.update(system=[{"type": "text", "text": "You are Claude Code. CLAUDE.md: use tabs."}]),
      "system_changed"),
     (lambda b: b["messages"][1]["content"][0].update(text="step 0 (edited)"), "message_edited_at_1"),
-    (lambda b: None, "ttl_or_upstream_eviction"),
+    (lambda b: None, "upstream_eviction"),
 ])
 def test_break_causes_and_wasted_tokens(mutate, cause):
     f = CacheForensics(clock=lambda: 1000.0)
@@ -143,7 +143,7 @@ def test_small_misses_rewinds_and_failed_turns_are_not_breaks():
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
     assert f.observe(_body(3), _usage(51_500, 2_000)) is None  # 500-token miss: noise
-    assert f.observe(_body(1), _usage(0, 50_000)) is None  # rewind to an earlier point
+    assert f.observe(_body(1), _usage(50_000, 0)) is None  # rewind: only the shared part is expected back
     assert f.observe(_body(2), None) is None  # no usage (error): never a baseline either
 
 
@@ -153,7 +153,7 @@ def test_idle_gap_is_reported_with_ttl_breaks():
     _warm(f)
     now[0] += 420
     event = f.observe(_body(3), _usage(0, 53_500))
-    assert event.cause == "ttl_or_upstream_eviction" and event.idle_seconds == 420
+    assert event.cause == "ttl_expired" and event.idle_seconds == 420
     assert "idle 7m00s (past the 5-min TTL)" in format_break(event)
 
 
@@ -166,13 +166,14 @@ def test_interleaved_side_request_keeps_its_own_baseline():
     assert f.observe(_body(3), _usage(52_000, 1_500)) is None
 
 
-def test_classify_and_fingerprint_ignore_cache_control():
+def test_fingerprint_ignores_cache_control():
     a, b = _body(2), _body(2)
     b["messages"][-1]["content"][-1].pop("cache_control")
     b["system"][0]["cache_control"] = dict(EPHEMERAL)
-    assert fingerprint(a) == fingerprint(b)
-    assert classify(fingerprint(a), fingerprint(_body(3))) == (None, None)
-    assert classify(fingerprint(_body(3)), fingerprint(a))[0] == "rewind"
+    fa, fb, longer = fingerprint(a), fingerprint(b), fingerprint(_body(3))
+    assert fa.settings == fb.settings and fa.messages == fb.messages
+    assert shared_messages(fa, longer) == shared_messages(longer, fa) == len(a["messages"])
+    assert edited_message(fa, longer) is None and edited_message(longer, fa) is None
 
 
 # ---- through the proxy: /vexel/stats, log lines, persistence -------------------------------

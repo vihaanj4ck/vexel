@@ -52,7 +52,7 @@ from vexel_cli.prefix_cache import (
     chat_conversation_key,
     conversation_key,
 )
-from vexel_cli.telemetry import ProxyStats
+from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats
 from vexel_cli.usage import fmt_tokens
 
 DEFAULT_EPOCH_THRESHOLD = 500
@@ -348,6 +348,7 @@ def create_app(
         usage: dict[str, int],
         model: str | None,
         anthropic: bool,
+        origin: dict[str, Any],
     ) -> None:
         """One request finished (or failed): log it and account it. Never raises."""
         extra: list[str] = []
@@ -359,7 +360,7 @@ def create_app(
                 if isinstance(messages, list) and messages:
                     key = conversation_key(sent) if anthropic else chat_conversation_key(messages)
                 extra = telemetry.record(body=sent, result=result, status=status, usage=usage or None,
-                                         model=model, anthropic=anthropic, conversation=key)
+                                         model=model, anthropic=anthropic, conversation=key, **origin)
         except Exception:  # noqa: BLE001 - accounting must never break a request
             extra = []
         emit(format_log_line(result, prune_ms, status, stream, usage))
@@ -375,6 +376,7 @@ def create_app(
         prune_ms: float,
         anthropic: bool,
         sent: dict[str, Any],
+        origin: dict[str, Any],
     ) -> Response:
         headers.setdefault("content-type", "application/json")
         try:
@@ -386,7 +388,7 @@ def create_app(
             else:
                 resp = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
-            done(sent, result, prune_ms, f"upstream error ({type(exc).__name__})", stream, {}, None, anthropic)
+            done(sent, result, prune_ms, f"upstream error ({type(exc).__name__})", stream, {}, None, anthropic, origin)
             return _error(f"vexel proxy could not reach upstream: {type(exc).__name__}", 502, anthropic)
 
         if not stream:
@@ -396,7 +398,7 @@ def create_app(
                 with contextlib.suppress(ValueError):
                     data = resp.json()
                     usage, model = extract_usage(data), extract_model(data)
-            done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic)
+            done(sent, result, prune_ms, resp.status_code, False, usage, model, anthropic, origin)
             return Response(resp.content, status_code=resp.status_code, headers=_response_headers(resp))
 
         tap = UsageTap()
@@ -404,7 +406,7 @@ def create_app(
         def finished() -> None:
             # Runs on normal end, client disconnect and errors alike.
             tap.finish()
-            done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic)
+            done(sent, result, prune_ms, resp.status_code, True, tap.usage, tap.model, anthropic, origin)
 
         return StreamingResponse(
             _relay_raw(resp, tap.feed, finished),  # relayed exactly as received, chunk by chunk
@@ -448,9 +450,15 @@ def create_app(
             return body, dict(_EMPTY_RESULT), 0.0
         return pruned, result, (time.perf_counter() - start) * 1000
 
+    def origin_of(request: Request) -> dict[str, Any]:
+        """When a request arrived and the few headers its accounting needs."""
+        headers = {name: request.headers[name] for name in TELEMETRY_HEADERS if name in request.headers}
+        return {"headers": headers, "started": time.time()}
+
     async def chat_completions(request: Request) -> Response:
         if base is None:
             return _error("vexel proxy has no --target configured for /v1/chat/completions", 404, False)
+        origin = origin_of(request)
         parsed = await read_body(request, False)
         if isinstance(parsed, JSONResponse):
             return parsed
@@ -458,9 +466,10 @@ def create_app(
         payload, result, prune_ms, sent = prune(body, raw, False)
         url = _with_query(f"{base}/chat/completions", request)
         stream = bool(body.get("stream"))
-        return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False, sent)
+        return await forward(url, payload, stream, _upstream_headers(request), result, prune_ms, False, sent, origin)
 
     async def anthropic_messages(request: Request) -> Response:
+        origin = origin_of(request)
         parsed = await read_body(request, True)
         if isinstance(parsed, JSONResponse):
             return parsed
@@ -468,7 +477,7 @@ def create_app(
         payload, result, prune_ms, sent = prune(body, raw, True)
         url = _with_query(f"{anthropic_base}/v1/messages", request)
         stream = bool(body.get("stream"))
-        return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True, sent)
+        return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True, sent, origin)
 
     async def passthrough(request: Request) -> Response:
         """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens, OpenAI

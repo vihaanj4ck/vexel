@@ -18,7 +18,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from vexel_cli.core import cache_breakpoint
 from vexel_cli.forensics import BreakEvent, CacheForensics, fingerprint, format_break
@@ -29,6 +29,8 @@ DEFAULT_STATS_PATH = Path.home() / ".vexel" / "stats.json"
 MAX_RECENT_BREAKS = 50
 MAX_READ_BACK_IDS = 4096
 MAX_CLAUDE_SESSIONS = 32
+# Request headers the accounting looks at; never logged or stored.
+TELEMETRY_HEADERS = ("anthropic-beta", "x-claude-code-session-id", "x-claude-code-agent-id")
 MAX_RECENT_SESSIONS = 20
 
 
@@ -143,9 +145,13 @@ class ProxyStats:
         model: str | None = None,
         anthropic: bool = True,
         conversation: str | None = None,
+        headers: Mapping[str, str] | None = None,
+        started: float | None = None,
     ) -> list[str]:
         """Account one finished request. `body` is what went upstream (for the
-        forensics fingerprint); `usage` is the proxy's tap dict (in/out/...).
+        forensics fingerprint); `usage` is the proxy's tap dict (in/out/...);
+        `headers` are the client's `TELEMETRY_HEADERS` (lower-case names) and
+        `started` is when the request arrived.
         Returns extra log lines (cache breaks)."""
         body = body if isinstance(body, dict) else {}
         model = model or (body.get("model") if isinstance(body.get("model"), str) else None)
@@ -154,10 +160,13 @@ class ProxyStats:
         lines: list[str] = []
         event = None
         fp = None
+        headers = headers or {}
+        session = _claude_session(body) or headers.get("x-claude-code-session-id")
         if anthropic and ok and norm is not None and body.get("messages"):
-            with contextlib.suppress(Exception):  # forensics must never fail a request
-                fp = fingerprint(body)
-                event = self.forensics.observe(body, norm, fp=fp)
+            with contextlib.suppress(Exception), self._lock:  # forensics must never fail a request
+                fp = fingerprint(body, headers)
+                event = self.forensics.observe(body, norm, fp=fp, session=session, started=started,
+                                               agent=headers.get("x-claude-code-agent-id"))
             if event is not None:
                 lines.append(format_break(event))
         pruned, offloaded, filtered = _pruned(result)
@@ -170,7 +179,7 @@ class ProxyStats:
                     breakpoint=cache_breakpoint(body) if anthropic else None,
                 )
             reads = self._new_read_backs(result, conversation)
-            for bucket in self._buckets(_claude_session(body)):
+            for bucket in self._buckets(session):
                 bucket.requests += 1
                 if not ok:
                     bucket.errors += 1
