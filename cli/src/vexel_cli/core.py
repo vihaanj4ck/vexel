@@ -37,11 +37,31 @@ PATH_RE = re.compile(
 # AssertionError, RuntimeException) whose "Error" has no word boundary before it.
 ERROR_RE = re.compile(
     r"(?i:\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b)"
-    r"|[A-Za-z_]\w*(?:Error|Exception)\b"
+    r"|[^\W\d]\d*(?:Error|Exception)\b"  # one character before it is enough (and linear)
 )
 CONSTRAINT_RE = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"
 )
+# Longer lines (minified bundles, base64, one-line JSON) are matched on their first
+# and last this many characters only, so no line can stall the proxy's event loop.
+LINE_EDGE_CHARS = 2_000
+
+
+def clip_line(line: str) -> str:
+    """`line`, or the two ends of a very long one. For matching only: what is
+    sent is never clipped."""
+    if len(line) <= 2 * LINE_EDGE_CHARS:
+        return line
+    return f"{line[:LINE_EDGE_CHARS]} … {line[-LINE_EDGE_CHARS:]}"
+
+
+def clip_lines(text: str) -> str:
+    """`clip_line` applied to every line of `text`."""
+    if len(text) <= 2 * LINE_EDGE_CHARS:
+        return text
+    return "\n".join(map(clip_line, text.split("\n")))
+
+
 # Pure per-string helpers are memoized: a proxy re-sends the same history
 # every turn, so only new messages pay the regex cost.
 _CACHE_SIZE = 8192
@@ -63,15 +83,15 @@ def _redact(text: str) -> str:
 
 
 def _has_error(text: str) -> bool:
-    return bool(ERROR_RE.search(text))
+    return bool(ERROR_RE.search(clip_lines(text)))
 
 
 def _has_path(text: str) -> bool:
-    return bool(PATH_RE.search(text))
+    return bool(PATH_RE.search(clip_lines(text)))
 
 
 def _has_constraint(text: str) -> bool:
-    return bool(CONSTRAINT_RE.search(text))
+    return bool(CONSTRAINT_RE.search(clip_lines(text)))
 
 
 @lru_cache(maxsize=_CACHE_SIZE)
@@ -133,17 +153,17 @@ def _dedup_frames(lines: list[str]) -> tuple[list[str], int]:
     i = 0
     while i < len(lines):
         line = lines[i]
-        if not _FRAME_LINE.match(line):
+        if not _FRAME_LINE.match(clip_line(line)):
             if pending:
                 out.append(f"  [... {pending} repeated frame lines omitted ...]\n")
                 pending = 0
-            if _TRACEBACK_START.match(line) or not line.startswith((" ", "\t")):
+            if _TRACEBACK_START.match(clip_line(line)) or not line.startswith((" ", "\t")):
                 seen.clear()
             out.append(line)
             i += 1
             continue
         j = i + 1  # the frame's indented continuation (code line, carets)
-        while j < len(lines) and not _FRAME_LINE.match(lines[j]) and lines[j].startswith((" ", "\t")) and lines[j].strip():
+        while j < len(lines) and not _FRAME_LINE.match(clip_line(lines[j])) and lines[j].startswith((" ", "\t")) and lines[j].strip():
             j += 1
         block = "".join(lines[i:j])
         if block in seen:
@@ -167,7 +187,7 @@ def _error_lines(lines: list[str]) -> set[int]:
     in_traceback = False
     for i, line in enumerate(lines):
         body = line.rstrip("\r\n")
-        if _TRACEBACK_START.match(body):
+        if _TRACEBACK_START.match(clip_line(body)):
             in_traceback = True
             hit = True
         elif in_traceback and (body.startswith((" ", "\t")) or not body.strip()):
@@ -222,7 +242,7 @@ def _trim_indexes(kept: list[str], max_lines: int) -> list[int]:
     n = len(kept)
     head_cap = max(1, max_lines // 2)
     reserve_start = n - (max_lines - head_cap)
-    critical = [i for i in range(reserve_start) if _has_error(kept[i]) or _EXIT_CODE.search(kept[i])]
+    critical = [i for i in range(reserve_start) if _has_error(kept[i]) or _EXIT_CODE.search(clip_line(kept[i]))]
     critical_set = set(critical)
     candidates = critical + [i for i in range(reserve_start) if i not in critical_set and _has_path(kept[i])]
     while True:

@@ -518,7 +518,7 @@ def main(argv: list[str] | None = None) -> None:
                               "record is reloaded from --prefix-state-dir when it comes back (default: 3600)")
     p_proxy.add_argument("--prefix-state-dir", default=os.environ.get("VEXEL_STATE_DIR", str(DEFAULT_STATE_DIR)),
                          metavar="DIR",
-                         help="Save tracked prefixes here (atomic writes, kept 7 days, at most 512 files) so a "
+                         help="Save tracked prefixes here (atomic writes, kept 30 days, at most 4096 files) so a "
                               "restarted proxy replays exactly what it sent before. '' keeps them in memory only; "
                               "then history from before a restart is passed through unpruned "
                               f"(default: $VEXEL_STATE_DIR or {DEFAULT_STATE_DIR})")

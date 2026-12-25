@@ -45,6 +45,10 @@ floor.
 Linter and type-checker output (mypy, eslint, ruff, flake8, `file:12: error:`)
 has no filter, but every finding in it is protected from the generic line
 budget (`has_findings`, `protector`).
+
+Patterns only ever see the first and last `LINE_EDGE_CHARS` characters of a
+line, and must run in linear time on those: avoid two adjacent unbounded repeats
+that can match the same characters.
 """
 
 from __future__ import annotations
@@ -53,7 +57,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from vexel_cli.core import ERROR_RE, _approx_tokens, _collapse_runs
+from vexel_cli.core import ERROR_RE, LINE_EDGE_CHARS, _approx_tokens, _collapse_runs, clip_line
 
 MIN_SAVING_SHARE = 0.15
 MIN_SAVING_TOKENS = 120
@@ -67,7 +71,7 @@ _SAMPLE_CHARS = 200_000
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # `path/to/file.ext:12` / `file.ts(12,5)` / `File "x.py", line 3` / `--> src/main.rs:4:5`
 FILE_LINE = re.compile(
-    r"(?:[\w./\\-]+\.[A-Za-z]{1,5}(?::\d+|\(\d+,\d+\)))|(?:File \"[^\"]+\", line \d+)|(?:-->\s*\S+:\d+)"
+    r"(?:[\w./\\-]\.[A-Za-z]{1,5}(?::\d+|\(\d+,\d+\)))|(?:File \"[^\"]+\", line \d+)|(?:-->\s*\S+:\d+)"
 )
 WARNING = re.compile(r"(?i)\bwarn(?:ing)?s?\b|^\s*\(!\)")  # `(!)`: Vite / Rollup warnings
 # Diagnostic regardless of wording: tracebacks, pytest `E   ` / `>   ` lines, diff markers.
@@ -81,7 +85,7 @@ _DIAGNOSTIC = re.compile(
 # One finding of a linter or type checker: mypy / gcc `a.py:3: error:`, eslint
 # `  3:5  warning  ...`, ruff / flake8 `a.py:3:5: F401`.
 _FINDING = re.compile(
-    r"^(?:[A-Za-z]:)?[^\s:][^:]*:\d+(?::\d+)?: (?:(?:fatal )?error|note|warning)\b"
+    r"^(?:[A-Za-z]:)?[^\s:][^:\n]*:\d+(?::\d+)?: (?:(?:fatal )?error|note|warning)\b"
     r"|^\s+\d+:\d+\s+(?:error|warning)\s+\S|^\S+\.\w+:\d+:\d+: [A-Z]{1,4}\d{2,4}\b"
     r"|^[A-Z]{1,4}\d{3,4} (?:\[\*\] )?\S|^✖ \d+ problems?\b|^Found \d+ errors?\b", re.M
 )
@@ -90,7 +94,9 @@ _FINDING_FILE = re.compile(r"^(?:/|\./|[A-Za-z]:[\\/])?\S(?:.*[\\/])?[^\\/:]+\.\
 
 
 def _plain(line: str) -> str:
-    return _ANSI.sub("", line).rstrip("\r\n")
+    """What the patterns see of a line: no colour codes, no line ending, and only
+    the two ends of a very long one."""
+    return _ANSI.sub("", clip_line(line.rstrip("\r\n")))
 
 
 def is_diagnostic(line: str) -> bool:
@@ -105,7 +111,8 @@ def is_diagnostic(line: str) -> bool:
 def _sample(text: str) -> str:
     if len(text) > 2 * _SAMPLE_CHARS:
         text = text[:_SAMPLE_CHARS] + "\n" + text[-_SAMPLE_CHARS:]
-    return _ANSI.sub("", text)
+    # Blank lines say nothing, and `^\s*` would rescan a long run of them from each one.
+    return _ANSI.sub("", "\n".join(clip_line(line) for line in text.splitlines() if line.strip()))
 
 
 def has_findings(text: str) -> bool:
@@ -124,7 +131,7 @@ def protector(findings: bool = False) -> Callable[[str], bool]:
 # ---- detection -----------------------------------------------------------
 
 _PYTEST = re.compile(
-    r"(?m)(?:^=+ test session starts =+|^\S+::\S+.*\b(?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
+    r"(?m)(?:^=+ test session starts =+|^(?=\S+::\S).*\s(?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
     r"|^\[gw\d+\] \[\s*\d+%\] [A-Z]+ |^(?:FAILED|ERROR) \S+\.py\b"
     r"|^(?:=+ .*|\d+ )(?:passed|failed|errors?)\b.* in [\d.]+s)"
 )
@@ -179,7 +186,7 @@ def detect(text: str) -> str | None:
 # What a failing run prints, whichever part of it survived a pipe.
 _TEST_FAILURE = re.compile(
     r"(?m)^(?:"
-    r"(?:FAILED|ERROR) \S+\.py\b|\S+::\S.*\s(?:FAILED|ERROR)\b|\[gw\d+\] \[\s*\d+%\] (?:FAILED|ERROR)\b"  # pytest
+    r"(?:FAILED|ERROR) \S+\.py\b|(?=\S+::\S).*\s(?:FAILED|ERROR)\b|\[gw\d+\] \[\s*\d+%\] (?:FAILED|ERROR)\b"  # pytest
     r"|(?:=+ )?(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s|=+ (?:FAILURES|ERRORS) =+"
     r"|\s*FAIL\s+\S+\.(?:[jt]sx?|mjs|cjs|vue|svelte)\b"  # jest / vitest
     r"|\s*(?:Test Files|Tests|Test Suites):?\s.*\b[1-9]\d* failed\b"
@@ -211,7 +218,7 @@ def failing_test_run(text: str, kind: str | None = None, *, is_error: bool = Fal
 # ---- per-tool drop rules ---------------------------------------------------
 
 _PYTEST_PASS = re.compile(
-    r"^\S+::\S+.*\s(?:PASSED|SKIPPED|XFAIL|XPASS)\b"
+    r"^(?=\S+::\S).*\s(?:PASSED|SKIPPED|XFAIL|XPASS)\b"
     r"|^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\b"  # pytest-xdist
 )
 _PYTEST_PROGRESS = re.compile(r"^(?:\S+\.py\s+)?[.sx]+\s*(?:\[\s*\d+%\])?\s*$")
@@ -243,7 +250,7 @@ def _drop_cargo(line: str) -> bool:
     return bool(_CARGO_CHATTER.match(_plain(line)))
 
 
-_XDIST_DONE = re.compile(r"^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\s+(\S.*?)\s*$")
+_XDIST_DONE = re.compile(r"^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\s+(\S.*)$")
 _CARGO_PASS = re.compile(r"^test .+ \.\.\. (?:ok|ignored\b.*)$|^\s*(?:PASS|SKIP) \[\s*[\d.]*s?\] ")
 _UNITTEST_PASS = re.compile(r"^.+ \.\.\. (?:ok|skipped\b.*|expected failure)$")
 _GO_DONE = re.compile(r"^\s*--- (?:PASS|SKIP): (\S+)")
@@ -264,6 +271,8 @@ def _passing(kind: str, text: str) -> Callable[[str], bool]:
 
         def go(line: str) -> bool:
             plain = _plain(line)
+            if len(line) > 2 * LINE_EDGE_CHARS:  # its name is cut: it could be another test's
+                return False
             start = _GO_START.match(plain)
             return start.group(1) in done if start else bool(_GO_DONE.match(plain))
 
@@ -271,11 +280,12 @@ def _passing(kind: str, text: str) -> Callable[[str], bool]:
     if kind == "pytest" and "[gw" in text:
         # xdist prints a test's name when it is scheduled and again with its result.
         # A scheduled test with no passing result keeps its line (a crashed worker).
-        ran = {m.group(1) for m in map(_XDIST_DONE.match, map(_plain, text.splitlines())) if m}
+        ran = {m.group(1).rstrip() for m in map(_XDIST_DONE.match, map(_plain, text.splitlines())) if m}
 
         def xdist(line: str) -> bool:
             plain = _plain(line)
-            return bool(_PYTEST_PASS.match(plain)) or plain.strip() in ran
+            return bool(_PYTEST_PASS.match(plain)) or (
+                len(line) <= 2 * LINE_EDGE_CHARS and plain.strip() in ran)  # a cut name could be another test's
 
         return xdist
     pattern = {"pytest": _PYTEST_PASS, "unittest": _UNITTEST_PASS, "cargo_test": _CARGO_PASS}.get(kind)
@@ -345,7 +355,8 @@ def _dedup_warnings(lines: list[str]) -> tuple[list[str], int]:
     counts: dict[str, int] = {}
     for line in lines:
         body = line.rstrip("\r\n")
-        if WARNING.search(body) and not ERROR_RE.search(body):
+        plain = clip_line(body)
+        if WARNING.search(plain) and not ERROR_RE.search(plain):
             counts[body] = counts.get(body, 0) + 1
     out: list[str] = []
     emitted: set[str] = set()

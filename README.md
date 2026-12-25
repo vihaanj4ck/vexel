@@ -148,7 +148,7 @@ Claude Code re-sends the whole conversation every turn with a `cache_control` br
 The `PrefixTracker` handles this:
 
 - **Replays what it sent.** For each conversation (keyed by its first message) it records exactly what it sent. On the next turn it replays that prefix byte-identical and prunes only the newly appended messages, once. The pruned tail is what Anthropic then caches, so later reads are smaller too.
-- **Survives restarts.** Records are written atomically to `~/.vexel/sessions` (private files, kept 7 days, at most 512). A restarted proxy reloads them and replays the same bytes it sent before. Each record stores the pruner version and offload settings it was made with, so upgrading Vexel or changing `--offload-dir` never rewrites history that was already sent.
+- **Survives restarts.** Records are written atomically to `~/.vexel/sessions` (private files, kept 30 days, at most 4096). A restarted proxy reloads them and replays the same bytes it sent before. Each record stores the pruner version and offload settings it was made with, so upgrading Vexel or changing `--offload-dir` never rewrites history that was already sent.
 - **Never rewrites mid-session.** If the proxy sees a conversation it has no record of that already has history (started before the proxy, `--prefix-state-dir ''` plus a restart, or an expired record), it passes that history through **untouched** and records it raw. It logs `prefix join: N msg of untracked history passed through untouched` and prunes only later turns.
 - **Tracking off.** `--prefix-cache 0` turns tracking off. Requests that set no `cache_control` at all are pruned statelessly.
 

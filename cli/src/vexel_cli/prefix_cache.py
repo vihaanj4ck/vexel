@@ -20,7 +20,8 @@ unchanged history), and only the newly appended, uncached tail is pruned.
   file per conversation, bounded by count and age), so a restarted proxy
   replays the exact bytes it sent before the restart. Each record stores the
   `pruner_version` and offload configuration it was written with; a prefix is
-  replayed as recorded even when either has changed since.
+  replayed as recorded even when either has changed since. Records are kept for
+  30 days; one that could not be written is written on the next turn.
 * Matching ignores `cache_control` markers, because clients move the
   breakpoint every turn. The markers in the forwarded request are always the
   client's current ones; only text content is replayed from the record.
@@ -38,7 +39,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -56,13 +56,14 @@ from vexel_cli.core import (
     uses_message_caching,
 )
 from vexel_cli.offload import offload_fingerprint
+from vexel_cli.storage import write_atomic
 
 DEFAULT_MAX_CONVERSATIONS = 128
 DEFAULT_TTL_SECONDS = 3600.0  # in memory; Anthropic's longest cache TTL is 1 hour
 DEFAULT_MAX_ENTRIES = 8192
 DEFAULT_STATE_DIR = Path.home() / ".vexel" / "sessions"
-DEFAULT_STATE_TTL_SECONDS = 7 * 24 * 3600.0  # on disk: long enough for `claude --continue`
-DEFAULT_MAX_STATE_FILES = 512
+DEFAULT_STATE_TTL_SECONDS = 30 * 24 * 3600.0  # on disk: as long as Claude Code keeps a session to resume
+DEFAULT_MAX_STATE_FILES = 4096  # a month of sessions, each subagent being a conversation of its own
 STATE_FORMAT = 1
 _SWEEP_EVERY = 64  # writes between two cleanups of the state directory
 _TMP_GRACE_SECONDS = 3600.0
@@ -128,7 +129,7 @@ def has_history(messages: list[dict[str, Any]]) -> bool:
 
 
 class _Conversation:
-    __slots__ = ("patches", "last_used", "pruner_version", "created_pruner_version", "offload", "source")
+    __slots__ = ("patches", "last_used", "pruner_version", "created_pruner_version", "offload", "source", "unsaved")
 
     def __init__(self, now: float, pruner_version: str, offload: str, source: str = "memory") -> None:
         self.patches: dict[str, Patch] = {}
@@ -137,6 +138,7 @@ class _Conversation:
         self.created_pruner_version = pruner_version
         self.offload = offload
         self.source = source
+        self.unsaved = False  # changed since it was last written to disk
 
 
 def _decode_patch(raw: Any) -> Patch | None:
@@ -242,7 +244,9 @@ class PrefixTracker:
         return conv
 
     def _save(self, key: str, conv: _Conversation) -> None:
-        if self.state_dir is None or self.persist_failed:
+        """Write a record to disk. If that fails the record stays `unsaved` and
+        is written on the conversation's next turn."""
+        if self.state_dir is None:
             return
         record = {
             "format": STATE_FORMAT,
@@ -255,24 +259,20 @@ class PrefixTracker:
             "patches": {chain: [list(edit) for edit in patch] for chain, patch in conv.patches.items()},
         }
         try:
-            if not self.state_dir.exists():
-                self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{key[:12]}.", suffix=".tmp", dir=self.state_dir)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(record, fh, separators=(",", ":"))  # ASCII: lone surrogates survive
-                os.replace(tmp, self._path(key))
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
+            write_atomic(self._path(key), json.dumps(record, separators=(",", ":")))  # ASCII: lone surrogates survive
         except Exception as exc:  # noqa: BLE001 - never fail a request on bookkeeping
+            if not self.persist_failed:  # once per outage
+                self._warn(
+                    f"vexel: cannot save prefix state to {self.state_dir} ({type(exc).__name__}); tracking continues "
+                    "in memory and saving is retried every turn. Until it works, a restart passes already-sent "
+                    "history through unpruned"
+                )
             self.persist_failed = True
-            self._warn(
-                f"vexel: cannot save prefix state to {self.state_dir} ({type(exc).__name__}); tracking continues "
-                "in memory only, so after a restart already-sent history is passed through unpruned"
-            )
             return
+        conv.unsaved = False
+        if self.persist_failed:
+            self.persist_failed = False
+            self._warn(f"vexel: prefix state is being saved to {self.state_dir} again")
         self._writes += 1
         if self._writes % _SWEEP_EVERY == 1:
             self.sweep()
@@ -286,11 +286,12 @@ class PrefixTracker:
         now = self._wall()
         records: list[tuple[float, Path]] = []
         with contextlib.suppress(OSError):
-            for path in self.state_dir.iterdir():
+            for entry in os.scandir(self.state_dir):  # its stat() is free on Windows
                 try:
-                    mtime = path.stat().st_mtime
+                    mtime = entry.stat().st_mtime
                 except OSError:
                     continue
+                path = Path(entry.path)
                 if path.suffix == ".tmp":
                     if now - mtime > _TMP_GRACE_SECONDS:
                         with contextlib.suppress(OSError):
@@ -375,7 +376,8 @@ class PrefixTracker:
         conv.pruner_version = self.pruner_version
         conv.offload = fingerprint
         conv.source = "memory"  # loaded from disk at most once per process
-        if changed:
+        conv.unsaved = conv.unsaved or changed
+        if conv.unsaved:
             self._save(key, conv)
         self._evict(now)
 
