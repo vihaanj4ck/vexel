@@ -1,14 +1,11 @@
-"""Live proxy telemetry: API-equivalent cost, cache hit rate, cache breaks and
-Vexel's savings, served at `GET /vexel/stats` and persisted to the stats store
+"""Live proxy telemetry: the API's exact token usage, cache hit rate, cache breaks
+and what Vexel saved, served at `GET /vexel/stats` and persisted to the stats store
 (`~/.vexel/stats.json`) when a proxy session ends.
 
-Everything here is token counts, dollar figures and hashes; no content.
+Everything here is token counts and hashes; no content and no prices.
 
-Estimated savings: tokens Vexel pruned from a conversation's new tail would
-otherwise have been written to the cache once (at this request's write rate)
-and read back on every later request of that conversation (at the cache-read
-rate). Pruned-token counts use Vexel's approximate counter, so the figure is an
-estimate, labelled as such.
+`tokens` are the API's own numbers. `vexel.saved_*_tokens` are estimates: see
+`savings.py` for how each forwarded prompt is credited.
 """
 
 from __future__ import annotations
@@ -23,15 +20,16 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from vexel_cli.forensics import BreakEvent, CacheForensics, format_break
-from vexel_cli.pricing import COST_KEYS, ModelPrice, cost, price_for, usage_from_tap, write_rate
+from vexel_cli.core import cache_breakpoint
+from vexel_cli.forensics import BreakEvent, CacheForensics, fingerprint, format_break
+from vexel_cli.savings import SAVED_KEYS, SavingsLedger
+from vexel_cli.usage import USAGE_KEYS, usage_from_tap
 
 DEFAULT_STATS_PATH = Path.home() / ".vexel" / "stats.json"
 MAX_RECENT_BREAKS = 50
-MAX_TRACKED_CONVERSATIONS = 256
+MAX_READ_BACK_IDS = 4096
 MAX_CLAUDE_SESSIONS = 32
 MAX_RECENT_SESSIONS = 20
-USAGE_KEYS = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
 
 
 class Totals:
@@ -40,27 +38,26 @@ class Totals:
     def __init__(self) -> None:
         self.requests = 0
         self.errors = 0
-        self.unpriced_requests = 0
         self.models: Counter[str] = Counter()
         self.usage = dict.fromkeys(USAGE_KEYS, 0)
-        self.cost = dict.fromkeys(COST_KEYS, 0.0)
         self.breaks = 0
-        self.wasted_usd = 0.0
+        self.wasted_write_tokens = 0
         self.break_tokens = 0
-        self.by_cause: dict[str, dict[str, float]] = {}
+        self.by_cause: dict[str, dict[str, int]] = {}
         self.recent_breaks: list[dict[str, Any]] = []
         self.tokens_pruned = 0
         self.offloaded_blocks = 0
         self.filtered_blocks = 0
-        self.savings_usd = 0.0
+        self.offload_reads = 0
+        self.saved = dict.fromkeys(SAVED_KEYS, 0)
 
     def add_break(self, event: BreakEvent) -> None:
         self.breaks += 1
         self.break_tokens += event.missed_tokens
-        self.wasted_usd += event.penalty_usd or 0.0
-        slot = self.by_cause.setdefault(event.cause, {"count": 0, "usd": 0.0, "tokens": 0})
+        self.wasted_write_tokens += event.rewritten_tokens
+        slot = self.by_cause.setdefault(event.cause, {"count": 0, "wasted_write_tokens": 0, "tokens": 0})
         slot["count"] += 1
-        slot["usd"] += event.penalty_usd or 0.0
+        slot["wasted_write_tokens"] += event.rewritten_tokens
         slot["tokens"] += event.missed_tokens
         self.recent_breaks.append(event.to_dict())
         del self.recent_breaks[:-MAX_RECENT_BREAKS]
@@ -68,29 +65,28 @@ class Totals:
     def snapshot(self) -> dict[str, Any]:
         u = self.usage
         prompt = u["input"] + u["cache_read"] + u["cache_write"]
-        causes = sorted(self.by_cause.items(), key=lambda kv: (-kv[1]["usd"], -kv[1]["count"]))
+        causes = sorted(self.by_cause.items(), key=lambda kv: (-kv[1]["tokens"], -kv[1]["count"]))
         return {
             "requests": self.requests,
             "errors": self.errors,
-            "unpriced_requests": self.unpriced_requests,
             "models": dict(self.models.most_common()),
             "primary_model": self.models.most_common(1)[0][0] if self.models else None,
             "tokens": dict(u),
-            "cost_usd": {k: round(v, 6) for k, v in self.cost.items()},
             "cache_hit_rate": round(u["cache_read"] / prompt, 4) if prompt else None,
             "cache_breaks": {
                 "count": self.breaks,
-                "wasted_usd": round(self.wasted_usd, 6),
+                "wasted_write_tokens": self.wasted_write_tokens,
                 "tokens": self.break_tokens,
-                "by_cause": {c: {"count": int(v["count"]), "usd": round(v["usd"], 6), "tokens": int(v["tokens"])}
-                             for c, v in causes},
+                "by_cause": {c: dict(v) for c, v in causes},
                 "recent": list(self.recent_breaks),
             },
             "vexel": {
                 "tokens_pruned": self.tokens_pruned,
                 "offloaded_blocks": self.offloaded_blocks,
                 "filtered_blocks": self.filtered_blocks,
-                "est_savings_usd": round(self.savings_usd, 6),
+                "offload_files": self.offloaded_blocks,
+                "offload_reads": self.offload_reads,
+                **{f"saved_{k}_tokens": v for k, v in self.saved.items()},
                 "token_counter": "approximate",
             },
         }
@@ -120,7 +116,8 @@ class ProxyStats:
         self.forensics = forensics or CacheForensics(clock=clock)
         self.total = Totals()
         self.sessions: OrderedDict[str, Totals] = OrderedDict()
-        self._live_pruned: OrderedDict[str, int] = OrderedDict()  # conversation -> tokens pruned so far
+        self.ledger = SavingsLedger()
+        self._read_back: OrderedDict[tuple[str | None, str], None] = OrderedDict()  # calls already counted
         self._lock = threading.Lock()
 
     # ---- recording -------------------------------------------------------
@@ -153,24 +150,26 @@ class ProxyStats:
         body = body if isinstance(body, dict) else {}
         model = model or (body.get("model") if isinstance(body.get("model"), str) else None)
         ok = isinstance(status, int) and status < 400
-        norm = usage_from_tap(usage) if usage else None
-        if norm is not None and not anthropic:
-            # OpenAI: prompt_tokens includes cached tokens.
-            norm["input"] = max(0, norm["input"] - norm["cache_read"])
-        priced = price_for(model) if anthropic else None
-        price = priced[1] if priced else None
+        norm = usage_from_tap(usage, anthropic=anthropic) if usage else None
         lines: list[str] = []
         event = None
+        fp = None
         if anthropic and ok and norm is not None and body.get("messages"):
             with contextlib.suppress(Exception):  # forensics must never fail a request
-                event = self.forensics.observe(body, norm, price)
+                fp = fingerprint(body)
+                event = self.forensics.observe(body, norm, fp=fp)
             if event is not None:
                 lines.append(format_break(event))
-        pruned, new_pruned, offloaded, filtered = _pruned(result)
+        pruned, offloaded, filtered = _pruned(result)
         with self._lock:
-            live = 0
-            if conversation is not None:
-                live = self._live_pruned.get(conversation, 0)
+            saved = dict.fromkeys(SAVED_KEYS, 0)
+            if ok and norm is not None:
+                saved = self.ledger.credit(
+                    result, norm, anthropic=anthropic, model=model or "",
+                    chains=fp.messages if fp is not None else (),
+                    breakpoint=cache_breakpoint(body) if anthropic else None,
+                )
+            reads = self._new_read_backs(result, conversation)
             for bucket in self._buckets(_claude_session(body)):
                 bucket.requests += 1
                 if not ok:
@@ -180,23 +179,30 @@ class ProxyStats:
                 bucket.tokens_pruned += pruned
                 bucket.offloaded_blocks += offloaded
                 bucket.filtered_blocks += filtered
+                bucket.offload_reads += reads
                 if norm is not None:
                     for k in USAGE_KEYS:
                         bucket.usage[k] += norm[k]
-                    if price is not None:
-                        for k, v in cost(norm, price).items():
-                            bucket.cost[k] += v
-                        bucket.savings_usd += _savings(norm, price, live, new_pruned, pruned)
-                    elif norm["input"] or norm["output"] or norm["cache_read"]:
-                        bucket.unpriced_requests += 1
+                    for k in SAVED_KEYS:
+                        bucket.saved[k] += saved[k]
                 if event is not None:
                     bucket.add_break(event)
-            if conversation is not None and new_pruned and ok:
-                self._live_pruned[conversation] = live + new_pruned
-                self._live_pruned.move_to_end(conversation)
-                while len(self._live_pruned) > MAX_TRACKED_CONVERSATIONS:
-                    self._live_pruned.popitem(last=False)
         return lines
+
+    def _new_read_backs(self, result: dict[str, Any], conversation: str | None) -> int:
+        """Calls in this request that read an offloaded file and were not counted
+        before (stateless pruning decides about the same call on every turn)."""
+        new = 0
+        for d in result.get("decisions") or []:
+            call_id = d.get("read_back")
+            key = (conversation, call_id)
+            if not isinstance(call_id, str) or key in self._read_back:
+                continue
+            self._read_back[key] = None
+            new += 1
+            while len(self._read_back) > MAX_READ_BACK_IDS:
+                self._read_back.popitem(last=False)
+        return new
 
     # ---- reading ---------------------------------------------------------
 
@@ -207,8 +213,9 @@ class ProxyStats:
             data["started_at"] = self.started_at
             if self.offload is not None and hasattr(self.offload, "count"):
                 data["vexel"]["offload_writes"] = self.offload.count
+                data["vexel"]["offload_files"] = len(getattr(self.offload, "files", ()))
                 data["vexel"]["offload_dir"] = str(getattr(self.offload, "directory", ""))
-            data["vexel"]["savings_label"] = "API-equivalent, estimated"
+            data["vexel"]["savings_label"] = "estimated tokens kept out of prompts actually sent"
             if session is not None:
                 bucket = self.sessions.get(session)
                 data["session"] = bucket.snapshot() if bucket is not None else None
@@ -250,7 +257,9 @@ class ProxyStats:
 
 
 def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: float) -> None:
-    """Add one session snapshot to the cumulative `proxy` section of stats.json."""
+    """Add one session snapshot to the cumulative `proxy` section of stats.json.
+    Keys this version does not know (the dollar totals of v0.4.0 / v0.4.1) are left
+    in the file as they are."""
 
     def add(key: str, value: float) -> None:
         current = proxy.get(key, 0)
@@ -258,54 +267,39 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
 
     add("sessions", 1)
     add("requests", snap["requests"])
-    add("cost_usd", snap["cost_usd"]["total"])
-    add("output_usd", snap["cost_usd"]["output"])
-    add("cache_read_usd", snap["cost_usd"]["cache_read"])
-    add("cache_write_usd", snap["cost_usd"]["cache_write"])
-    add("input_usd", snap["cost_usd"]["input"])
     add("cache_read_tokens", snap["tokens"]["cache_read"])
     add("cache_write_tokens", snap["tokens"]["cache_write"])
     add("input_tokens", snap["tokens"]["input"])
     add("output_tokens", snap["tokens"]["output"])
     add("cache_breaks", snap["cache_breaks"]["count"])
-    add("wasted_usd", snap["cache_breaks"]["wasted_usd"])
+    add("wasted_write_tokens", snap["cache_breaks"]["wasted_write_tokens"])
     add("tokens_pruned", snap["vexel"]["tokens_pruned"])
-    add("est_savings_usd", snap["vexel"]["est_savings_usd"])
+    for key in (*(f"saved_{k}_tokens" for k in SAVED_KEYS), "offload_files", "offload_reads"):
+        add(key, snap["vexel"][key])
     recent = proxy.get("recent_sessions") if isinstance(proxy.get("recent_sessions"), list) else []
     recent.append({
         "ended_at": round(ended_at),
         "duration_seconds": snap["uptime_seconds"],
         "requests": snap["requests"],
         "primary_model": snap["primary_model"],
-        "cost_usd": snap["cost_usd"]["total"],
+        "tokens": {k: snap["tokens"][k] for k in ("cache_read", "cache_write", "output", "input")},
         "cache_hit_rate": snap["cache_hit_rate"],
         "cache_breaks": snap["cache_breaks"]["count"],
-        "wasted_usd": snap["cache_breaks"]["wasted_usd"],
+        "wasted_write_tokens": snap["cache_breaks"]["wasted_write_tokens"],
         "top_cause": next(iter(snap["cache_breaks"]["by_cause"]), None),
         "tokens_pruned": snap["vexel"]["tokens_pruned"],
-        "est_savings_usd": snap["vexel"]["est_savings_usd"],
+        **{f"saved_{k}_tokens": snap["vexel"][f"saved_{k}_tokens"] for k in SAVED_KEYS},
+        "offload_reads": snap["vexel"]["offload_reads"],
     })
     proxy["recent_sessions"] = recent[-MAX_RECENT_SESSIONS:]
 
 
-def _pruned(result: dict[str, Any]) -> tuple[int, int, int, int]:
-    """(tokens not sent this request, of which newly pruned tail tokens,
-    blocks offloaded this request, blocks filtered this request)."""
+def _pruned(result: dict[str, Any]) -> tuple[int, int, int]:
+    """(tokens newly trimmed by this request, blocks offloaded, blocks filtered).
+    Stateless pruning keeps no record, so there it is everything not sent."""
     decisions = result.get("decisions") or []
     offloaded = sum(1 for d in decisions if d.get("reason") == "offloaded")
     filtered = sum(1 for d in decisions if d.get("filter"))
-    if result.get("mode") in ("tail", "new"):
-        new = max(0, int(result.get("tail_before_tokens", 0)) - int(result.get("tail_after_tokens", 0)))
-        return new, new, offloaded, filtered
-    saved = max(0, int(result.get("before_tokens", 0)) - int(result.get("after_tokens", 0)))
-    return saved, 0, offloaded, filtered
-
-
-def _savings(usage: dict[str, int], price: ModelPrice, live: int, new_pruned: int, pruned: int) -> float:
-    """USD this request did not spend because of Vexel (estimate)."""
-    per = price.input / 1_000_000
-    if new_pruned or live:
-        # Earlier pruned tail would be a cache read now; the new pruned tail a cache write.
-        read = live * per * price.read if usage["cache_read"] else live * per
-        return read + new_pruned * per * write_rate(usage, price)
-    return pruned * per  # stateless pruning: billed as plain input
+    before, after = ("tail_before_tokens", "tail_after_tokens") if result.get("mode") in ("tail", "new") else (
+        "before_tokens", "after_tokens")
+    return max(0, int(result.get(before, 0)) - int(result.get(after, 0))), offloaded, filtered

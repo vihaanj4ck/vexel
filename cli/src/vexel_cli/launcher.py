@@ -35,8 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from vexel_cli.forensics import cause_label
-from vexel_cli.pricing import fmt_tokens, fmt_usd
+from vexel_cli.usage import fmt_tokens
 
 LOG_DIR = Path.home() / ".vexel" / "logs"
 MAX_LOG_FILES = 20
@@ -378,44 +377,44 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
+def _plural(n: int, noun: str) -> str:
+    return f"{n} {noun}{'s' if n != 1 else ''}"
+
+
 def format_receipt(snap: dict[str, Any], *, log_path: Path | str | None = None, width: int = 66) -> str:
-    """The end-of-session summary (ASCII only, so any console encoding prints it)."""
+    """The end-of-session summary (ASCII only, so any console encoding prints it).
+    Usage is what the API reported; figures marked ~ are Vexel's estimates."""
     rule = "-" * width
     head = "-- Vexel Session Receipt " + "-" * (width - 25)
     if not snap.get("requests"):
         lines = [head, "  No API requests went through the proxy this session."]
         if log_path:
-            lines.append(f"  Log      {log_path}")
+            lines.append(f"  Log        {log_path}")
         return "\n".join([*lines, rule])
-    cost, tokens, breaks, vx = snap["cost_usd"], snap["tokens"], snap["cache_breaks"], snap["vexel"]
+    tokens, breaks, vx = snap["tokens"], snap["cache_breaks"], snap["vexel"]
     model = snap.get("primary_model") or "unknown model"
     others = len(snap.get("models") or {}) - 1
     model_text = model + (f" (+{others} more)" if others > 0 else "")
     errors = f", {snap['errors']} failed" if snap.get("errors") else ""
+    hit = snap.get("cache_hit_rate")
+    hit_text = f"{hit * 100:.1f}% hit rate" if hit is not None else "no usage reported"
     lines = [
         head,
         f"  Requests   {snap['requests']}{errors}  |  {model_text}  |  {_duration(snap.get('uptime_seconds', 0))}",
-        f"  Cost       {fmt_usd(cost['total'])} API-equivalent  =  output {fmt_usd(cost['output'])}"
-        f"  + cache reads {fmt_usd(cost['cache_read'])}",
-        f"             + cache writes {fmt_usd(cost['cache_write'])}  + uncached input {fmt_usd(cost['input'])}",
+        f"  Usage      {fmt_tokens(tokens['cache_read'])} cache read  |  {fmt_tokens(tokens['cache_write'])} cache write"
+        f"  |  {fmt_tokens(tokens['output'])} out  |  {fmt_tokens(tokens['input'])} uncached",
+        f"  Cache      {hit_text}  |  {_plural(breaks['count'], 'break')} "
+        f"({fmt_tokens(breaks['wasted_write_tokens'])} wasted cache-write tok)",
     ]
-    if snap.get("unpriced_requests"):
-        lines.append(f"             ({snap['unpriced_requests']} request(s) on a model with no known price not included)")
-    hit = snap.get("cache_hit_rate")
-    hit_text = f"{hit * 100:.1f}% hit rate" if hit is not None else "no cache usage reported"
-    count = breaks["count"]
-    if count:
-        lines.append(f"  Cache      {hit_text}  |  {count} break{'s' if count != 1 else ''}, "
-                     f"{fmt_usd(breaks['wasted_usd'])} wasted")
-        for cause, info in list(breaks["by_cause"].items())[:3]:
-            lines.append(f"               {cause} x{info['count']}  -{fmt_usd(info['usd'])}  "
-                         f"({fmt_tokens(info['tokens'])} tok rewritten, {cause_label(cause)})")
-    else:
-        lines.append(f"  Cache      {hit_text}  |  0 breaks")
-    pruned = vx.get("tokens_pruned", 0)
-    offloaded = vx.get("offload_writes", vx.get("offloaded_blocks", 0))
-    lines.append(f"  Vexel      {fmt_tokens(pruned)} tail tokens trimmed  |  {offloaded} offloaded  |  "
-                 f"~{fmt_usd(vx.get('est_savings_usd', 0.0))} saved (API-equivalent, est.)")
+    for cause, info in list(breaks["by_cause"].items())[:3]:
+        resent = info["tokens"] - info["wasted_write_tokens"]
+        lines.append(f"               {cause} x{info['count']}  {fmt_tokens(info['wasted_write_tokens'])} rewritten"
+                     + (f", {fmt_tokens(resent)} re-sent uncached" if resent else ""))
+    saved = [f"~{fmt_tokens(vx[key])} {label}" for key, label in (
+        ("saved_cache_write_tokens", "cache-write"), ("saved_cache_read_tokens", "cache-read"),
+        ("saved_uncached_in_tokens", "uncached-input")) if vx.get(key)]
+    lines.append(f"  Saved      {'  +  '.join(saved)}  (est.)" if saved else "  Saved      nothing was trimmed")
+    lines.append(f"  Offloads   {_plural(vx.get('offload_files', 0), 'file')}  |  {vx.get('offload_reads', 0)} read back")
     if log_path:
         lines.append(f"  Log        {log_path}")
     lines.append(rule)

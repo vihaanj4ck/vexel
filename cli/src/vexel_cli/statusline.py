@@ -4,11 +4,12 @@ Claude Code runs the configured `statusLine` command after each update, with
 a JSON payload on stdin, and shows the first line it prints. This command
 asks the running Vexel proxy (`$VEXEL_PROXY_URL`, set by `vexel claude`, or a
 local `$ANTHROPIC_BASE_URL`) for `/vexel/stats` with a 150 ms timeout and prints
-what Claude Code itself does not show: API-equivalent cost so far, cache hit
-rate, cache breaks with what they cost and why, and tokens Vexel trimmed:
+what Claude Code itself does not show: cache hit rate, cache breaks with the
+cache-write tokens they wasted and why, tokens read from and written to the
+cache so far, and roughly how many tokens Vexel kept out of the prompts:
 
-    vexel | $1.42 | 98.4% cache | 0 breaks | -18.4k tok
-    vexel | $2.89 | 94.1% cache | 1 break ($0.42: tools) | -18.4k tok
+    vexel | 98.4% cache | 0 breaks | 389.9k read, 27.3k write | ~24.0k saved
+    vexel | 94.1% cache | 1 break (48.2k wasted: tools) | 389.9k read, 75.5k write | ~24.0k saved
 
 It never fails: empty or malformed stdin, no proxy, a slow proxy or a bad
 reply all degrade to a short fallback line, exit status 0. Standard library
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from vexel_cli.forensics import cause_label
-from vexel_cli.pricing import fmt_tokens, fmt_usd
+from vexel_cli.usage import fmt_tokens
 
 TIMEOUT_SECONDS = 0.15
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -85,22 +86,23 @@ def render(stats: dict[str, Any] | None) -> str:
     try:
         if not data.get("requests"):
             return "vexel | ready | no requests yet"
-        total = data["cost_usd"]["total"]
         hit = data.get("cache_hit_rate")
-        breaks = data["cache_breaks"]
-        pruned = data["vexel"].get("tokens_pruned", 0)
-    except (AttributeError, KeyError, TypeError):
+        tokens, breaks, vx = data["tokens"], data["cache_breaks"], data["vexel"]
+        count = breaks.get("count", 0)
+        broken = f"{count} break{'s' if count != 1 else ''}"
+        if count:
+            top = next(iter(breaks.get("by_cause") or {}), None)
+            broken += f" ({fmt_tokens(breaks.get('wasted_write_tokens', 0))} wasted{': ' + cause_label(top) if top else ''})"
+        saved = sum(vx.get(f"saved_{key}_tokens", 0) for key in ("cache_write", "cache_read", "uncached_in"))
+        return " | ".join([
+            "vexel",
+            f"{hit * 100:.1f}% cache" if isinstance(hit, (int, float)) else "-- cache",
+            broken,
+            f"{fmt_tokens(tokens['cache_read'])} read, {fmt_tokens(tokens['cache_write'])} write",
+            f"~{fmt_tokens(saved)} saved",
+        ])
+    except (AttributeError, KeyError, TypeError, ValueError):
         return "vexel | stats unavailable"
-    parts = ["vexel", fmt_usd(total), f"{hit * 100:.1f}% cache" if isinstance(hit, (int, float)) else "-- cache"]
-    count = breaks.get("count", 0)
-    if count:
-        top = next(iter(breaks.get("by_cause") or {}), None)
-        detail = f"{fmt_usd(breaks.get('wasted_usd', 0.0))}: {cause_label(top)}" if top else fmt_usd(breaks.get("wasted_usd", 0.0))
-        parts.append(f"{count} break{'s' if count != 1 else ''} ({detail})")
-    else:
-        parts.append("0 breaks")
-    parts.append(f"-{fmt_tokens(pruned)} tok")
-    return " | ".join(parts)
 
 
 def settings_paths(cwd: Path | None = None) -> list[Path]:

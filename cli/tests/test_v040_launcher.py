@@ -170,7 +170,8 @@ def _filled_stats() -> ProxyStats:
     body = {"model": "claude-sonnet-5-5", "system": "s", "tools": [{"name": "a"}],
             "messages": [{"role": "user", "content": "go"}]}
     stats.record(body=body, result={"mode": "tail", "tail_before_tokens": 20_000, "tail_after_tokens": 1_600,
-                                    "decisions": [{"reason": "offloaded"}]},
+                                    "decisions": [{"reason": "offloaded", "message_index": 0, "original_tokens": 20_000,
+                                                   "resulting_tokens": 1_600}]},
                  status=200, usage={"in": 3, "out": 900, "cache_read": 0, "cache_write": 110_000}, conversation="c")
     changed = {**body, "tools": [{"name": "a"}, {"name": "b"}],
                "messages": body["messages"] + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "y"}]}
@@ -179,15 +180,16 @@ def _filled_stats() -> ProxyStats:
     return stats
 
 
-def test_receipt_lists_cost_breakdown_breaks_and_savings_in_ascii():
+def test_receipt_lists_usage_breaks_and_savings_in_ascii():
     text = format_receipt(_filled_stats().snapshot(), log_path="/tmp/v.log")
     text.encode("ascii")  # prints on any console code page
     assert "Vexel Session Receipt" in text
     assert "Requests   2  |  claude-sonnet-5-5" in text
-    assert "API-equivalent" in text and "output $0.01" in text and "cache writes $0.55" in text
-    assert "0.0% hit rate  |  1 break, $0.26 wasted" in text
-    assert "tools_changed x1  -$0.26  (110.0k tok rewritten, tools)" in text
-    assert "18.4k tail tokens trimmed  |  1 offloaded" in text and "saved (API-equivalent, est.)" in text
+    assert "Usage      0 cache read  |  221.0k cache write  |  1.3k out  |  6 uncached" in text and "$" not in text
+    assert "0.0% hit rate  |  1 break (110.0k wasted cache-write tok)" in text
+    assert "tools_changed x1  110.0k rewritten" in text
+    assert "Saved      ~18.4k uncached-input  (est.)" in text  # this request had no cache breakpoint
+    assert "Offloads   1 file  |  0 read back" in text
     assert text.rstrip().endswith("-" * 66) and "Log        /tmp/v.log" in text
 
 
@@ -264,7 +266,7 @@ def test_vexel_claude_end_to_end(tmp_path, monkeypatch):
     # Receipt on stderr, request log in the file (never on Claude Code's screen).
     receipt = err.getvalue()
     assert "Vexel Session Receipt" in receipt and "Requests   1  |  claude-sonnet-5-5" in receipt
-    assert "cache writes $0.05" in receipt and str(log_file) in receipt
+    assert "cache write" in receipt and "$" not in receipt and str(log_file) in receipt
     logged = log_file.read_text(encoding="utf-8")
     assert "json -> 200" in logged and "exited with 7" in logged
     # The session is in the stats store for `vexel stats`.

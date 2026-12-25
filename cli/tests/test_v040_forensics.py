@@ -1,4 +1,4 @@
-"""v0.4.0: usage accounting, dollar pricing, cache-break forensics, /vexel/stats
+"""v0.4.0: usage accounting, cache-break forensics, /vexel/stats
 and persistence of proxy sessions into `vexel stats` (mocked upstream, no network)."""
 
 from __future__ import annotations
@@ -21,79 +21,27 @@ from starlette.testclient import TestClient  # noqa: E402
 
 from vexel_cli import cli as cli_mod  # noqa: E402
 from vexel_cli.forensics import CacheForensics, cause_label, classify, fingerprint, format_break  # noqa: E402
-from vexel_cli.pricing import PRICES, cost, normalize_usage, price_for, usage_from_tap  # noqa: E402
 from vexel_cli.proxy import UsageTap, create_app, extract_usage  # noqa: E402
 from vexel_cli.telemetry import ProxyStats  # noqa: E402
+from vexel_cli.usage import normalize_usage, usage_from_tap  # noqa: E402
 
-SONNET = PRICES["claude-sonnet-5-5"]
 HEADERS = {"x-api-key": "sk-ant-test-0123456789abcdef", "anthropic-version": "2023-06-01"}
 EPHEMERAL = {"type": "ephemeral"}
 
 
-# ---- pricing ---------------------------------------------------------------------
+# ---- usage normalization -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("model, key", [
-    ("claude-sonnet-5-5", "claude-sonnet-5-5"),
-    ("claude-sonnet-5-5-20261001", "claude-sonnet-5-5"),
-    ("claude-opus-5-5[1m]", "claude-opus-5-5"),
-    ("claude-opus-5", "claude-opus-5"),
-    ("claude-haiku-5-5", "claude-haiku-5-5"),
-    ("claude-fable-5-2", "claude-fable-5-2"),
-    ("us.anthropic.claude-opus-4-5-20251101-v1:0", "claude-opus-4-5"),
-    ("claude-opus-4-5@20251101", "claude-opus-4-5"),
-    ("claude-sonnet-4-20250514", "claude-sonnet-4"),
-    ("claude-haiku-4-5", "claude-haiku-4-5"),
-])
-def test_price_lookup_matches_versioned_ids_by_family(model, key):
-    assert price_for(model)[0] == key
-
-
-@pytest.mark.parametrize("model", ["gpt-4o", "claude-3-5-sonnet-latest", "claude-test", "", None, 42])
-def test_unknown_models_are_unpriced_not_guessed(model):
-    assert price_for(model) is None
-
-
-def test_list_prices_and_cache_multipliers():
-    p = {k: (v.input, v.output, v.read) for k, v in PRICES.items()}
-    assert p["claude-sonnet-5-5"] == (2.00, 10.00, 0.05)
-    assert p["claude-opus-5-5"] == (4.00, 20.00, 0.05)
-    assert p["claude-haiku-5-5"] == (0.10, 0.50, 0.05)
-    assert p["claude-fable-5-2"] == (8.00, 40.00, 0.025)
-    assert p["claude-sonnet-4-6"] == (3.00, 15.00, 0.1) and p["claude-opus-4-8"] == (5.00, 25.00, 0.1)
-    assert all(v.write_5m == 1.25 and v.write_1h == 2.0 for v in PRICES.values())
-
-
-def test_cost_breakdown_5m_writes_sonnet():
-    usage = normalize_usage({"input_tokens": 100, "output_tokens": 1000, "cache_read_input_tokens": 100_000,
+def test_normalize_usage_tiers():
+    plain = normalize_usage({"input_tokens": 100, "output_tokens": 1000, "cache_read_input_tokens": 100_000,
                              "cache_creation_input_tokens": 10_000})
-    c = cost(usage, SONNET)
-    assert c["input"] == pytest.approx(0.0002)
-    assert c["output"] == pytest.approx(0.01)
-    assert c["cache_read"] == pytest.approx(0.01)  # 100k x $2/M x 0.05
-    assert c["cache_write_5m"] == pytest.approx(0.025) and c["cache_write_1h"] == 0  # no breakdown -> 5m rate
-    assert c["total"] == pytest.approx(0.0452)
-
-
-def test_cost_breakdown_tiered_1h_writes():
-    usage = normalize_usage({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 10_000,
-                             "cache_creation": {"ephemeral_5m_input_tokens": 4_000,
-                                                "ephemeral_1h_input_tokens": 6_000}})
-    c = cost(usage, SONNET)
-    assert c["cache_write_5m"] == pytest.approx(4_000 * 2e-6 * 1.25)
-    assert c["cache_write_1h"] == pytest.approx(6_000 * 2e-6 * 2.0)
-    assert c["cache_write"] == pytest.approx(0.01 + 0.024)
-
-
-@pytest.mark.parametrize("model, expected", [
-    ("claude-fable-5-2", 1_000_000 * 8e-6 * 0.025),
-    ("claude-opus-5-5", 1_000_000 * 4e-6 * 0.05),
-    ("claude-haiku-5-5", 1_000_000 * 0.1e-6 * 0.05),
-    ("claude-sonnet-4-6", 1_000_000 * 3e-6 * 0.1),
-])
-def test_cache_read_rates_per_model(model, expected):
-    usage = normalize_usage({"cache_read_input_tokens": 1_000_000})
-    assert cost(usage, price_for(model)[1])["cache_read"] == pytest.approx(expected)
+    assert plain == {"input": 100, "output": 1000, "cache_read": 100_000, "cache_write": 10_000,
+                     "cache_write_5m": 10_000, "cache_write_1h": 0}  # no breakdown: the default TTL
+    tiered = normalize_usage({"cache_creation_input_tokens": 10_000, "cache_creation": {
+        "ephemeral_5m_input_tokens": 3_000, "ephemeral_1h_input_tokens": 6_000}})
+    assert (tiered["cache_write_5m"], tiered["cache_write_1h"]) == (4_000, 6_000)
+    for junk in (None, [], {"input_tokens": "x", "output_tokens": True, "cache_read_input_tokens": -4}):
+        assert set(normalize_usage(junk).values()) == {0}
 
 
 # ---- SSE usage parsing ----------------------------------------------------------------
@@ -151,14 +99,14 @@ def _usage(read: int, write: int, inp: int = 3, out: int = 50) -> dict:
 
 
 def _warm(forensics: CacheForensics) -> None:
-    assert forensics.observe(_body(1), _usage(0, 50_000), SONNET) is None
-    assert forensics.observe(_body(2), _usage(50_000, 2_000), SONNET) is None  # append: no break
+    assert forensics.observe(_body(1), _usage(0, 50_000)) is None
+    assert forensics.observe(_body(2), _usage(50_000, 2_000)) is None  # append: no break
 
 
 def test_append_only_turns_and_moving_breakpoints_are_not_breaks():
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
-    assert f.observe(_body(3), _usage(52_000, 1_500), SONNET) is None
+    assert f.observe(_body(3), _usage(52_000, 1_500)) is None
 
 
 @pytest.mark.parametrize("mutate, cause", [
@@ -169,43 +117,34 @@ def test_append_only_turns_and_moving_breakpoints_are_not_breaks():
     (lambda b: b["messages"][1]["content"][0].update(text="step 0 (edited)"), "message_edited_at_1"),
     (lambda b: None, "ttl_or_upstream_eviction"),
 ])
-def test_break_causes_and_dollar_penalty(mutate, cause):
+def test_break_causes_and_wasted_tokens(mutate, cause):
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
     body = _body(3)
     mutate(body)
-    event = f.observe(body, _usage(0, 53_500), SONNET)
+    event = f.observe(body, _usage(0, 53_500))
     assert event is not None and event.cause == cause
     assert event.missed_tokens == 52_000 and event.rewritten_tokens == 52_000 and event.uncached_tokens == 0
-    # rewriting 52k tokens at 1.25x instead of reading them at 0.05x, $2 / MTok
-    assert event.penalty_usd == pytest.approx(52_000 * 2e-6 * (1.25 - 0.05))
     line = format_break(event)
-    assert line.startswith("CACHE BREAK: -$0.12 | cause=" + cause) and "52.0k tokens rewritten" in line
+    assert line.startswith("CACHE BREAK: 52.0k wasted cache-write tokens | cause=" + cause) and "$" not in line
     if cause.startswith("message_edited_at_"):
         assert event.message_index == 1 and cause_label(cause) == "edit"
 
 
-def test_break_rewritten_as_uncached_input_and_1h_writes_are_priced():
+def test_break_resent_as_uncached_input_wastes_no_cache_writes():
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
-    uncached = f.observe(_body(3), _usage(0, 0, inp=53_500), SONNET)
-    assert uncached.uncached_tokens == 52_000 and uncached.rewritten_tokens == 0
-    assert uncached.penalty_usd == pytest.approx(52_000 * 2e-6 * (1 - 0.05))
-
-    g = CacheForensics(clock=lambda: 1000.0)
-    _warm(g)
-    hour = normalize_usage({"input_tokens": 3, "cache_creation_input_tokens": 53_500,
-                            "cache_creation": {"ephemeral_1h_input_tokens": 53_500}})
-    event = g.observe(_body(3), hour, SONNET)
-    assert event.penalty_usd == pytest.approx(52_000 * 2e-6 * (2.0 - 0.05))
+    event = f.observe(_body(3), _usage(0, 0, inp=53_500))
+    assert event.uncached_tokens == 52_000 and event.rewritten_tokens == 0
+    assert format_break(event).startswith("CACHE BREAK: 0 wasted cache-write tokens + 52.0k re-sent uncached | cause=")
 
 
 def test_small_misses_rewinds_and_failed_turns_are_not_breaks():
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
-    assert f.observe(_body(3), _usage(51_500, 2_000), SONNET) is None  # 500-token miss: noise
-    assert f.observe(_body(1), _usage(0, 50_000), SONNET) is None  # rewind to an earlier point
-    assert f.observe(_body(2), None, SONNET) is None  # no usage (error): never a baseline either
+    assert f.observe(_body(3), _usage(51_500, 2_000)) is None  # 500-token miss: noise
+    assert f.observe(_body(1), _usage(0, 50_000)) is None  # rewind to an earlier point
+    assert f.observe(_body(2), None) is None  # no usage (error): never a baseline either
 
 
 def test_idle_gap_is_reported_with_ttl_breaks():
@@ -213,7 +152,7 @@ def test_idle_gap_is_reported_with_ttl_breaks():
     f = CacheForensics(clock=lambda: now[0])
     _warm(f)
     now[0] += 420
-    event = f.observe(_body(3), _usage(0, 53_500), SONNET)
+    event = f.observe(_body(3), _usage(0, 53_500))
     assert event.cause == "ttl_or_upstream_eviction" and event.idle_seconds == 420
     assert "idle 7m00s (past the 5-min TTL)" in format_break(event)
 
@@ -222,9 +161,9 @@ def test_interleaved_side_request_keeps_its_own_baseline():
     f = CacheForensics(clock=lambda: 1000.0)
     _warm(f)
     side = _body(2, system="Summarize the conversation.")
-    f.observe(side, _usage(0, 52_000), SONNET)  # first sight of the other prompt
+    f.observe(side, _usage(0, 52_000))  # first sight of the other prompt
     # The main loop continues: compared with its own previous turn, not the side request.
-    assert f.observe(_body(3), _usage(52_000, 1_500), SONNET) is None
+    assert f.observe(_body(3), _usage(52_000, 1_500)) is None
 
 
 def test_classify_and_fingerprint_ignore_cache_control():
@@ -234,13 +173,6 @@ def test_classify_and_fingerprint_ignore_cache_control():
     assert fingerprint(a) == fingerprint(b)
     assert classify(fingerprint(a), fingerprint(_body(3))) == (None, None)
     assert classify(fingerprint(_body(3)), fingerprint(a))[0] == "rewind"
-
-
-def test_unpriced_model_still_reports_breaks_without_dollars():
-    f = CacheForensics(clock=lambda: 1000.0)
-    _warm(f)
-    event = f.observe(_body(3), _usage(0, 53_500), None)
-    assert event.penalty_usd is None and "cost n/a" in format_break(event)
 
 
 # ---- through the proxy: /vexel/stats, log lines, persistence -------------------------------
@@ -277,7 +209,7 @@ def _post(tc: TestClient, body: dict) -> bytes:
         return b"".join(resp.iter_raw())
 
 
-def test_live_stats_endpoint_reports_cost_cache_and_breaks():
+def test_live_stats_endpoint_reports_usage_cache_and_breaks():
     upstream = Upstream(reads=[0, 50_000, 0], writes=[50_000, 2_000, 53_500])
     lines: list[str] = []
     stats = ProxyStats()
@@ -293,18 +225,17 @@ def test_live_stats_endpoint_reports_cost_cache_and_breaks():
 
     assert data["requests"] == 3 and data["primary_model"] == "claude-sonnet-5-5"
     assert data["tokens"]["cache_read"] == 50_000 and data["tokens"]["output"] == 600
-    expected_writes = (50_000 + 2_000 + 53_500) * 2e-6 * 1.25
-    assert data["cost_usd"]["cache_write"] == pytest.approx(expected_writes, rel=1e-6)
-    assert data["cost_usd"]["output"] == pytest.approx(600 * 10e-6)
+    assert data["tokens"]["cache_write"] == 50_000 + 2_000 + 53_500 and data["tokens"]["input"] == 9
+    assert "usd" not in json.dumps(data) and "$" not in json.dumps(data)
     assert data["cache_breaks"]["count"] == 1
     assert list(data["cache_breaks"]["by_cause"]) == ["tools_changed"]
-    assert data["cache_breaks"]["wasted_usd"] == pytest.approx(52_000 * 2e-6 * 1.2, rel=1e-6)
+    assert data["cache_breaks"]["wasted_write_tokens"] == 52_000
     assert data["cache_breaks"]["recent"][0]["label"] == "tools"
     assert 0 < data["cache_hit_rate"] < 1 and data["uptime_seconds"] >= 0
-    # One request line each, with its cost, plus the forensic line right after the break.
+    # One request line each, with its usage, plus the forensic line right after the break.
     assert sum(line.startswith("vexel ") for line in lines) == 3
-    assert all("cost $" in line for line in lines if line.startswith("vexel "))
-    assert any(line.startswith("CACHE BREAK: -$0.12 | cause=tools_changed | 52.0k tokens rewritten")
+    assert all("cache_write=" in line and "$" not in line for line in lines if line.startswith("vexel "))
+    assert any(line.startswith("CACHE BREAK: 52.0k wasted cache-write tokens | cause=tools_changed")
                for line in lines)
     assert lines.index(next(x for x in lines if x.startswith("CACHE BREAK"))) == len(lines) - 1
 
@@ -340,15 +271,18 @@ def test_session_is_persisted_and_shown_by_vexel_stats(tmp_path):
     body = _body(1)
     tap = {"in": 3, "out": 500, "cache_read": 0, "cache_write": 40_000}
     result = {"mode": "tail", "tail_before_tokens": 9_000, "tail_after_tokens": 1_000, "decisions": [
-        {"reason": "offloaded", "filter": "pytest"}]}
+        {"reason": "offloaded", "filter": "pytest", "message_index": 2, "block_index": 0,
+         "original_tokens": 9_000, "resulting_tokens": 1_000}]}
     stats.record(body=body, result=result, status=200, usage=tap, conversation="c1")
-    stats.record(body=_body(2), result={"mode": "tail", "tail_before_tokens": 0, "tail_after_tokens": 0},
+    stats.record(body=_body(2), result={"mode": "tail", "tail_before_tokens": 0, "tail_after_tokens": 0, "decisions": [
+                     {"reason": "prefix_replay", "message_index": 2, "block_index": 0,
+                      "original_tokens": 9_000, "resulting_tokens": 1_000}]},
                  status=200, usage={"in": 3, "out": 10, "cache_read": 40_000, "cache_write": 500},
                  conversation="c1")
     snap = stats.snapshot()
     assert snap["vexel"]["tokens_pruned"] == 8_000 and snap["vexel"]["filtered_blocks"] == 1
-    # 8k tokens not written (1.25x) on turn 1, not read (0.05x) on turn 2, at $2 / MTok
-    assert snap["vexel"]["est_savings_usd"] == pytest.approx(8_000 * 2e-6 * (1.25 + 0.05))
+    # 8k tokens not written on turn 1, not read on turn 2
+    assert snap["vexel"]["saved_cache_write_tokens"] == snap["vexel"]["saved_cache_read_tokens"] == 8_000
     assert stats.persist(stats_file) is True
     stats.persist(stats_file)  # a second session adds up
     saved = json.loads(stats_file.read_text(encoding="utf-8"))
@@ -361,6 +295,8 @@ def test_session_is_persisted_and_shown_by_vexel_stats(tmp_path):
     text = out.getvalue()
     assert "Runs:" in text and "Proxy sessions" in text and "Sessions:     2 (4 requests)" in text
     assert "0 break(s)" in text and "Trimmed:      16.0k tail tokens" in text
+    assert "Usage:        80.0k cache read, 81.0k cache write, 1.0k out" in text and "$" not in text
+    assert "Saved:        ~16.0k cache-write, ~16.0k cache-read" in text
 
 
 def test_stats_persist_survives_a_corrupt_store(tmp_path):

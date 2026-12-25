@@ -13,16 +13,15 @@ Routes:
                              (Anthropic-looking requests go to `--upstream`, the rest
                              to `--target`)
   GET /health                readiness probe
-  GET /vexel/stats           live JSON: API-equivalent cost, cache hit rate, cache
-                             breaks with causes and dollar penalties, Vexel savings
+  GET /vexel/stats           live JSON: exact API token usage, cache hit rate, cache
+                             breaks with causes and wasted cache-write tokens, tokens saved
 
 Query strings (`?beta=true`, `?api-version=...`) are forwarded as received. A
 request Vexel did not change is forwarded as the client's exact bytes.
 
 Privacy: request headers are forwarded to the upstream only and are never
 logged or persisted. The log lines carry token counts, prune latency, cache
-safety, the upstream's usage, API-equivalent cost and cache-break causes,
-nothing else. Pruned originals are offloaded to a local directory (default
+safety, the upstream's usage and cache-break causes, nothing else. Pruned originals are offloaded to a local directory (default
 `<cwd>/.vexel/offload`), the prefix tracker's records (only the rewritten
 text plus hashes) to `~/.vexel/sessions`, and session totals to
 `~/.vexel/stats.json`; all stay on the local disk.
@@ -53,9 +52,8 @@ from vexel_cli.prefix_cache import (
     chat_conversation_key,
     conversation_key,
 )
-from vexel_cli.pricing import cost as usd_cost
-from vexel_cli.pricing import price_for, usage_from_tap
 from vexel_cli.telemetry import ProxyStats
+from vexel_cli.usage import fmt_tokens
 
 DEFAULT_EPOCH_THRESHOLD = 500
 DEFAULT_ANTHROPIC_UPSTREAM = "https://api.anthropic.com"
@@ -258,7 +256,6 @@ def format_log_line(
     status: int | str,
     stream: bool,
     usage: dict[str, int] | None = None,
-    cost_usd: float | None = None,
 ) -> str:
     saved = result["before_tokens"] - result["after_tokens"]
     extras = ""
@@ -279,8 +276,6 @@ def format_log_line(
     if usage:
         shown = " ".join(f"{k}={usage[k]:,}" for k in ("in", "out", "cache_read", "cache_write") if k in usage)
         extras += f"usage {shown}  "
-    if cost_usd is not None:
-        extras += f"cost ${cost_usd:.4f}  "
     # prefix-only: the system prefix is intact but already-sent history was rewritten.
     safe = "yes" if result["cache_safe"] else "prefix-only" if result.get("prefix_preserved") else "no"
     return (
@@ -355,13 +350,9 @@ def create_app(
         anthropic: bool,
     ) -> None:
         """One request finished (or failed): log it and account it. Never raises."""
-        cost_usd = None
         extra: list[str] = []
         try:
             model = model or (sent.get("model") if isinstance(sent.get("model"), str) else None)
-            priced = price_for(model) if anthropic and usage else None
-            if priced is not None:
-                cost_usd = usd_cost(usage_from_tap(usage), priced[1])["total"]
             if telemetry is not None:
                 messages = sent.get("messages")
                 key = None
@@ -371,7 +362,7 @@ def create_app(
                                          model=model, anthropic=anthropic, conversation=key)
         except Exception:  # noqa: BLE001 - accounting must never break a request
             extra = []
-        emit(format_log_line(result, prune_ms, status, stream, usage, cost_usd))
+        emit(format_log_line(result, prune_ms, status, stream, usage))
         for line in extra:
             emit(line)
 
@@ -634,7 +625,8 @@ def serve(
             snap = stats.snapshot()
             print(
                 f"vexel: session saved to stats ({snap['requests']} requests, "
-                f"${snap['cost_usd']['total']:.2f} API-equivalent); see `vexel stats`",
+                f"{fmt_tokens(snap['tokens']['cache_read'])} cache read, "
+                f"{fmt_tokens(snap['tokens']['cache_write'])} cache write); see `vexel stats`",
                 file=sys.stderr,
                 flush=True,
             )

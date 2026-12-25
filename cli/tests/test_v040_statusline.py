@@ -27,7 +27,8 @@ BODY = {"model": "claude-sonnet-5-5", "system": "s", "tools": [{"name": "a"}],
 
 def _stats(with_break: bool) -> dict:
     stats = ProxyStats()
-    stats.record(body=BODY, result={"mode": "tail", "tail_before_tokens": 20_000, "tail_after_tokens": 1_600},
+    stats.record(body=BODY, result={"mode": "tail", "tail_before_tokens": 20_000, "tail_after_tokens": 1_600, "decisions": [
+                     {"reason": "offloaded", "message_index": 0, "original_tokens": 20_000, "resulting_tokens": 1_600}]},
                  status=200, usage={"in": 3, "out": 500, "cache_read": 100_000, "cache_write": 2_000},
                  conversation="c")
     if with_break:
@@ -43,13 +44,12 @@ def _stats(with_break: bool) -> dict:
 
 
 def test_render_clean_session():
-    # 100k read x $0.10/M + 2k write x $2.50/M + 500 out x $10/M = $0.02
-    assert render(_stats(False)) == "vexel | $0.02 | 98.0% cache | 0 breaks | -18.4k tok"
+    assert render(_stats(False)) == "vexel | 98.0% cache | 0 breaks | 100.0k read, 2.0k write | ~18.4k saved"
 
 
-def test_render_break_alert_names_cost_and_cause():
-    # 102k tokens rewritten at $2.50/M instead of read at $0.10/M: -$0.24
-    assert render(_stats(True)) == "vexel | $0.28 | 48.8% cache | 1 break ($0.24: tools) | -18.4k tok"
+def test_render_break_alert_names_wasted_tokens_and_cause():
+    assert render(_stats(True)) == (
+        "vexel | 48.8% cache | 1 break (102.0k wasted: tools) | 100.0k read, 105.0k write | ~18.4k saved")
 
 
 def test_render_prefers_the_claude_code_session_bucket():
@@ -64,7 +64,7 @@ def test_render_prefers_the_claude_code_session_bucket():
     (None, "vexel | proxy offline"),
     ({}, "vexel | proxy offline"),
     ({"requests": 0}, "vexel | ready | no requests yet"),
-    ({"requests": 3, "cost_usd": "bad"}, "vexel | stats unavailable"),
+    ({"requests": 3, "tokens": "bad"}, "vexel | stats unavailable"),
     ({"requests": 3}, "vexel | stats unavailable"),
 ])
 def test_render_degrades_never_raises(stats, expected):

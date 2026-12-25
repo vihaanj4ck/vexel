@@ -21,9 +21,9 @@ fingerprint diff names the cause:
 * `ttl_or_upstream_eviction`  the wire prefix was byte-identical, so the
   entry expired (TTL) or was evicted on Anthropic's side
 
-The dollar penalty is what the miss cost compared with reading those tokens
-from cache: tokens rewritten as cache writes at the write rate, plus tokens
-billed as uncached input, minus the cache-read price of all of them.
+The cost of a break is reported in tokens: how many had to be written to the
+cache again (wasted `cache_write` tokens), and how many were re-sent as plain
+uncached input instead.
 
 Only hashes and token counts are kept in memory; no content is stored.
 `cache_control` markers are ignored when hashing (they move every turn).
@@ -39,7 +39,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from vexel_cli.pricing import ModelPrice, fmt_tokens, fmt_usd, write_rate
+from vexel_cli.usage import fmt_tokens
 
 # Anthropic's smallest cacheable prefix is 1,024 tokens: smaller misses are noise.
 MIN_BREAK_TOKENS = 1024
@@ -145,9 +145,8 @@ class BreakEvent:
     cause: str
     message_index: int | None
     missed_tokens: int  # cached last turn, not read back this turn
-    rewritten_tokens: int  # ... re-sent as cache writes
+    rewritten_tokens: int  # ... written to the cache again: the wasted cache_write tokens
     uncached_tokens: int  # ... re-sent as uncached input
-    penalty_usd: float | None  # None: model not priced
     idle_seconds: float
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -167,17 +166,8 @@ class BreakEvent:
             "missed_tokens": self.missed_tokens,
             "rewritten_tokens": self.rewritten_tokens,
             "uncached_tokens": self.uncached_tokens,
-            "penalty_usd": None if self.penalty_usd is None else round(self.penalty_usd, 6),
             "idle_seconds": round(self.idle_seconds, 1),
         }
-
-
-def penalty(rewritten: int, uncached: int, usage: dict[str, int], price: ModelPrice) -> float:
-    """USD lost versus reading `rewritten + uncached` tokens from cache."""
-    per = price.input / 1_000_000
-    paid = rewritten * per * write_rate(usage, price) + uncached * per
-    would = (rewritten + uncached) * per * price.read
-    return max(0.0, paid - would)
 
 
 def _idle(seconds: float) -> str:
@@ -190,9 +180,10 @@ def _idle(seconds: float) -> str:
 
 
 def format_break(event: BreakEvent) -> str:
-    cost = f"-{fmt_usd(event.penalty_usd)}" if event.penalty_usd is not None else "cost n/a"
-    line = (f"CACHE BREAK: {cost} | cause={event.cause} | "
-            f"{fmt_tokens(event.missed_tokens)} tokens rewritten")
+    line = f"CACHE BREAK: {fmt_tokens(event.rewritten_tokens)} wasted cache-write tokens"
+    if event.uncached_tokens:
+        line += f" + {fmt_tokens(event.uncached_tokens)} re-sent uncached"
+    line += f" | cause={event.cause}"
     if event.idle_seconds >= 1:
         line += f" | idle {_idle(event.idle_seconds)}"
         if event.cause == "ttl_or_upstream_eviction" and event.idle_seconds > TTL_5M_SECONDS:
@@ -217,7 +208,6 @@ class CacheForensics:
         self,
         body: dict[str, Any],
         usage: dict[str, int] | None,
-        price: ModelPrice | None,
         *,
         fp: Fingerprint | None = None,
     ) -> BreakEvent | None:
@@ -235,7 +225,7 @@ class CacheForensics:
             # Interleaved requests with another system prompt or tool set (side
             # queries) keep their own baseline: compare with the closest one.
             prev = max(reversed(history), key=lambda t: _shared(t.fp, fp))
-            event = self._check(key, prev, fp, usage, price, now)
+            event = self._check(key, prev, fp, usage, now)
         turn = _Turn(fp, usage["cache_read"] + usage["cache_write"], now)
         history = [t for t in history if (t.fp.tools, t.fp.system) != (fp.tools, fp.system)]
         history.append(turn)
@@ -245,8 +235,7 @@ class CacheForensics:
             self._turns.popitem(last=False)
         return event
 
-    def _check(self, key: str, prev: _Turn, fp: Fingerprint, usage: dict[str, int],
-               price: ModelPrice | None, now: float) -> BreakEvent | None:
+    def _check(self, key: str, prev: _Turn, fp: Fingerprint, usage: dict[str, int], now: float) -> BreakEvent | None:
         if prev.cached <= 0:
             return None
         cause, index = classify(prev.fp, fp)
@@ -266,6 +255,5 @@ class CacheForensics:
             missed_tokens=missed,
             rewritten_tokens=rewritten,
             uncached_tokens=uncached,
-            penalty_usd=None if price is None else penalty(rewritten, uncached, usage, price),
             idle_seconds=max(0.0, now - prev.at),
         )

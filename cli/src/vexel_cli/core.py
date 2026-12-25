@@ -17,6 +17,7 @@ from vexel_cli.tools import (
     chat_tool_calls,
     describe,
     is_shell,
+    reads_offload,
     references_offload,
 )
 
@@ -395,10 +396,10 @@ class _Triager:
         is_protected = _is_protected(role, kind, content)
         action, reason = "KEEP", "protected" if is_protected else "conservative_keep"
 
-        if idx >= self.triage_end:
-            reason = "epoch_pending"
-        elif offload_read:
+        if offload_read:
             reason = "offload_read"
+        elif idx >= self.triage_end:
+            reason = "epoch_pending"
         elif role in ("assistant", "tool"):
             if duplicate:
                 if can_drop:
@@ -509,6 +510,7 @@ def prune_messages(
         action = "KEEP"
         result_content = content
         pointer = None
+        call = None
 
         if not isinstance(content, str):
             # Multimodal parts / null content: forwarded untouched.
@@ -545,9 +547,13 @@ def prune_messages(
             "reason": reason,
             "original_tokens": original_tokens,
             "resulting_tokens": result_tokens,
+            "message_index": idx,
+            "block_index": 0,
         }
         if pointer:
             decision["pointer"] = pointer
+        if reason == "offload_read" and reads_offload(call, offload_dir):
+            decision["read_back"] = msg.get("tool_call_id")
         decisions.append(decision)
 
     prefix_preserved = all(d["action"] == "KEEP" for d in decisions[:n_prefix]) and all(
@@ -779,10 +785,10 @@ def prune_anthropic(
             tokens = _approx_tokens(text)
             before_tokens += tokens
             pointer = None
+            source = _tool_source(msg, block, calls) if role == "tool" else _Source()
             if bp is not None and (i, block) <= bp:
                 action, reason, rendered = "KEEP", "cache_breakpoint_prefix", text
             else:
-                source = _tool_source(msg, block, calls) if role == "tool" else _Source()
                 action, reason = triager.decide(
                     i, role, kind, text, can_drop=False, source=source,
                     offload_read=references_offload(source.call, offload_dir),
@@ -808,6 +814,8 @@ def prune_anthropic(
             }
             if pointer:
                 decision["pointer"] = pointer
+            if role == "tool" and reads_offload(source.call, offload_dir):
+                decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)
 
@@ -1067,6 +1075,8 @@ def prune_anthropic_tail(
                 decision["pointer"] = pointer
             if used_filter:
                 decision["filter"] = used_filter
+            if reason == "offload_read" and reads_offload(source.call, offload_dir):
+                decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)
 
@@ -1205,6 +1215,8 @@ def prune_chat_tail(
                 decision["pointer"] = pointer
             if used_filter:
                 decision["filter"] = used_filter
+            if reason == "offload_read" and reads_offload(source.call, offload_dir):
+                decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)
 

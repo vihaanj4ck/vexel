@@ -1,4 +1,4 @@
-"""Vexel CLI — local Claude Code cost & cache-break forensics plus safe,
+"""Vexel CLI — local Claude Code token usage & cache-break forensics plus safe,
 cache-aware tail pruning for LLM agent loops.
 
 Everything runs locally. `vexel prune` / `wrap` / `statusline` use only the
@@ -26,7 +26,7 @@ STATS_PATH = Path.home() / ".vexel" / "stats.json"
 CHAR_THRESHOLD = 1500
 LEGACY_HOOK_COMMAND = "vexel hook-post-tool"
 PROXY_HINT = (
-    "  To run Claude Code through Vexel (live cost, cache-break forensics, tail pruning), start it with\n"
+    "  To run Claude Code through Vexel (live token usage, cache-break forensics, tail pruning), start it with\n"
     "  `vexel claude` (any claude arguments work: `vexel claude --continue`).\n"
     "  Status bar: `vexel statusline --snippet` prints the settings.json entry (nothing is changed for you).\n"
     "  Other clients: run `vexel proxy` and point ANTHROPIC_BASE_URL / OPENAI_BASE_URL at http://127.0.0.1:4000."
@@ -357,7 +357,7 @@ def cmd_stats(_args: argparse.Namespace) -> None:
 
 
 def _print_proxy_stats(p: dict) -> None:
-    from vexel_cli.pricing import fmt_tokens, fmt_usd
+    from vexel_cli.usage import fmt_tokens
 
     def num(key: str) -> float:
         value = p.get(key, 0)
@@ -365,13 +365,17 @@ def _print_proxy_stats(p: dict) -> None:
 
     prompt = num("input_tokens") + num("cache_read_tokens") + num("cache_write_tokens")
     hit = f"{num('cache_read_tokens') / prompt * 100:.1f}%" if prompt else "n/a"
-    print("Proxy sessions (vexel proxy / vexel claude; dollars are API-equivalent)")
+    print("Proxy sessions (vexel proxy / vexel claude)")
     print(f"  Sessions:     {int(num('sessions'))} ({int(num('requests')):,} requests)")
-    print(f"  Cost:         {fmt_usd(num('cost_usd'))}  (output {fmt_usd(num('output_usd'))}, cache reads "
-          f"{fmt_usd(num('cache_read_usd'))}, cache writes {fmt_usd(num('cache_write_usd'))}, "
-          f"input {fmt_usd(num('input_usd'))})")
-    print(f"  Cache:        {hit} hit rate, {int(num('cache_breaks'))} break(s), {fmt_usd(num('wasted_usd'))} wasted")
-    print(f"  Trimmed:      {fmt_tokens(num('tokens_pruned'))} tail tokens, ~{fmt_usd(num('est_savings_usd'))} saved (est.)")
+    print(f"  Usage:        {fmt_tokens(num('cache_read_tokens'))} cache read, {fmt_tokens(num('cache_write_tokens'))} "
+          f"cache write, {fmt_tokens(num('output_tokens'))} out, {fmt_tokens(num('input_tokens'))} uncached")
+    print(f"  Cache:        {hit} hit rate, {int(num('cache_breaks'))} break(s), "
+          f"{fmt_tokens(num('wasted_write_tokens'))} wasted cache-write tokens")
+    print(f"  Trimmed:      {fmt_tokens(num('tokens_pruned'))} tail tokens, {int(num('offload_files'))} offloaded, "
+          f"{int(num('offload_reads'))} read back")
+    print(f"  Saved:        ~{fmt_tokens(num('saved_cache_write_tokens'))} cache-write, "
+          f"~{fmt_tokens(num('saved_cache_read_tokens'))} cache-read, "
+          f"~{fmt_tokens(num('saved_uncached_in_tokens'))} uncached-input (est.)")
     recent = p.get("recent_sessions")
     if isinstance(recent, list) and recent and isinstance(recent[-1], dict):
         last = recent[-1]
@@ -380,7 +384,7 @@ def _print_proxy_stats(p: dict) -> None:
         when = ""
         if isinstance(last.get("ended_at"), (int, float)):
             when = dt.datetime.fromtimestamp(last["ended_at"]).strftime("%Y-%m-%d %H:%M") + ", "
-        print(f"  Last session: {when}{last.get('requests', 0)} requests, {fmt_usd(last.get('cost_usd') or 0)}, "
+        print(f"  Last session: {when}{last.get('requests', 0)} requests, "
               f"{last.get('cache_breaks', 0)} break(s), model {last.get('primary_model') or 'n/a'}")
 
 
@@ -443,7 +447,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     parser = argparse.ArgumentParser(
         prog="vexel",
-        description="Local Claude Code cost & cache-break forensics, plus safe cache-aware tail pruning",
+        description="Local Claude Code token usage & cache-break forensics, plus safe cache-aware tail pruning",
     )
     parser.add_argument("--version", action="version", version=f"vexel {__version__}")
     env_offload = os.environ.get("VEXEL_OFFLOAD_DIR")
@@ -462,13 +466,13 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser(
         "claude", add_help=False,
-        help="Run Claude Code through a private Vexel proxy in this terminal, with a cost & cache receipt on "
+        help="Run Claude Code through a private Vexel proxy in this terminal, with a token & cache receipt on "
              "exit (vexel claude [--no-offload] [--port N] [--quiet-receipt] [claude args...]; "
              "`vexel claude --vexel-help` for all options)",
     )
     sub.add_parser(
         "statusline", add_help=False,
-        help="One-line status for Claude Code's statusLine: cost, cache hit rate, cache breaks, tokens trimmed "
+        help="One-line status for Claude Code's statusLine: cache hit rate, cache breaks, tokens used and saved "
              "(`vexel statusline --snippet` prints the settings.json entry)",
     )
 
@@ -542,7 +546,7 @@ def main(argv: list[str] | None = None) -> None:
                            help="Also replace skill files that were not written by vexel install")
 
     sub.add_parser("stats", help="Show cumulative savings: prune / wrap runs and proxy sessions "
-                                 "(API-equivalent cost, cache breaks, tokens trimmed)")
+                                 "(token usage, cache breaks, tokens saved)")
 
     args = parser.parse_args(argv)
 

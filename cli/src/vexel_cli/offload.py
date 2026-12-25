@@ -50,6 +50,7 @@ class Offloader:
         self.min_tokens = min_tokens
         self.count = 0
         self.tokens = 0
+        self.files: set[str] = set()  # names of the distinct files behind those pointers
         self.failed = False  # True once a write has failed
         self._warn = warn or _stderr
         self._ready = False
@@ -100,6 +101,7 @@ class Offloader:
             return None
         self.count += 1
         self.tokens += tokens
+        self.files.add(path.name)
         return f"[Vexel offloaded {tokens} tokens -> {path}]"
 
     def fingerprint(self) -> str:

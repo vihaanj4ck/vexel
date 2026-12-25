@@ -120,6 +120,35 @@ def references_offload(call: ToolCall | None, directory: Path | str | None = Non
     return False
 
 
+# Shell commands that name an offload file without reading it.
+_NOT_READERS = frozenset({
+    "ls", "dir", "get-childitem", "gci", "find", "stat", "du", "test", "[", "test-path", "rm", "del", "erase",
+    "remove-item", "ri", "mv", "cp", "touch", "mkdir", "chmod", "git", "echo", "cd", "pushd", "set-location",
+})
+_NOT_READER_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "glob", "ls"})
+_COMMAND_SPLIT = re.compile(r"&&|\|\||[;|\n]")
+_CD = re.compile(r"^\s*(?:cd|pushd|set-location)\b")
+
+
+def reads_offload(call: ToolCall | None, directory: Path | str | None = None) -> bool:
+    """True if a call reads offloaded output back: a `Read` / `Grep` of an
+    offload file, or a shell command such as `cat`, `Get-Content` or `sed` on
+    one. Listing, copying or deleting the files is not a read."""
+    if call is None or not references_offload(call, directory):
+        return False
+    if not is_shell(call):
+        return call.name.lower() not in _NOT_READER_TOOLS
+    inside = False  # a `cd` into the offload directory came first
+    for value in _strings(call.input):
+        for part in _COMMAND_SPLIT.split(value):
+            words = part.strip().lower().split()
+            here = references_offload(ToolCall(call.name, part), directory)
+            if words and (here or inside) and words[0] not in _NOT_READERS:
+                return True
+            inside = inside or (here and bool(_CD.match(part.lower())))
+    return False
+
+
 def describe(call: ToolCall | None) -> str:
     """Short human-readable form of a call, e.g. `Read src/app.py`."""
     if call is None:
