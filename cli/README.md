@@ -21,7 +21,7 @@ vexel claude --port 4100 -- --port x  # Vexel options first; after `--`, everyth
 ```
 
 1. Binds a free port on `127.0.0.1` (or `--port`), starts the proxy in-process, and waits until `GET /health` answers.
-2. Runs Claude Code with `ANTHROPIC_BASE_URL` and `VEXEL_PROXY_URL` set to it, and `127.0.0.1` and `localhost` added to `NO_PROXY`, sharing your terminal. Ctrl+C goes to Claude Code.
+2. Runs Claude Code with `ANTHROPIC_BASE_URL` and `VEXEL_PROXY_URL` set to it, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` unless you set it yourself (so that Claude Code says when it compacts), and `127.0.0.1` and `localhost` added to `NO_PROXY`, sharing your terminal. Ctrl+C goes to Claude Code.
 3. When Claude Code exits, it stops the proxy, saves the session to `~/.vexel/stats.json` (for `vexel stats`), prints the receipt on stderr (`--quiet-receipt` to skip it), and exits with Claude Code's exit status.
 
 Claude Code is found as `claude` on `PATH` (on Windows, `claude.exe`, or an npm `claude.cmd` shim, which is run without `cmd.exe`; for any other `.cmd` the arguments are quoted so that `&`, `|` or `%` in a prompt stay text), or via `--claude-bin` / `$VEXEL_CLAUDE_BIN`. If it is missing, Vexel says how to install it and exits 127. Upstream: `--upstream`, else an `ANTHROPIC_BASE_URL` you had already set (a gateway), else `https://api.anthropic.com`. The request log goes to `~/.vexel/logs/claude-<time>-<pid>.log` (the last 20 are kept) or `--log-file`. The other options are the proxy's: `--no-offload`, `--offload-dir`, `--prefix-state-dir`. `vexel claude --vexel-help` lists them; `vexel claude --help` is Claude Code's help.
@@ -32,15 +32,19 @@ Claude Code is found as `claude` on `PATH` (on Windows, `claude.exe`, or an npm 
   Usage      1.31M cache read  |  83.9k cache write  |  410 out  |  82 uncached
   Cache      94.0% hit rate  |  1 break (35.9k wasted cache-write tok)
                tools_changed x1  35.9k rewritten
+  Agents     main (18 req: 820k read, 45k write, 94.8% hit)
+             3 subagents (23 req: 490k read, 38.9k write, 92.6% hit)
+  Compactions  1 (auto)
   Saved      ~20.4k cache-write  +  ~243.8k cache-read  (est.)
-  Offloads   5 files  |  1 read back
+  Offloads   5 files  |  1 read back (~2.8k tok)
   Log        ~/.vexel/logs/claude-20261214-101500-4242.log
 ------------------------------------------------------------------
 ```
 
 - **Usage**, **Cache**: the API's own numbers. *Wasted* tokens are those a cache break forced to be written to the cache again.
+- **Agents** (only if there were subagents): the same numbers for the main thread and for all subagents together. **Compactions** (only if there were any): how many, and what triggered them.
 - **Saved**: what Vexel kept out of the prompts that were really sent, an estimate from its approximate counter. A trimmed block counts as cache write on the turn it is new (or rewritten after a break), and as cache read on every later request that carries it. A request that never happened is never counted.
-- **Offloads**: originals saved to disk, and how often the agent read one back (with `Read`, or a shell command such as `cat`).
+- **Offloads**: originals saved to disk, and how often the agent read one back (with `Read`, a shell command such as `cat`, or another call that returned exactly the same text), with the approximate number of tokens those reads returned. Each read-back counts once, however many later requests carry it.
 
 There are no dollar figures: rate cards, tiers and surcharges change faster than a local tool is upgraded, and subscriptions are not billed per token. Token counts work for every model. (v0.4.0 and v0.4.1 had a built-in price list; `vexel stats` still reads their history and leaves the old dollar totals in the file.)
 
@@ -78,6 +82,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:4000 claude
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4000"; claude
 ```
 
+Also set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in terminal 2 to have compactions recognized and counted, and usage grouped by prompt. Without it, Claude Code sends only its session and agent ids. (`vexel claude` sets it.) Vexel reads these headers and does not forward them.
+
 `--upstream https://my-gateway` sends Anthropic traffic to another Anthropic-compatible gateway. `--target <url>` serves the OpenAI route on the same port at the same time.
 
 ### OpenAI-compatible SDKs and Ollama (`/v1/chat/completions`)
@@ -112,7 +118,18 @@ Claude Code re-sends the whole conversation each turn with a `cache_control` bre
 3. **Persistence.** Records are written atomically to `--prefix-state-dir` (default `$VEXEL_STATE_DIR` or `~/.vexel/sessions`; private files, kept 30 days, at most 4096, swept on start-up). A save that fails is retried on the next turn. A restarted proxy reloads them and replays the same bytes (`prefix kept=N msg (byte-identical, restored from disk)`).
 4. **Upgrade safety.** Each record stores the pruner version and offload fingerprint it was created with. A newer Vexel or a different `--offload-dir` replays the recorded bytes and never re-prunes them.
 5. **Mid-session join.** If a conversation with existing history has no record (it started before the proxy, its record expired, or `--prefix-state-dir ''` was used and the proxy restarted), its history is passed through **untouched** and recorded raw. The log reads `prefix join: N msg of untracked history passed through untouched`. Later turns are tail-pruned as usual.
-6. **Bounds.** In memory, at most `--prefix-cache` conversations (default 128, LRU), idle for at most `--prefix-ttl` seconds (default 3600). An evicted conversation is reloaded from disk. `--prefix-cache 0` turns tracking off. Requests with no `cache_control` at all are pruned statelessly.
+6. **Bounds.** In memory, at most `--prefix-cache` conversations (default 128, LRU), idle for at most `--prefix-ttl` seconds (default 3600). An evicted conversation is reloaded from disk. `--prefix-cache 0` turns tracking off. Requests with no `cache_control` at all are pruned statelessly, except on a message thread.
+
+#### Message Threads and Resumable Messages
+
+[Message Threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) (`thread: {"type": "create"}`, then `"continue"` with a `previous_message_id`) send only the new messages; the API keeps the rest. For each response id Vexel remembers, in memory, the tool calls of the thread, the results it trimmed, and hashes of the `system` and `tools` it started with (at most 512 responses, 2 hours):
+
+- A tool result on a `continue` is matched to the call in the reply before it, so shell output is trimmed and `Read` output is not, as in any other request.
+- Trimmed blocks the thread still holds keep counting as saved, by whether the API read or wrote that part.
+- After `404 thread_not_found` the client sends the full conversation in a new `create`. The results in it are sent as the thread had them, also after a proxy restart.
+- A `continue` of a response Vexel has not seen (the proxy was restarted in between) is passed through untouched. Calls made after that are handled as usual.
+
+A request with a `resumption` field ([Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption)) is forwarded byte for byte, whatever it contains, and remembered as sent that way. Its usage counts; a resumed turn is never a cache break.
 
 Each request logs one line, with Anthropic's reported cache usage:
 
@@ -142,7 +159,9 @@ CACHE BREAK: 88.4k wasted cache-write tokens | cause=model_changed (also changed
 
 Conversations are told apart by Claude Code's session and agent ids (other clients: by the first message), and up to 32 branches of each are remembered. A request is compared with the branch it shares most with, and only that shared part is expected in the cache. So forks, subagents, side requests, rewinds, and a rewind followed by a new prompt are not breaks. A string and the one text block it stands for count as the same message.
 
-`GET /health` returns `{"ok": true, "service": "vexel-proxy", "version": ...}`. `GET /vexel/stats` returns the totals: requests, `tokens` by bucket, cache hit rate, `cache_breaks` (count, wasted cache-write tokens, by cause, the most recent ones), and under `vexel` the tokens pruned, the estimated savings by bucket (`saved_cache_write_tokens`, `saved_cache_read_tokens`, `saved_uncached_in_tokens`), `offload_files` and `offload_reads`. `?session=<id>` adds that Claude Code session's bucket (from `metadata.user_id`, else the `x-claude-code-session-id` header). The `cost_usd` and other `*_usd` fields of 0.4.0 / 0.4.1 are gone. When the proxy stops, its totals are merged into `~/.vexel/stats.json` and shown by `vexel stats`. Accounting never fails or delays a request.
+A compaction is not a break either. Claude Code marks the request that writes the summary (`x-claude-code-compaction`) and the first one after it (`x-claude-code-context-compacted`): neither is checked, and what the old history had cached is forgotten, so the next check starts from the compacted history. A subagent that compacts starts afresh on its own; the main thread's expectations stay.
+
+`GET /health` returns `{"ok": true, "service": "vexel-proxy", "version": ...}`. `GET /vexel/stats` returns the totals: requests, `tokens` by bucket, cache hit rate, `cache_breaks` (count, wasted cache-write tokens, by cause, the most recent ones), and under `vexel` the tokens pruned, the estimated savings by bucket (`saved_cache_write_tokens`, `saved_cache_read_tokens`, `saved_uncached_in_tokens`), `offload_files`, `offload_reads` and `offload_readback_tokens`. `agents` has the same token buckets, breaks and savings for `main`, for all `subagents` (with their `count`) and, under `by_id`, for the 50 most recent subagents with the `parent` that started them; `main` and `subagents` add up to the totals. `prompts` groups them by the user prompt they served, and `compactions` has a `count` and `by_trigger`. `?session=<id>` adds that Claude Code session's bucket (from `metadata.user_id`, else the `x-claude-code-session-id` header). The `cost_usd` and other `*_usd` fields of 0.4.0 / 0.4.1 are gone. When the proxy stops, its totals are merged into `~/.vexel/stats.json` and shown by `vexel stats`. Accounting never fails or delays a request.
 
 ### Chat route
 
@@ -159,6 +178,20 @@ On by default for the proxy: `<cwd>/.vexel/offload` (or `$VEXEL_OFFLOAD_DIR`). I
 The pointer holds the resolved absolute path.
 
 Files are content-addressed, so the same text always gets the same pointer and caches stay stable. They are the **raw, unredacted** original: treat the directory like any other local agent log. A directory Vexel creates gets a `.gitignore` of `*`, and writes go through exclusive owner-only temp files.
+
+When `vexel claude` or `vexel proxy` starts, it deletes old originals in the background: files in a `.vexel/offload` directory that have not been offloaded again for 30 days, unless a conversation used in that time points to them. `VEXEL_OFFLOAD_TTL_DAYS` changes the number of days (`0`: never). A directory with another name (`--offload-dir`, `$VEXEL_OFFLOAD_DIR`) is never cleaned up automatically.
+
+## `vexel clean`
+
+```bash
+vexel clean                     # delete offloaded originals older than 14 days in ./.vexel/offload
+vexel clean --older-than 3      # ... older than 3 days (0: every file up to now)
+vexel clean --all               # ... all of them
+vexel clean --dry-run           # only say how many files and bytes would go
+vexel clean --dir ~/my-project  # another project
+```
+
+It prints one line: `Removed 18 offload files (4.2 MB) older than 14 days from .vexel/offload`. A file's age is the time since that text was last offloaded. Unlike the automatic clean-up, it does not check whether a conversation still points to a file, and a deleted original can no longer be read back, so do not use `--all` while an agent is working. Both delete only regular files named `<12 hex digits>.txt`, never follow links, and refuse a `.vexel` or `offload` directory that is itself a link.
 
 ## `vexel prune`
 
@@ -190,7 +223,7 @@ Installs an on-demand `vexel` skill (with a `description`, so the agent loads it
 
 ## `vexel stats`
 
-Shows cumulative token savings recorded by `prune` and `wrap`. It also shows the proxy sessions (`vexel claude` and `vexel proxy`): tokens by bucket, cache hit rate, breaks and the cache-write tokens they wasted, tokens trimmed and saved, offloads and read-backs, and the last session. The file is locked while it is updated, so parallel sessions lose nothing. A damaged file is renamed to `stats.json.corrupt-<time>` before new totals are started.
+Shows cumulative token savings recorded by `prune` and `wrap`. It also shows the proxy sessions (`vexel claude` and `vexel proxy`): tokens by bucket (split between main thread and subagents if there were any), cache hit rate, breaks and the cache-write tokens they wasted, compactions, tokens trimmed and saved, offloads and read-backs, and the last session. The file is locked while it is updated, so parallel sessions lose nothing. A damaged file is renamed to `stats.json.corrupt-<time>` before new totals are started.
 
 ## Multi-turn agent benchmark
 
@@ -202,6 +235,6 @@ python benchmarks/run_agent_bench.py --mode live       # real completions on loc
 python benchmarks/run_hard_order_ab.py --runs 3        # live A/B with real Claude Code sessions (uses your account)
 ```
 
-Six scripted coding tasks run as Baseline, `vexel-chat` and `vexel-messages` (plus `stateless-messages` in dry-run). The dry-run fails if any tracked arm rewrites an already-sent prefix, loses a needed fact, or leaves an offload pointer that does not read back the original. Failing commands are sent with `is_error`. It reports cache-read and cache-write tokens, and a weighted cost in base-input-token equivalents (reads 0.05×, writes 1.25× for 5-minute or 2× for 1-hour). In v0.4.2 `vexel-messages` keeps 29.7% of the conversation tail's tokens out (5.4% once Claude Code's fixed system prompt and tools are counted); v0.4.1 showed 38.6%, because it also trimmed file reads.
+Six scripted coding tasks run as Baseline, `vexel-chat` and `vexel-messages` (plus `stateless-messages` in dry-run). The dry-run fails if any tracked arm rewrites an already-sent prefix, loses a needed fact, or leaves an offload pointer that does not read back the original. Failing commands are sent with `is_error`. It reports cache-read and cache-write tokens, and a weighted cost in base-input-token equivalents (reads 0.05×, writes 1.25× for 5-minute or 2× for 1-hour). In v0.4.2 and v0.5.0 `vexel-messages` keeps 29.7% of the conversation tail's tokens out (5.4% once Claude Code's fixed system prompt and tools are counted); v0.4.1 showed 38.6%, because it also trimmed file reads.
 
 `run_hard_order_ab.py` runs plain `claude` against `vexel claude` on an order-dependent test failure. v0.4.0: 4 of 4 Vexel runs read the offload back, +6.9% cost. v0.4.1, with the 4,000-token floor: 0 of 3, −0.7%. All results are in the [repository README](https://github.com/vihaanj4ck/vexel#benchmarks).
