@@ -54,7 +54,7 @@ Failing commands (non-zero exit) carry `is_error: true` on their tool_result,
 as Claude Code sends them. Since v0.4 Vexel trims such a block only when its
 verbatim original was offloaded first, with a command-aware filter (pytest,
 jest/vitest, cargo, tsc / npm builds) or an error-keeping trim that never
-drops an error line, frame, assertion diff or file:line pointer; with
+drops a recognized error line, frame, assertion diff or file:line pointer; with
 --no-offload they are sent untouched. (OpenAI chat messages have no error
 flag; the vexel-chat arm treats output containing error lines the same way.)
 

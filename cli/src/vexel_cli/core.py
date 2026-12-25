@@ -17,10 +17,10 @@ from vexel_cli.tools import (
     anthropic_tool_calls,
     chat_tool_calls,
     describe,
-    is_shell,
     reads_offload,
     references_offload,
     same_call,
+    trimmable,
 )
 
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
@@ -35,12 +35,45 @@ SECRET = re.compile(
 PATH_RE = re.compile(
     r"(?:^|\s)(?:[./~][\w./-]+|[\w.-]+/[\w./-]+\.(?:py|js|ts|json|yaml|yml))(?=\s|:|$)"
 )
-# Plain words case-insensitively, plus CamelCase exception names (KeyError,
-# AssertionError, RuntimeException) whose "Error" has no word boundary before it.
-ERROR_RE = re.compile(
-    r"(?i:\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b)"
-    r"|[^\W\d]\d*(?:Error|Exception)\b"  # one character before it is enough (and linear)
+# What marks a line as an error or failure (`is_error_text`). backend/optimizer.py has a
+# copy: keep the two in step. Every alternative must run in linear time, and a count of
+# zero (`0 failures`, `Failures: 0`) is not a failure.
+# The words, in lower case: matching a lower-cased text is several times faster than (?i).
+ERROR_WORDS_RE = re.compile(
+    r"\b(?:traceback|exception|error|failed|failure|crash(?:ed)?|assertion|stack trace|fatal|panic(?:ked)?|aborted"
+    # shell and system
+    r"|segmentation fault|segfault|core dumped|out of memory|cannot allocate memory|no space left on device"
+    r"|no such file or directory|command not found|is not recognized as|denied|undefined (?:reference|symbol)"
+    r"|connection (?:refused|reset)|address already in use"
+    r"|timed[ -]?out|deadline exceeded|time-?out (?:after|expired|exceeded|reached|waiting|of \d)"
+    r"|(?:exceeded|connection|connect|read|request|gateway|operation|wait) time-?out(?! ?[:=] ?\d)"
+    # counts and codes: `2 errors generated`, `Failures: 1`, `exited with code 137`
+    r"|[1-9]\d* (?:errors|failures|failing)|(?:failures|errors)[:=] ?[1-9]\d*"
+    r"|exit(?:ed)?(?: with)?(?: exit)? (?:code|status):? [1-9]\d*|non-zero code"
+    # containers
+    r"|crashloopbackoff|imagepullbackoff|errimagepull|oomkilled)\b"
 )
+# What only counts as it is written, or is not made of words.
+ERROR_RE = re.compile(
+    r"\bmake(?:\[\d+\])?: \*\*\*|\bnpm ERR!|\bERR_[A-Z]|\bE(?:TIMEDOUT|CONNREFUSED|CONNRESET|NOENT|ACCES|ADDRINUSE)\b"
+    r"|\bKilled\b|\b(?:CRITICAL|SEVERE|FAILURES|ERRORS)\b|\[(?:remote )?rejected\]"
+    r"|^[ \t]*not ok\b|^\d+\) \S+::\S"  # TAP; a failure listed by PHPUnit
+    # CamelCase exception names (KeyError, RuntimeException) have no word boundary
+    # before "Error"; one character before it is enough (and linear).
+    r"|[^\W\d]\d*(?:Error|Exception)\b", re.M
+)
+# Every match of the two contains one of these. Most lines of a log contain none, and
+# looking for them is about ten times faster than running the patterns.
+_ERROR_STEMS = (
+    "error", "fail", "exception", "traceback", "assertion", "crash", "fatal", "panic", "abort", "stack trace", "kill",
+    "segmentation", "segfault", "core dumped", "memory", "no space", "no such", "not found", "not recognized", "denied",
+    "undefined", "refused", "reset", "in use", "timed", "time out", "time-out", "timeout", "deadline", "exit", "non-zero",
+    "backoff", "errimage", "make", "npm err", "err_", "enoent", "eacces", "econn", "eaddr", "critical", "severe",
+    "rejected", "not ok", "::",
+)
+# Terminal colours, hyperlinks and charset switches. `\x1b[31mERROR` has no word boundary
+# before "ERROR", so patterns only ever see text without them. What is sent keeps them.
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Z])")
 CONSTRAINT_RE = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"
 )
@@ -50,8 +83,10 @@ LINE_EDGE_CHARS = 2_000
 
 
 def clip_line(line: str) -> str:
-    """`line`, or the two ends of a very long one. For matching only: what is
-    sent is never clipped."""
+    """What the patterns see of a line: no terminal codes, and only the two ends of a very
+    long one. For matching only: what is sent is never changed by this."""
+    if "\x1b" in line:
+        line = ANSI_RE.sub("", line)
     if len(line) <= 2 * LINE_EDGE_CHARS:
         return line
     return f"{line[:LINE_EDGE_CHARS]} … {line[-LINE_EDGE_CHARS:]}"
@@ -60,7 +95,7 @@ def clip_line(line: str) -> str:
 def clip_lines(text: str) -> str:
     """`clip_line` applied to every line of `text`."""
     if len(text) <= 2 * LINE_EDGE_CHARS:
-        return text
+        return clip_line(text)
     return "\n".join(map(clip_line, text.split("\n")))
 
 
@@ -84,8 +119,19 @@ def _redact(text: str) -> str:
     )
 
 
+def is_error_text(text: str) -> bool:
+    """Does `text`, as `clip_line` returns it, say that something failed?"""
+    if len(text) < 5:  # shorter than any match: most often a blank line
+        return False
+    lower = text.lower()
+    for stem in _ERROR_STEMS:
+        if stem in lower:
+            return bool(ERROR_WORDS_RE.search(lower) or ERROR_RE.search(text))
+    return False
+
+
 def _has_error(text: str) -> bool:
-    return bool(ERROR_RE.search(clip_lines(text)))
+    return is_error_text(clip_lines(text))
 
 
 def _has_path(text: str) -> bool:
@@ -144,6 +190,10 @@ def _collapse_runs(lines: list[str]) -> tuple[list[str], int]:
     return out, collapsed
 
 
+def _indented(line: str) -> bool:
+    return clip_line(line).startswith((" ", "\t"))
+
+
 def _dedup_frames(lines: list[str]) -> tuple[list[str], int]:
     """Drop a Python stack frame that exactly repeats an earlier frame of the
     same traceback (recursion), leaving a marker. Frame memory resets at every
@@ -159,13 +209,13 @@ def _dedup_frames(lines: list[str]) -> tuple[list[str], int]:
             if pending:
                 out.append(f"  [... {pending} repeated frame lines omitted ...]\n")
                 pending = 0
-            if _TRACEBACK_START.match(clip_line(line)) or not line.startswith((" ", "\t")):
+            if _TRACEBACK_START.match(clip_line(line)) or not _indented(line):
                 seen.clear()
             out.append(line)
             i += 1
             continue
         j = i + 1  # the frame's indented continuation (code line, carets)
-        while j < len(lines) and not _FRAME_LINE.match(clip_line(lines[j])) and lines[j].startswith((" ", "\t")) and lines[j].strip():
+        while j < len(lines) and not _FRAME_LINE.match(clip_line(lines[j])) and _indented(lines[j]) and lines[j].strip():
             j += 1
         block = "".join(lines[i:j])
         if block in seen:
@@ -182,7 +232,7 @@ def _dedup_frames(lines: list[str]) -> tuple[list[str], int]:
 
 def _error_lines(lines: list[str]) -> set[int]:
     """Indexes of the first occurrence of every distinct error line: lines that
-    match ERROR_RE, plus every line of a Python traceback (header, frames, code
+    match `is_error_text`, plus every line of a Python traceback (header, frames, code
     lines, and the exception line that closes it)."""
     keep: set[int] = set()
     seen: set[str] = set()
@@ -192,7 +242,7 @@ def _error_lines(lines: list[str]) -> set[int]:
         if _TRACEBACK_START.match(clip_line(body)):
             in_traceback = True
             hit = True
-        elif in_traceback and (body.startswith((" ", "\t")) or not body.strip()):
+        elif in_traceback and (_indented(body) or not body.strip()):
             hit = bool(body.strip())
         elif in_traceback:
             in_traceback = False  # the unindented exception line ends the traceback
@@ -206,7 +256,8 @@ def _error_lines(lines: list[str]) -> set[int]:
 
 
 def _trim(
-    kept: list[str], max_lines: int, *, protect_errors: bool = False, protect: Callable[[str], bool] | None = None
+    kept: list[str], max_lines: int, *, protect_errors: bool = False, protect: Callable[[str], bool] | None = None,
+    max_errors: int | None = None,
 ) -> list[str]:
     """At most `max_lines` lines, markers included. Up to half the budget goes
     to head lines (errors / exit codes before paths), the rest to the most
@@ -215,7 +266,8 @@ def _trim(
 
     `protect_errors`: every distinct error / traceback line is kept even past
     the budget; only non-error noise is trimmed. Callers turn it off only once
-    the untrimmed original is recoverable (offloaded to disk).
+    the untrimmed original is recoverable (offloaded to disk). `max_errors` bounds
+    them: past it only the first and the last ones are kept, half each.
 
     `protect`: every line for which it returns True is also kept past the
     budget (the command-aware filters pass `filters.is_diagnostic`)."""
@@ -224,7 +276,10 @@ def _trim(
         return kept
     indexes = _trim_indexes(kept, max_lines)
     if protect_errors:
-        indexes = sorted(set(indexes) | _error_lines(kept))
+        errors = sorted(_error_lines(kept))
+        if max_errors is not None and len(errors) > max_errors:
+            errors = errors[: max_errors // 2] + errors[len(errors) - (max_errors - max_errors // 2):]
+        indexes = sorted({*indexes, *errors})
     if protect is not None:
         indexes = sorted(set(indexes) | {i for i, line in enumerate(kept) if protect(line)})
     out: list[str] = []
@@ -259,7 +314,8 @@ def _trim_indexes(kept: list[str], max_lines: int) -> list[int]:
 
 
 def prune_text(
-    text: str, *, max_lines: int = 80, protect_errors: bool = True, protect: Callable[[str], bool] | None = None
+    text: str, *, max_lines: int = 80, protect_errors: bool = True, protect: Callable[[str], bool] | None = None,
+    max_errors: int | None = None,
 ) -> dict[str, Any]:
     """Log-style pruning. Every elision is marked in the output: `[×N]` for a
     collapsed run of identical lines, `[... N repeated frame lines omitted ...]`
@@ -267,12 +323,13 @@ def prune_text(
     `max_lines` (0 or less: no trimming). Content is never redacted.
 
     With `protect_errors` (the default) trimming never drops a distinct error or
-    traceback line, so the output can exceed `max_lines`. Pass False only when
-    the original is recoverable, e.g. after it was offloaded to disk."""
+    traceback line, so the output can exceed `max_lines` (by at most `max_errors`
+    lines, if given). Pass False, or a `max_errors`, only when the original is
+    recoverable, e.g. after it was offloaded to disk."""
     before_tokens = _approx_tokens(text)
     lines, consecutive_collapsed = _collapse_runs(text.splitlines(keepends=True))
     lines, frames_collapsed = _dedup_frames(lines)
-    pruned = "".join(_trim(lines, max_lines, protect_errors=protect_errors, protect=protect))
+    pruned = "".join(_trim(lines, max_lines, protect_errors=protect_errors, protect=protect, max_errors=max_errors))
     after_tokens = _approx_tokens(pruned)
     saved = round((1 - after_tokens / before_tokens) * 100, 1) if before_tokens else 0.0
 
@@ -449,7 +506,7 @@ class _Triager:
             elif (
                 self.offload_enabled
                 and role == "tool"
-                and is_shell(source.call)
+                and trimmable(source.call)
                 and not is_protected
                 and idx < self.triage_end - self.recency_tail
                 and len(content.strip()) > 200
@@ -894,6 +951,9 @@ TAIL_MIN_TOKENS = 400
 # Line budget for lossy trimming of a tail block; applied only when the original
 # is offloaded (recoverable). Without offloading, only near-lossless steps run.
 TAIL_MAX_LINES = 80
+# Error lines kept past that budget in a log that is not an error result: enough for any
+# diagnosis, and a log of nothing but errors is still trimmed.
+TAIL_MAX_ERRORS = 200
 # Rewrite a tail block only if that saves at least this share of its tokens.
 TAIL_MIN_SAVING = 0.10
 _NO_LINE_LIMIT = 1 << 30
@@ -958,7 +1018,8 @@ def _offload_rewrite(
     budget. An unrecognized error result (`error`) and linter output
     (`filters.has_findings`) get the same diagnostic-keeping trim. Either
     rewrite must save >= 15% and >= 120 tokens, so short error messages always
-    stay raw. Any other log is trimmed as in v0.3 (it must save >= 10%).
+    stay raw. Any other log is trimmed to `max_lines` plus its error lines, at most
+    `TAIL_MAX_ERRORS` of them (it must save >= 10%).
 
     A failing test run, recognized from its text or from `is_error` (the tool
     result's own error flag), must save >= `filters.MIN_ERROR_TEST_SAVING_TOKENS`
@@ -986,7 +1047,7 @@ def _offload_rewrite(
         if filters.worthwhile(tokens, trimmed["after_tokens"], tokens=floor):
             body, name = trimmed["pruned"], "error_trim"
     elif body is None:
-        trimmed = prune_text(text, max_lines=max_lines, protect_errors=False)
+        trimmed = prune_text(text, max_lines=max_lines, max_errors=TAIL_MAX_ERRORS)
         if trimmed["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
             body = trimmed["pruned"]
     if body is None:
@@ -1048,17 +1109,18 @@ def prune_anthropic_tail(
       `tool_use_id` and call;
     * a result read back from the offload directory is never changed, nor is the
       original of a trimmed result when another call returns it;
-    * everything below applies to shell tools only (`tools.is_shell`); `Read`,
-      `Grep`, `WebFetch`, `Glob`, MCP and unknown tools are sent whole;
+    * everything below applies to `tools.trimmable` calls only: shell tools, unless the
+      command just prints files or a diff (`cat`, `git show`); that, `Read`, `Grep`,
+      `WebFetch`, `Glob`, MCP and unknown tools are sent whole;
     * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
       with `prune_text`: repeated lines and stack frames collapse, with
-      markers. Trimming to `tail_max_lines` (keeping error / exit-code / path
-      lines), or a command-aware filter, only happens once the original was
+      markers. Trimming to `tail_max_lines` (plus recognized error lines),
+      or a command-aware filter, only happens once the original was
       written to `offload`, whose pointer is appended, so nothing is lost; if
       the write fails the block is sent untrimmed;
     * an `is_error` `tool_result` is changed only with `offload`, and only once
       its original is written: a command-aware filter or an error-keeping
-      trim (every error / traceback line stays), when that saves >= 15% and
+      trim (every recognized error / traceback line stays), when that saves >= 15% and
       >= 120 tokens. Without offloading, or if the write fails, it is sent
       exactly as received.
 
@@ -1126,7 +1188,7 @@ def prune_anthropic_tail(
                 min_after = tokens * (1 - TAIL_MIN_SAVING)
                 if tokens >= dedup_min_tokens and text in seen:
                     action, reason, rendered = "COMPRESS", "duplicate_stubbed", _source_stub(seen[text], tokens)
-                elif tokens >= tail_min_tokens and is_shell(source.call):
+                elif tokens >= tail_min_tokens and trimmable(source.call):
                     if offload is not None:
                         # Lossy, kept only if the verbatim original is written first.
                         rewrite = _offload_rewrite(text, tokens, offload, error=False, max_lines=tail_max_lines,
@@ -1139,7 +1201,7 @@ def prune_anthropic_tail(
                         if lossless["after_tokens"] <= min_after:
                             action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
                 seen.setdefault(text, source._replace(pointer=pointer))
-            elif role == "tool" and kind == "error" and offload is not None and text.strip() and is_shell(source.call):
+            elif role == "tool" and kind == "error" and offload is not None and text.strip() and trimmable(source.call):
                 # is_error: only with a recoverable original; otherwise sent as received.
                 rewrite = _offload_rewrite(text, tokens, offload, error=True, max_lines=tail_max_lines,
                                            is_error=True)  # the block's own is_error flag
@@ -1225,7 +1287,7 @@ def prune_chat_tail(
     * an exact repeat of an earlier tool output (>= `dedup_min_tokens`) becomes
       a stub naming the earlier `tool_call_id` and call;
     * output read back from the offload directory is never changed (nor is the
-      original of a trimmed output when another call returns it), and output of anything but a shell tool (`tools.is_shell`) is never trimmed;
+      original of a trimmed output when another call returns it), and output that is not `tools.trimmable` is never trimmed;
     * a large shell output (>= `tail_min_tokens`) is trimmed only after its
       original is offloaded (command-aware filter, or a trim to
       `tail_max_lines`; output that contains error lines keeps all of them);
@@ -1281,7 +1343,7 @@ def prune_chat_tail(
             elif role == "tool" and _is_trimmed_text(trimmed, text, source.call):
                 reason = "offload_content"
             elif role == "tool" and text.strip():
-                error, shell = _has_error(text), is_shell(source.call)
+                error, shell = _has_error(text), trimmable(source.call)
                 if tokens >= dedup_min_tokens and text in seen:
                     action, reason, rendered = "COMPRESS", "duplicate_stubbed", _source_stub(seen[text], tokens)
                 elif shell and offload is not None and (error or tokens >= tail_min_tokens):

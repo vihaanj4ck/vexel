@@ -1,8 +1,9 @@
 """Which tool produced a result, and may its output be trimmed?
 
-Only shell output (`Bash`, `PowerShell`, ...) is ever trimmed. `Read`, `Grep`,
-`Glob`, `WebFetch`, MCP tools and anything unrecognized return what the model
-asked for, so their results are forwarded whole. A result is matched to its
+Only shell output (`Bash`, `PowerShell`, ...) is ever trimmed, and not if the
+command just shows files or a diff (`cat`, `sed -n`, `git show`). That, `Read`,
+`Grep`, `Glob`, `WebFetch`, MCP tools and anything unrecognized return what the
+model asked for, so their results are forwarded whole. A result is matched to its
 call by id (`tool_use_id` on /v1/messages, `tool_call_id` on
 /v1/chat/completions): the nearest call before it with that id, because some
 servers number the calls of every turn from `call_0` or leave the id empty. A
@@ -20,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from vexel_cli.shell_reads import prints_offload
+from vexel_cli.shell_reads import inspects_files, prints_offload
 
 # Compared case-insensitively against the whole tool name. MCP tools are named
 # `mcp__server__tool` and so never match.
@@ -105,6 +106,21 @@ def _arguments(raw: Any) -> Any:
 
 def is_shell(call: ToolCall | None) -> bool:
     return call is not None and call.name.lower() in SHELL_TOOLS
+
+
+def trimmable(call: ToolCall | None) -> bool:
+    """May the result of this call be trimmed? Shell output, unless the command only shows
+    files or diffs: that is what `Read` does, and cutting it only makes the model ask again."""
+    if not is_shell(call):
+        return False
+    calls = call.input if isinstance(call.input, list) and any(isinstance(i, dict) for i in call.input) else [call.input]
+    for arguments in calls:  # several: parallel calls that share an id
+        if isinstance(arguments, dict):
+            arguments = next((arguments[k] for k in ("command", "cmd", "script") if k in arguments), None)
+        commands = _commands(arguments)
+        if not commands or not all(map(inspects_files, commands)):
+            return True
+    return False
 
 
 def _strings(value: Any, depth: int = 0) -> list[str]:

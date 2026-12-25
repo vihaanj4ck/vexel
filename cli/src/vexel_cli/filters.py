@@ -1,7 +1,9 @@
 """Command-aware filters for noisy test / build output (standard library only).
 
-A filter drops only non-diagnostic noise and keeps every error line, stack
-trace frame, assertion diff and `file:line` pointer:
+A filter drops only what it knows to be noise and keeps every line it recognizes
+as diagnostic (`is_diagnostic`): errors, stack trace frames, assertion diffs and
+`file:line` pointers. An error in words no pattern knows can be dropped; the
+original is on disk by then.
 
 * pytest          drops PASSED / SKIPPED / XFAIL lines, progress-only dot
                   lines and collection chatter; keeps FAILED / ERROR lines,
@@ -47,8 +49,8 @@ has no filter, but every finding in it is protected from the generic line
 budget (`has_findings`, `protector`).
 
 Patterns only ever see the first and last `LINE_EDGE_CHARS` characters of a
-line, and must run in linear time on those: avoid two adjacent unbounded repeats
-that can match the same characters.
+line, without terminal codes, and must run in linear time on those: avoid two
+adjacent unbounded repeats that can match the same characters.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from vexel_cli.core import ERROR_RE, LINE_EDGE_CHARS, _approx_tokens, _collapse_runs, clip_line
+from vexel_cli.core import ANSI_RE, LINE_EDGE_CHARS, _approx_tokens, _collapse_runs, clip_line, is_error_text
 
 MIN_SAVING_SHARE = 0.15
 MIN_SAVING_TOKENS = 120
@@ -68,10 +70,9 @@ TEST_ORDER_KINDS = frozenset({"pytest", "jest", "go", "unittest", "cargo_test"})
 # Output is classified by its first and last this many characters.
 _SAMPLE_CHARS = 200_000
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # `path/to/file.ext:12` / `file.ts(12,5)` / `File "x.py", line 3` / `--> src/main.rs:4:5`
 FILE_LINE = re.compile(
-    r"(?:[\w./\\-]\.[A-Za-z]{1,5}(?::\d+|\(\d+,\d+\)))|(?:File \"[^\"]+\", line \d+)|(?:-->\s*\S+:\d+)"
+    r"(?:[\w./\\-]\.[A-Za-z]{1,5}(?::\d+|\(\d+,\d+\)))|(?:File \"[^\"]+\", line \d+)|(?:^\s*-->\s*\S+:\d+)"
 )
 WARNING = re.compile(r"(?i)\bwarn(?:ing)?s?\b|^\s*\(!\)")  # `(!)`: Vite / Rollup warnings
 # Diagnostic regardless of wording: tracebacks, pytest `E   ` / `>   ` lines, diff markers.
@@ -80,7 +81,7 @@ _DIAGNOSTIC = re.compile(
     r"assert\b|AssertionError|panicked at|thread '.*' panicked|●|×|✗|✕|FAIL\b|FAILED\b|ERROR\b|error"
     r"|--- FAIL:|panic:|(?:expected|actual|got|want|left|right|error trace|messages)\s*:|---- .+ ----$)"
     r"|\.\.\. (?:FAIL|FAILED|ERROR)\s*$"  # unittest / cargo test: `test_x (...) ... FAIL`
-    r"|^(?:\S+\.py\s+)?[.sxXFE]*[FE][.sxXFE]*\s+\[\s*\d+%\]\s*$"  # pytest progress line with an F / E
+    r"|^(?:\S+\.py\s+)?(?=[.sxX]*[FE])[.sxXFE]+\s+\[\s*\d+%\]\s*$"  # pytest progress line with an F / E
 )
 # One finding of a linter or type checker: mypy / gcc `a.py:3: error:`, eslint
 # `  3:5  warning  ...`, ruff / flake8 `a.py:3:5: F401`.
@@ -96,7 +97,7 @@ _FINDING_FILE = re.compile(r"^(?:/|\./|[A-Za-z]:[\\/])?\S(?:.*[\\/])?[^\\/:]+\.\
 def _plain(line: str) -> str:
     """What the patterns see of a line: no colour codes, no line ending, and only
     the two ends of a very long one."""
-    return _ANSI.sub("", clip_line(line.rstrip("\r\n")))
+    return clip_line(line.rstrip("\r\n"))
 
 
 def is_diagnostic(line: str) -> bool:
@@ -104,7 +105,7 @@ def is_diagnostic(line: str) -> bool:
     diffs, file:line pointers."""
     text = _plain(line)
     return bool(
-        ERROR_RE.search(text) or _DIAGNOSTIC.search(text) or FILE_LINE.search(text) or _FINDING.search(text)
+        is_error_text(text) or _DIAGNOSTIC.search(text) or FILE_LINE.search(text) or _FINDING.search(text)
     )
 
 
@@ -112,7 +113,7 @@ def _sample(text: str) -> str:
     if len(text) > 2 * _SAMPLE_CHARS:
         text = text[:_SAMPLE_CHARS] + "\n" + text[-_SAMPLE_CHARS:]
     # Blank lines say nothing, and `^\s*` would rescan a long run of them from each one.
-    return _ANSI.sub("", "\n".join(clip_line(line) for line in text.splitlines() if line.strip()))
+    return "\n".join(clip_line(line) for line in ANSI_RE.sub("", text).splitlines() if line.strip())
 
 
 def has_findings(text: str) -> bool:
@@ -133,7 +134,7 @@ def protector(findings: bool = False) -> Callable[[str], bool]:
 _PYTEST = re.compile(
     r"(?m)(?:^=+ test session starts =+|^(?=\S+::\S).*\s(?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
     r"|^\[gw\d+\] \[\s*\d+%\] [A-Z]+ |^(?:FAILED|ERROR) \S+\.py\b"
-    r"|^(?:=+ .*|\d+ )(?:passed|failed|errors?)\b.* in [\d.]+s)"
+    r"|^(?=[=\d].* in [\d.]+s)(?:=+ .*|\d+ )(?:passed|failed|errors?)\b)"
 )
 _GO = re.compile(
     r"(?m)^(?:\s*--- (?:PASS|FAIL|SKIP): \S+ \([\d.]+s\)|=== RUN\s+\S+"
@@ -201,7 +202,7 @@ _KIND_FAILURE = {
     "jest": re.compile(r"(?m)^\s*(?:[×✗✕]\s+\S|● .+ › |● Test suite failed to run)"),
     "go": re.compile(r"(?m)^(?:FAIL\s*$|panic: )"),
     "unittest": re.compile(r"(?m)\.\.\. (?:FAIL|ERROR)\s*$"),
-    "cargo_test": re.compile(r"(?m)^(?:failures:|thread '.*' .*panicked at)"),
+    "cargo_test": re.compile(r"(?m)^(?:failures:|thread '.*panicked at)"),
 }
 
 
@@ -217,10 +218,10 @@ def failing_test_run(text: str, kind: str | None = None, *, is_error: bool = Fal
 
 # ---- per-tool drop rules ---------------------------------------------------
 
-_PYTEST_PASS = re.compile(
-    r"^(?=\S+::\S).*\s(?:PASSED|SKIPPED|XFAIL|XPASS)\b"
-    r"|^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\b"  # pytest-xdist
-)
+_PYTEST_ID = re.compile(r"^\S+::\S")
+_PYTEST_STATUS = re.compile(r"\s(PASSED|SKIPPED|XFAIL|XPASS|FAILED|ERROR)(?=\s|$)")
+_PYTEST_AFTER = re.compile(r"(?: \(.*\))?(?:\s*\[[^\[\]]*\])?")  # ` (reason)`, ` [ 42%]`
+_XDIST_PASS = re.compile(r"^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\b")
 _PYTEST_PROGRESS = re.compile(r"^(?:\S+\.py\s+)?[.sx]+\s*(?:\[\s*\d+%\])?\s*$")
 _PYTEST_CHATTER = re.compile(r"^(?:collecting\b|collected \d+ items|<(?:Module|Function|Class|Package|Dir)\b)")
 
@@ -228,6 +229,21 @@ _PYTEST_CHATTER = re.compile(r"^(?:collecting\b|collected \d+ items|<(?:Module|F
 def _drop_pytest(line: str) -> bool:
     text = _plain(line)
     return bool(_PYTEST_PROGRESS.match(text) or _PYTEST_CHATTER.match(text))
+
+
+def _pytest_passed(text: str) -> bool:
+    """Does this line only say that a test passed (or was skipped)? Its last status word
+    counts, at the end of the line: a parameter can contain ` PASSED ` too."""
+    if _XDIST_PASS.match(text):
+        return True
+    if not _PYTEST_ID.match(text):
+        return False
+    text = text.rstrip()
+    status = None
+    for status in _PYTEST_STATUS.finditer(text):
+        pass
+    return (status is not None and status.group(1) not in ("FAILED", "ERROR")
+            and _PYTEST_AFTER.fullmatch(text, status.end()) is not None)
 
 
 _JEST_PASS = re.compile(r"^\s*(?:[✓√✔]|PASS\s)\s*\S")
@@ -284,11 +300,13 @@ def _passing(kind: str, text: str) -> Callable[[str], bool]:
 
         def xdist(line: str) -> bool:
             plain = _plain(line)
-            return bool(_PYTEST_PASS.match(plain)) or (
+            return _pytest_passed(plain) or (
                 len(line) <= 2 * LINE_EDGE_CHARS and plain.strip() in ran)  # a cut name could be another test's
 
         return xdist
-    pattern = {"pytest": _PYTEST_PASS, "unittest": _UNITTEST_PASS, "cargo_test": _CARGO_PASS}.get(kind)
+    if kind == "pytest":
+        return lambda line: _pytest_passed(_plain(line))
+    pattern = {"unittest": _UNITTEST_PASS, "cargo_test": _CARGO_PASS}.get(kind)
     return (lambda line: bool(pattern.match(_plain(line)))) if pattern else _never
 
 
@@ -355,8 +373,8 @@ def _dedup_warnings(lines: list[str]) -> tuple[list[str], int]:
     counts: dict[str, int] = {}
     for line in lines:
         body = line.rstrip("\r\n")
-        plain = clip_line(body)
-        if WARNING.search(plain) and not ERROR_RE.search(plain):
+        plain = _plain(body)
+        if WARNING.search(plain) and not is_error_text(plain):
             counts[body] = counts.get(body, 0) + 1
     out: list[str] = []
     emitted: set[str] = set()

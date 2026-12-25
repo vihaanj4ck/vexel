@@ -1,9 +1,13 @@
-"""Does a shell command print the content of an offload file?
+"""What does a shell command read? A small reader of sh / PowerShell command lines,
+not a parser of either.
 
-Only used for the read-back count in the stats; whether a result may be trimmed
-is decided by `tools.references_offload`, which errs on the side of keeping it.
+`inspects_files`: does the command do nothing but show files or a diff (`cat`,
+`sed -n`, `git show`)? Its output is then what the model asked to see, like that of
+the `Read` tool, and is not trimmed. When in doubt the answer is no.
 
-This is a small reader of sh / PowerShell command lines, not a parser of either.
+`prints_offload`: does it print the content of an offload file? Only used for the
+read-back count in the stats; whether a result may be trimmed because of that is
+decided by `tools.references_offload`, which errs on the side of keeping it.
 It looks for a command that prints files (`cat`, `Get-Content`, `sed`, ...) with
 an offload file as an operand, directly, through a variable or a `cd`, or fed by
 a listing (`ls dir | xargs cat`, `find dir -exec cat {} +`). A search pattern, a
@@ -31,6 +35,10 @@ _INTERPRETERS = re.compile(r"(?:python|node|perl|ruby)[\d.]*$")
 _CD = frozenset({"cd", "pushd", "set-location"})
 # Words that may precede the command itself.
 _PREFIXES = frozenset({"sudo", "time", "env", "command", "nohup", "do", "then", "else", "if", "while", "!", "{", "$"})
+
+# Commands that show files as they are, and what may stand next to them.
+_INSPECTORS = frozenset({"cat", "tac", "bat", "batcat", "nl", "head", "tail", "less", "more", "type", "get-content", "gc"})
+_NEUTRAL = _CD | {"popd", "echo", "printf", "write-host", "write-output", "pwd", "ls", "wc", "for", "done", "fi", "true"}
 
 _HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)(\w+)\1")
 _HERE_STRING = re.compile(r"@(['\"])\s*$")
@@ -143,6 +151,53 @@ def _reader_at(words: list[str]) -> int | None:
     return next((i for i, w in enumerate(words) if _name(w.strip("{}")) in _READERS), None)
 
 
+def _script(words: list[str]) -> str | None:
+    """The command line in the arguments of a shell (`bash -lc "..."`)."""
+    at = next((i for i, w in enumerate(words) if re.fullmatch(r"-\w*c|/c|-command", w.lower())), None)
+    script = words[at + 1:] if at is not None else []
+    if len(script) == 1 and script[0][:1] in ("'", '"'):
+        script = [script[0][1:-1]]
+    return " ".join(script) or None
+
+
+def _git_shows(words: list[str]) -> bool:
+    """`git diff ...` / `git show ...`, after any global options."""
+    words = [_bare(w) for w in words]
+    while words and words[0].startswith("-"):
+        words = words[2:] if words[0] in ("-C", "-c", "--git-dir", "--work-tree") else words[1:]
+    return bool(words) and words[0] in ("diff", "show")
+
+
+def inspects_files(command: str, *, depth: int = 0) -> bool:
+    """True if `command` only shows files or diffs: `cat a b`, `cd x && sed -n 1,80p f`,
+    `git diff | head -200`, `for f in *.py; do cat $f; done`. One command that does
+    anything else (`make; cat log`, `cat f | sort`) makes it False."""
+    shows = False
+    for piped, words, inputs in _segments(_without_documents(command)):
+        while words and (_ASSIGNMENT.fullmatch(words[0]) or _name(words[0]) in _PREFIXES):
+            words = words[1:]
+        if not words:
+            continue
+        name, rest = _name(words[0]), words[1:]
+        if name in _NEUTRAL and not piped:
+            continue
+        options = [_bare(w) for w in rest if w.startswith("-")]
+        if name == "git" and not piped:
+            shown = _git_shows(rest)
+        elif name in _SHELLS and not piped:
+            script = _script(rest)
+            shown = script is not None and depth < 3 and inspects_files(script, depth=depth + 1)
+        elif name == "sed":
+            shown = any(re.fullmatch(r"-[nErsuz]*n[Ersuze]*|--quiet|--silent", o) for o in options) and not any(
+                o.startswith(("-i", "--in-place")) for o in options) and (piped or bool(_files(name, rest) or inputs))
+        else:
+            shown = name in _INSPECTORS and (piped or bool(_files(name, rest) or inputs))
+        if not shown:
+            return False
+        shows = True
+    return shows
+
+
 def prints_offload(command: str, names: Callable[[str], bool], is_file: Callable[[str], bool], *,
                    powershell: bool = False, depth: int = 0) -> bool:
     """True if `command` prints offloaded content. `names(text)`: does it name the
@@ -189,11 +244,8 @@ def prints_offload(command: str, names: Callable[[str], bool], is_file: Callable
             inside = names(target) or (inside and target in ("", "."))
             continue
         if name in _SHELLS:
-            at = next((i for i, w in enumerate(rest) if re.fullmatch(r"-\w*c|/c|-command", w.lower())), None)
-            script = rest[at + 1:] if at is not None else []
-            if len(script) == 1 and script[0][:1] in "\"'":
-                script = [script[0][1:-1]]
-            if script and depth < 3 and prints_offload(" ".join(script), names, is_file, depth=depth + 1,
+            script = _script(rest)
+            if script and depth < 3 and prints_offload(script, names, is_file, depth=depth + 1,
                                                        powershell=name in ("powershell", "pwsh")):
                 return True
             continue
