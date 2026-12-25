@@ -385,6 +385,23 @@ def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}{'s' if n != 1 else ''}"
 
 
+def _short(n: int) -> str:
+    return re.sub(r"\.0+(?=[kM]$)", "", fmt_tokens(n))
+
+
+def _share(share: dict[str, Any]) -> str:
+    hit = share.get("cache_hit_rate")
+    return (f"({share['requests']} req: {_short(share['cache_read'])} read, {_short(share['cache_write'])} write, "
+            + (f"{hit * 100:.1f}% hit)" if hit is not None else "no usage reported)"))
+
+
+def format_compactions(compactions: dict[str, Any]) -> str:
+    """`1 (auto)`, `3 (2 auto, 1 manual)`"""
+    triggers = sorted(compactions["by_trigger"].items(), key=lambda kv: (-kv[1], kv[0]))
+    names = triggers[0][0] if len(triggers) == 1 else ", ".join(f"{n} {name}" for name, n in triggers)
+    return f"{compactions['count']} ({names})"
+
+
 def format_receipt(snap: dict[str, Any], *, log_path: Path | str | None = None, width: int = 66) -> str:
     """The end-of-session summary (ASCII only, so any console encoding prints it).
     Usage is what the API reported; figures marked ~ are Vexel's estimates."""
@@ -414,6 +431,12 @@ def format_receipt(snap: dict[str, Any], *, log_path: Path | str | None = None, 
         resent = info["tokens"] - info["wasted_write_tokens"]
         lines.append(f"               {cause} x{info['count']}  {fmt_tokens(info['wasted_write_tokens'])} rewritten"
                      + (f", {fmt_tokens(resent)} re-sent uncached" if resent else ""))
+    agents = snap.get("agents") or {}
+    if (agents.get("subagents") or {}).get("count"):
+        lines.append(f"  Agents     main {_share(agents['main'])}")
+        lines.append(f"             {_plural(agents['subagents']['count'], 'subagent')} {_share(agents['subagents'])}")
+    if (snap.get("compactions") or {}).get("count"):
+        lines.append(f"  Compactions  {format_compactions(snap['compactions'])}")
     saved = [f"~{fmt_tokens(vx[key])} {label}" for key, label in (
         ("saved_cache_write_tokens", "cache-write"), ("saved_cache_read_tokens", "cache-read"),
         ("saved_uncached_in_tokens", "uncached-input")) if vx.get(key)]
@@ -490,6 +513,8 @@ def run(argv: list[str], *, stderr: Any = None) -> int:
               f"claude={' '.join(command)}")
     env["ANTHROPIC_BASE_URL"] = proxy.url
     env["VEXEL_PROXY_URL"] = proxy.url
+    # Claude Code tells a gateway about compactions and prompts only if asked to.
+    env.setdefault("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1")
     bypass_proxy_locally(env)
     print(f"vexel: proxy {proxy.url} -> {upstream}  (log: {log_path})", file=err, flush=True)
     code = 1

@@ -27,7 +27,7 @@ are estimates (`~`). Only hashes and counts are kept.
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 SAVED_KEYS = ("cache_write", "cache_read", "uncached_in")
 MAX_CHECKPOINTS = 4096
@@ -56,6 +56,12 @@ class SavingsLedger:
 
     def __len__(self) -> int:
         return len(self._cached)
+
+    def forget(self, chains: Iterable[str]) -> None:
+        """Drop what is known about these histories: they were compacted away."""
+        gone = set(chains)
+        for key in [key for key in self._cached if key[1] in gone] if gone else ():
+            del self._cached[key]
 
     def credit(
         self,

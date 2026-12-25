@@ -371,6 +371,12 @@ class CacheForensics:
             self._aliases.popitem(last=False)
         return key
 
+    def forget(self, session: str | None, agent: str | None = None) -> set[str]:
+        """The client compacted this conversation: nothing it had cached will be read
+        again on purpose. Returns the (chained) message hashes it was made of."""
+        conv = self._conversations.pop(_digest(["session", session, agent]), None) if session else None
+        return {chain for branch in conv.branches for chain in branch.fp.messages} if conv is not None else set()
+
     def observe(
         self,
         body: dict[str, Any],

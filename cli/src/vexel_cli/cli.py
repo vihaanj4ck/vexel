@@ -385,6 +385,20 @@ def _print_proxy_stats(p: dict) -> None:
     print(f"  Saved:        ~{fmt_tokens(num('saved_cache_write_tokens'))} cache-write, "
           f"~{fmt_tokens(num('saved_cache_read_tokens'))} cache-read, "
           f"~{fmt_tokens(num('saved_uncached_in_tokens'))} uncached-input (est.)")
+    agents = p.get("agents") if isinstance(p.get("agents"), dict) else {}
+    shares = [(name, agents.get(name)) for name in ("main", "subagents")]
+    if all(isinstance(share, dict) for _, share in shares) and shares[1][1].get("count"):
+        for name, share in shares:
+            tokens = {k: share.get(k) if isinstance(share.get(k), (int, float)) else 0
+                      for k in ("count", "requests", "cache_read", "cache_write", "output", "uncached")}
+            who = "main" if name == "main" else f"{int(tokens['count'])} subagent(s)"
+            print(f"  {'Agents:' if name == 'main' else '':<13} {who}: {int(tokens['requests']):,} requests, "
+                  f"{fmt_tokens(tokens['cache_read'])} cache read, {fmt_tokens(tokens['cache_write'])} cache write, "
+                  f"{fmt_tokens(tokens['output'])} out, {fmt_tokens(tokens['uncached'])} uncached")
+    compactions = p.get("compactions") if isinstance(p.get("compactions"), dict) else {}
+    if compactions.get("count"):
+        by = compactions.get("by_trigger") if isinstance(compactions.get("by_trigger"), dict) else {}
+        print(f"  Compactions:  {compactions['count']}" + (f" ({', '.join(f'{n} {t}' for t, n in by.items())})" if by else ""))
     recent = p.get("recent_sessions")
     if isinstance(recent, list) and recent and isinstance(recent[-1], dict):
         last = recent[-1]

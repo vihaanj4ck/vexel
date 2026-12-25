@@ -10,6 +10,12 @@ Everything here is token counts and hashes; no content and no prices.
 Requests of a message thread carry only their new messages; what the API held
 before them is remembered by response id, as hashes, so that they are accounted
 like any other turn.
+
+Claude Code names the subagent a request belongs to, so every counter is also kept
+for the main thread and for each subagent. It can also say (`x-claude-code-compaction`
+and `x-claude-code-context-compacted`) that a request writes the summary of a
+compaction, or is the first one after it: the history was replaced on purpose, so
+nothing cached before it is expected to be read again.
 """
 
 from __future__ import annotations
@@ -37,9 +43,50 @@ DEFAULT_STATS_PATH = Path.home() / ".vexel" / "stats.json"
 MAX_RECENT_BREAKS = 50
 MAX_READ_BACK_IDS = 4096
 MAX_CLAUDE_SESSIONS = 32
-# Request headers the accounting looks at; never logged or stored.
-TELEMETRY_HEADERS = ("anthropic-beta", "x-claude-code-session-id", "x-claude-code-agent-id")
+MAX_AGENTS = 1024  # subagents (and user prompts) remembered one by one ...
+MAX_LISTED = 50  # ... and how many of them, latest first, a snapshot lists
+_CC = "x-claude-code-"
+# Request headers the accounting looks at; never logged or written to disk.
+TELEMETRY_HEADERS = ("anthropic-beta", *(_CC + name for name in (
+    "session-id", "agent-id", "parent-agent-id", "prompt-id", "compaction", "context-compacted")))
+COMPACTION_TRIGGERS = ("auto", "manual", "reactive")
 MAX_RECENT_SESSIONS = 20
+
+
+class Share:
+    """The token counters of one part of the traffic: the main thread, a subagent, a prompt."""
+
+    def __init__(self, parent: str | None = None) -> None:
+        self.parent = parent
+        self.requests = 0
+        self.usage = dict.fromkeys(USAGE_KEYS, 0)
+        self.breaks = 0
+        self.wasted_write_tokens = 0
+        self.saved = dict.fromkeys(SAVED_KEYS, 0)
+
+    def add(self, usage: dict[str, int] | None, saved: dict[str, int], event: BreakEvent | None) -> None:
+        self.requests += 1
+        for k in USAGE_KEYS if usage is not None else ():
+            self.usage[k] += usage[k]
+        for k in SAVED_KEYS:
+            self.saved[k] += saved[k]
+        if event is not None:
+            self.breaks += 1
+            self.wasted_write_tokens += event.rewritten_tokens
+
+    def snapshot(self) -> dict[str, Any]:
+        u = self.usage
+        return {
+            "requests": self.requests, "cache_read": u["cache_read"], "cache_write": u["cache_write"],
+            "output": u["output"], "uncached": u["input"], "cache_hit_rate": _hit_rate(u),
+            "breaks": self.breaks, "wasted_cache_write": self.wasted_write_tokens,
+            **{f"saved_{k}": v for k, v in self.saved.items()},
+        }
+
+
+# The keys of `Share.snapshot` that add up.
+SHARE_COUNTERS = ("requests", "cache_read", "cache_write", "output", "uncached", "breaks", "wasted_cache_write",
+                  *(f"saved_{k}" for k in SAVED_KEYS))
 
 
 class Totals:
@@ -60,6 +107,22 @@ class Totals:
         self.filtered_blocks = 0
         self.offload_reads = 0
         self.saved = dict.fromkeys(SAVED_KEYS, 0)
+        self.main, self.subagents = Share(), Share()
+        self.subagent_count = self.prompt_count = 0
+        self.by_agent: OrderedDict[tuple[str | None, str], Share] = OrderedDict()  # (session, agent id)
+        self.by_prompt: OrderedDict[tuple[str | None, str], Share] = OrderedDict()
+        self.compactions: Counter[str] = Counter()  # by trigger
+
+    def shares(self, session: str | None, agent: str | None, parent: str | None, prompt: str | None) -> list[Share]:
+        """Everything one request counts towards."""
+        shares = [self.main if agent is None else self.subagents]
+        if agent is not None:
+            self.subagent_count += (session, agent) not in self.by_agent
+            shares.append(_slot(self.by_agent, (session, agent), parent))
+        if prompt is not None:
+            self.prompt_count += (session, prompt) not in self.by_prompt
+            shares.append(_slot(self.by_prompt, (session, prompt)))
+        return shares
 
     def add_break(self, event: BreakEvent) -> None:
         self.breaks += 1
@@ -74,7 +137,6 @@ class Totals:
 
     def snapshot(self) -> dict[str, Any]:
         u = self.usage
-        prompt = u["input"] + u["cache_read"] + u["cache_write"]
         causes = sorted(self.by_cause.items(), key=lambda kv: (-kv[1]["tokens"], -kv[1]["count"]))
         return {
             "requests": self.requests,
@@ -82,7 +144,18 @@ class Totals:
             "models": dict(self.models.most_common()),
             "primary_model": self.models.most_common(1)[0][0] if self.models else None,
             "tokens": dict(u),
-            "cache_hit_rate": round(u["cache_read"] / prompt, 4) if prompt else None,
+            "cache_hit_rate": _hit_rate(u),
+            "agents": {
+                "main": self.main.snapshot(),
+                "subagents": {"count": self.subagent_count, **self.subagents.snapshot()},
+                "by_id": [{"id": key[1], "parent": share.parent, **share.snapshot()}
+                          for key, share in _latest(self.by_agent)],
+            },
+            "prompts": {
+                "count": self.prompt_count,
+                "recent": [{"id": key[1], **share.snapshot()} for key, share in _latest(self.by_prompt)],
+            },
+            "compactions": {"count": sum(self.compactions.values()), "by_trigger": dict(self.compactions)},
             "cache_breaks": {
                 "count": self.breaks,
                 "wasted_write_tokens": self.wasted_write_tokens,
@@ -100,6 +173,26 @@ class Totals:
                 "token_counter": "approximate",
             },
         }
+
+
+def _hit_rate(usage: dict[str, int]) -> float | None:
+    prompt = usage["input"] + usage["cache_read"] + usage["cache_write"]
+    return round(usage["cache_read"] / prompt, 4) if prompt else None
+
+
+def _slot(shares: OrderedDict[Any, Share], key: Any, parent: str | None = None) -> Share:
+    share = shares.get(key)
+    if share is None:
+        share = shares[key] = Share(parent)
+        while len(shares) > MAX_AGENTS:
+            shares.popitem(last=False)
+    share.parent = share.parent or parent
+    shares.move_to_end(key)
+    return share
+
+
+def _latest(shares: OrderedDict[Any, Share]) -> list[tuple[Any, Share]]:
+    return list(reversed(shares.items()))[:MAX_LISTED]
 
 
 def _claude_session(body: dict[str, Any]) -> str | None:
@@ -122,8 +215,17 @@ def _claude_session(body: dict[str, Any]) -> str | None:
 
 def client_session(body: dict[str, Any], headers: Mapping[str, str]) -> tuple[str | None, str | None]:
     """(Claude Code's session id, the id of the subagent), None where not given."""
-    return (_claude_session(body) or headers.get("x-claude-code-session-id"),
-            headers.get("x-claude-code-agent-id"))
+    return _claude_session(body) or _claude_code(headers, "session-id"), _claude_code(headers, "agent-id")
+
+
+def _claude_code(headers: Mapping[str, str], name: str) -> str | None:
+    return str(headers.get(_CC + name) or "").strip()[:64] or None
+
+
+def _trigger(headers: Mapping[str, str], name: str) -> str | None:
+    """What started a compaction, None if the header is not there."""
+    value = (_claude_code(headers, name) or "").lower()
+    return value if value in COMPACTION_TRIGGERS else "other" if value else None
 
 
 class ProxyStats:
@@ -141,6 +243,8 @@ class ProxyStats:
         self._read_back: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # calls already counted
         self._threads: OrderedDict[str, tuple[Fingerprint, str | None]] = OrderedDict()  # response id -> held, parent
         self._threaded: OrderedDict[tuple[str | None, str | None], None] = OrderedDict()  # who has used threads
+        # (session, agent) whose compaction was counted -> its next successful request starts afresh
+        self._compacting: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
         self._lock = threading.Lock()
 
     # ---- recording -------------------------------------------------------
@@ -172,7 +276,7 @@ class ProxyStats:
     ) -> list[str]:
         """Account one finished request. `body` is what went upstream (for the
         forensics fingerprint); `usage` is the proxy's tap dict (in/out/...);
-        `headers` are the client's `TELEMETRY_HEADERS` (lower-case names) and
+        `headers` are the client's `TELEMETRY_HEADERS` (in any case) and
         `started` is when the request arrived; `reply` is the complete assistant
         message a message thread was answered with.
         Returns extra log lines (cache breaks)."""
@@ -183,8 +287,10 @@ class ProxyStats:
         lines: list[str] = []
         event = None
         fp = None
-        headers = headers or {}
+        headers = {name.lower(): value for name, value in (headers or {}).items()}
         session, agent = client_session(body, headers)
+        with self._lock:
+            compacted, fresh = self._compaction(headers, session, agent, ok)
         thread = thread_type(body) if anthropic else None
         orphan = False  # continues a response this proxy did not see: nothing to compare with
         if anthropic and ok and (body.get("messages") or thread):
@@ -200,8 +306,11 @@ class ProxyStats:
                                  by_reply=(session, agent) in self._threaded)
                 if thread and reply:
                     self._remember_thread(reply, fp, previous_message_id(body))
+                if fresh:
+                    self.ledger.forget(self.forensics.forget(session, agent))
                 event = self.forensics.observe(body, norm, fp=fp, session=session, started=started, agent=agent,
-                                               check=not orphan and not resumes_a_turn(body))
+                                               check=not (orphan or fresh or resumes_a_turn(body)
+                                                          or _trigger(headers, "compaction")))
             if event is not None:
                 lines.append(format_break(event))
         pruned, offloaded, filtered = _pruned(result)
@@ -234,7 +343,35 @@ class ProxyStats:
                     bucket.saved[k] += saved[k]
                 if event is not None:
                     bucket.add_break(event)
+                if compacted:
+                    bucket.compactions[compacted] += 1
+                for share in bucket.shares(session, agent, _claude_code(headers, "parent-agent-id"),
+                                           _claude_code(headers, "prompt-id")):
+                    share.add(norm, saved, event)
         return lines
+
+    def _compaction(self, headers: Mapping[str, str], session: str | None, agent: str | None,
+                    ok: bool) -> tuple[str | None, bool]:
+        """(the trigger of a compaction to count, whether this request starts afresh after one).
+
+        A compaction is counted once: with its summary, or, if that was written in
+        the background and not announced, with the first request after it. Only the main
+        thread announces that request; a subagent starts afresh with its next one."""
+        who = (session, agent)
+        summary, after = _trigger(headers, "compaction"), _trigger(headers, "context-compacted")
+        count = None
+        if summary:
+            if ok and who not in self._compacting:
+                count, self._compacting[who] = summary, agent is not None
+        elif after or self._compacting.get(who):
+            count = after if who not in self._compacting else None
+            if ok:
+                self._compacting.pop(who, None)
+                return count, True
+            self._compacting[who] = True  # the retry is the first request that counts
+        while len(self._compacting) > MAX_AGENTS:
+            self._compacting.popitem(last=False)
+        return count, False
 
     def _remember_thread(self, reply: dict[str, Any], fp: Fingerprint, parent: str | None) -> None:
         self._threads[reply["id"]] = (with_reply(fp, reply), parent)
@@ -299,14 +436,25 @@ class ProxyStats:
             return False
 
 
+def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
+    if not isinstance(data.get(key), dict):
+        data[key] = {}
+    return data[key]
+
+
+def _add_all(data: dict[str, Any], values: Mapping[str, float]) -> None:
+    for key, value in values.items():
+        current = data.get(key, 0)
+        data[key] = (current if isinstance(current, (int, float)) else 0) + value
+
+
 def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: float) -> None:
     """Add one session snapshot to the cumulative `proxy` section of stats.json.
     Keys this version does not know (the dollar totals of v0.4.0 / v0.4.1) are left
     in the file as they are."""
 
     def add(key: str, value: float) -> None:
-        current = proxy.get(key, 0)
-        proxy[key] = (current if isinstance(current, (int, float)) else 0) + value
+        _add_all(proxy, {key: value})
 
     add("sessions", 1)
     add("requests", snap["requests"])
@@ -319,6 +467,13 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
     add("tokens_pruned", snap["vexel"]["tokens_pruned"])
     for key in (*(f"saved_{k}_tokens" for k in SAVED_KEYS), "offload_files", "offload_reads"):
         add(key, snap["vexel"][key])
+    agents, compactions = snap["agents"], snap["compactions"]
+    stored = _section(proxy, "agents")
+    for name, keys in (("main", SHARE_COUNTERS), ("subagents", ("count", *SHARE_COUNTERS))):
+        _add_all(_section(stored, name), {k: agents[name][k] for k in keys})
+    stored = _section(proxy, "compactions")
+    _add_all(stored, {"count": compactions["count"]})
+    _add_all(_section(stored, "by_trigger"), compactions["by_trigger"])
     recent = proxy.get("recent_sessions") if isinstance(proxy.get("recent_sessions"), list) else []
     recent.append({
         "ended_at": round(ended_at),
@@ -333,6 +488,8 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
         "tokens_pruned": snap["vexel"]["tokens_pruned"],
         **{f"saved_{k}_tokens": snap["vexel"][f"saved_{k}_tokens"] for k in SAVED_KEYS},
         "offload_reads": snap["vexel"]["offload_reads"],
+        "subagents": agents["subagents"]["count"],
+        "compactions": compactions["count"],
     })
     proxy["recent_sessions"] = recent[-MAX_RECENT_SESSIONS:]
 
