@@ -26,7 +26,9 @@ from vexel_cli.tools import (
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
 # recorded prefix: a prefix sent by an older pruner is still replayed exactly as
 # it was sent; only messages appended afterwards are pruned with the new rules.
-PRUNER_VERSION = "0.5.0"
+# Not read from the package metadata, which is stale in an editable install; a test
+# compares it with pyproject.toml.
+PRUNER_VERSION = "0.5.1"
 
 SECRET = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*)"

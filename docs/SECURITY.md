@@ -35,8 +35,8 @@ Startup fails fast on invalid production settings rather than silently running o
 
 All limits are env-configured (see `.env.example`) and apply per process:
 
-- **Request size:** bodies over 256 KiB (`VEXEL_MAX_REQUEST_BYTES`) get `413`, by `Content-Length` and by counting streamed/chunked bytes without buffering the whole body.
-- **Rate limits** per client IP, separate buckets, `429` with `Retry-After`: chat 30/60 s, sessions 20/60 s, demo 3/300 s, benchmark 2/600 s, health 120/60 s, other reads 120/60 s.
+- **Request size:** bodies over 2 MB (2,097,152 bytes, `VEXEL_MAX_REQUEST_BYTES`) get `413`, by `Content-Length` and by counting streamed/chunked bytes without buffering the whole body. `/v1/prune` also refuses (`422`) more than 1,000,000 bytes of item text in total, whatever that variable is set to; its processing time grows linearly with the text.
+- **Rate limits** per client IP, separate buckets, `429` with `Retry-After`: chat 30/60 s, sessions 20/60 s, demo 3/300 s, benchmark 2/600 s, prune 30/60 s (`POST /v1/prune`, `VEXEL_RATE_LIMIT_PRUNE`: it needs no key and no session, so this and the text cap are what bounds it), key detection 20/60 s, health 120/60 s, other reads 120/60 s.
 - **Heavy runs:** demo/benchmark runs are serialized by `VEXEL_MAX_CONCURRENT_HEAVY_RUNS` (default 1); an extra concurrent run gets `429 busy`.
 - **Memory:** `VEXEL_MAX_SESSIONS` (500), idle `VEXEL_SESSION_TTL_SECONDS` (6 h), `VEXEL_MAX_EVENTS_PER_SESSION` (5000), `VEXEL_MAX_METRICS_PER_SESSION` (1000). Persisted sessions evicted from memory reload from Supabase on next authenticated access; non-persisted ones are lost, as on restart.
 - **Client IP:** Vexel does **not** parse `X-Forwarded-For` itself. Behind a reverse proxy, run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy IP or private CIDRs>` so the client address is only trusted from your proxy (the exact commands for a same-host proxy and for Render are in [DEPLOYMENT.md](DEPLOYMENT.md)). Never use `'*'`: uvicorn then trusts the left-most, client-written `X-Forwarded-For` entry. Without proxy headers, every request appears to come from the proxy and shares one bucket.
@@ -80,7 +80,7 @@ Chat comparison (`comparison_enabled`, an extra unoptimized baseline call that d
 
 ## Repository hygiene
 
-`.env` and `.env.*` are git-ignored (except `.env.example`); generated E2E reports/console logs are ignored because they can contain local session tokens. If this folder is turned into a git repository, scan history for previously committed secrets before publishing, and rotate any key that may ever have been shared. Rotate keys immediately if one is exposed.
+`.env` and `.env.*` are git-ignored (except `.env.example`); generated E2E reports/console logs are ignored because they can contain local session tokens. Scan the git history of a fork or copy for committed secrets before publishing it. Rotate keys immediately if one is exposed.
 
 ## Before exposing to the internet
 

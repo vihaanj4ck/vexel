@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vexel-cli"
-version = "0.5.0"
+version = "0.5.1"
 description = "Local Claude Code token & cache-break forensics plus safe, cache-aware tail pruning — no account, no cloud gateway"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["httpx>=0.27", "starlette>=0.37", "uvicorn>=0.29"]
+# Below the next major version, which may break the proxy. Raise a bound after the weekly CI
+# run, or a test run by hand, passes with it.
+dependencies = ["httpx>=0.27,<1", "starlette>=0.37,<2", "uvicorn>=0.29,<1"]
 keywords = ["claude-code", "claude", "anthropic", "prompt-caching", "context-pruning", "llm-proxy", "tokens"]
 # No "License ::" classifier: PEP 639 forbids it next to `license`.
 classifiers = [
@@ -26,6 +28,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Internet :: Proxy Servers",
     "Topic :: Software Development",
     "Topic :: Utilities",

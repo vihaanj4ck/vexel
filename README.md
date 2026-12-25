@@ -4,7 +4,7 @@
 
 *Local Claude Code token & cache-break forensics, plus safe, error-aware tail trimming. MIT licensed. No account, no cloud gateway: one local proxy on `127.0.0.1`.*
 
-- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.5.0`)
+- **PyPI Package:** [`vexel-cli`](https://pypi.org/project/vexel-cli/) (`v0.5.1`)
 - **Live Web App:** [vexel-psi.vercel.app](https://vexel-psi.vercel.app) (a separate demo of the backend optimizer)
 - **Repository:** [github.com/vihaanj4ck/vexel](https://github.com/vihaanj4ck/vexel)
 
@@ -149,7 +149,7 @@ CACHE BREAK: 35.9k wasted cache-write tokens | cause=tools_changed | idle 29s
 
 ## How It Works
 
-Vexel runs a deterministic triage pass (`KEEP` / `COMPRESS` / `DROP`): no model calls and no similarity matching. Pruning takes well under a millisecond for ordinary requests and roughly 5–20 ms for a 1+ MB Claude Code request (measured on 1.3–1.6 MB bodies from the overnight session: about 10 ms prune plus 5–7 ms compare/encode).
+Vexel runs a deterministic triage pass (`KEEP` / `COMPRESS` / `DROP`): no model calls and no similarity matching. Pruning takes well under a millisecond for ordinary requests. A 1.3 MB Claude Code request costs about 23 ms in the proxy (median, v0.5.1, Windows, Python 3.11): about 15 ms to parse, prune, compare and encode it before it is sent, and about 8 ms for the token statistics (telemetry) once the upstream has answered.
 
 1. **Immutable system prefix.** `tools`, `system`, leading `system` / `developer` messages and pinned constraints are never changed or dropped.
 2. **Exact-byte deduplication only.** A tool result or assistant message becomes a stub only if it is byte-for-byte identical to an earlier one, at least 40 tokens long, and the stub is shorter. The stub names its source: `[vexel: duplicate of earlier tool_result toolu_01 (Read src/app.py)]`. Two traces that differ by one line number are never merged, and reading an offloaded original back is never turned into a stub.
@@ -446,10 +446,10 @@ Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://local
 
 ## Testing & CI
 
-`.github/workflows/ci.yml` runs on every push and pull request to `main`:
+`.github/workflows/ci.yml` runs on every push and pull request to `main`, and every Monday to notice new releases of Python or a dependency that break something:
 
-- **CLI tests** (`cli/tests`, Linux, Windows and macOS, Python 3.10–3.13): 770 passed, 2 skipped locally for v0.5.0 (Windows, Python 3.11);
-- **backend tests** (`backend/tests`): 675 passed, 5 skipped;
+- **CLI tests** (`cli/tests`, Linux, Windows and macOS, Python 3.11, 3.13 and 3.14): 1088 passed, 2 skipped locally for v0.5.1 (Windows, Python 3.10, 3.11, 3.13 and 3.14);
+- **backend tests** (`backend/tests`): 721 passed, 5 skipped;
 - the offline benchmarks, including the agent benchmark's dry-run checks;
 - the Next.js production build.
 
