@@ -878,7 +878,7 @@ def apply_patch(msg: dict[str, Any], patch: Patch) -> dict[str, Any]:
     return out
 
 
-# Above the pointer of a trimmed failing pytest / jest run (filters.TEST_ORDER_KINDS).
+# Above the pointer of a trimmed failing test run (filters.failing_test_run).
 TEST_ORDER_NOTE = (
     "[vexel: failing test run trimmed; the full execution order (every test, in run order) "
     "is in the offloaded file below - search it with Grep]"
@@ -892,34 +892,39 @@ def _offload_rewrite(
     original is written to `offload`: (rendered text ending with the pointer,
     pointer, filter name or None). None: not worth it, or the write failed.
 
-    A command-aware filter (pytest, jest/vitest, cargo, tsc / npm builds) runs
-    first when it recognizes the output, then the rest is trimmed to
-    `max_lines`; every diagnostic line (`filters.is_diagnostic`: errors,
-    frames, assertion diffs, file:line pointers) is kept past that budget.
-    An unrecognized error result (`error`) gets the same diagnostic-keeping
-    trim. Either rewrite must save >= 15% and >= 120 tokens, so short error
-    messages always stay raw. An unrecognized non-error log is trimmed as in
-    v0.3 (it must save >= 10%).
+    A command-aware filter (pytest, jest/vitest, go test, unittest, cargo,
+    tsc / npm builds) runs first when it recognizes the output, then the rest is
+    trimmed to `max_lines`; every diagnostic line (`filters.is_diagnostic`:
+    errors, frames, assertion diffs, file:line pointers) is kept past that
+    budget. An unrecognized error result (`error`) and linter output
+    (`filters.has_findings`) get the same diagnostic-keeping trim. Either
+    rewrite must save >= 15% and >= 120 tokens, so short error messages always
+    stay raw. Any other log is trimmed as in v0.3 (it must save >= 10%).
 
-    `is_error` is the tool result's own error flag. A failing pytest / jest run
-    must save >= `filters.MIN_ERROR_TEST_SAVING_TOKENS` (4,000) by either
-    route, so its execution order is sent verbatim unless trimming pays off a
-    lot; when it is trimmed, `TEST_ORDER_NOTE` precedes the pointer."""
+    A failing test run, recognized from its text or from `is_error` (the tool
+    result's own error flag), must save >= `filters.MIN_ERROR_TEST_SAVING_TOKENS`
+    (4,000) by either route, so its execution order is sent verbatim unless
+    trimming pays off a lot; when it is trimmed, `TEST_ORDER_NOTE` precedes the
+    pointer."""
     from vexel_cli import filters  # local import: filters imports this module
 
     body: str | None = None
     name: str | None = None
     result = filters.filter_output(text)
     kind = result.kind if result is not None else None
+    failing = filters.failing_test_run(text, kind, is_error=is_error)
+    findings = filters.has_findings(text)
+    careful = error or failing or findings  # never fall through to the plain line budget
+    floor = filters.MIN_ERROR_TEST_SAVING_TOKENS if failing else filters.MIN_SAVING_TOKENS
+    protect = filters.protector(findings)
     if result is not None:
         lines = result.text.splitlines(keepends=True)
-        candidate = "".join(_trim(lines, max_lines, protect=filters.is_diagnostic))
-        if filters.worthwhile(tokens, _approx_tokens(candidate), kind=kind, is_error=is_error):
+        candidate = "".join(_trim(lines, max_lines, protect_errors=failing, protect=protect))
+        if filters.worthwhile(tokens, _approx_tokens(candidate), tokens=floor):
             body, name = candidate, kind
-    if body is None and error:
-        # `kind` again: a failing test run the filter declined keeps its higher floor here too.
-        trimmed = prune_text(text, max_lines=max_lines, protect_errors=True, protect=filters.is_diagnostic)
-        if filters.worthwhile(tokens, trimmed["after_tokens"], kind=kind, is_error=is_error):
+    if body is None and careful:
+        trimmed = prune_text(text, max_lines=max_lines, protect_errors=True, protect=protect)
+        if filters.worthwhile(tokens, trimmed["after_tokens"], tokens=floor):
             body, name = trimmed["pruned"], "error_trim"
     elif body is None:
         trimmed = prune_text(text, max_lines=max_lines, protect_errors=False)
@@ -930,7 +935,7 @@ def _offload_rewrite(
     pointer = offload.offload(text, tokens)  # trim only once the original is safely on disk
     if not pointer:
         return None
-    if is_error and kind in filters.TEST_ORDER_KINDS:
+    if failing:
         body = body.rstrip("\n") + "\n" + TEST_ORDER_NOTE
     return body.rstrip("\n") + "\n" + pointer, pointer, name
 
@@ -1172,9 +1177,8 @@ def prune_chat_tail(
                 if tokens >= dedup_min_tokens and text in seen:
                     action, reason, rendered = "COMPRESS", "duplicate_stubbed", _source_stub(seen[text], tokens)
                 elif shell and offload is not None and (error or tokens >= tail_min_tokens):
-                    # Chat `tool` messages carry no error flag: the error-text check stands in for it.
-                    rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines,
-                                               is_error=error)
+                    # Chat `tool` messages carry no error flag: error lines in the text stand in for it.
+                    rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines)
                     if rewrite is not None:
                         rendered, pointer, used_filter = rewrite
                         action, reason = "COMPRESS", "offloaded"

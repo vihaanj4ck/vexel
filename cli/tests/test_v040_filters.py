@@ -363,8 +363,9 @@ def _offloaded_files(directory: Path) -> list[Path]:
 
 
 def test_min_saving_tokens_and_worthwhile_floors():
-    assert filters.MIN_ERROR_TEST_SAVING_TOKENS == 4_000 and filters.TEST_ORDER_KINDS == {"pytest", "jest"}
-    for kind in ("pytest", "jest"):
+    assert filters.MIN_ERROR_TEST_SAVING_TOKENS == 4_000 and filters.TEST_ORDER_KINDS == {
+        "pytest", "jest", "go", "unittest", "cargo_test"}
+    for kind in sorted(filters.TEST_ORDER_KINDS):
         assert filters.min_saving_tokens(kind, is_error=True) == 4_000
         assert filters.min_saving_tokens(kind, is_error=False) == 120
     for kind in ("tsc", "cargo", "build", None):
@@ -399,11 +400,18 @@ def test_small_passing_pytest_run_is_still_trimmed(tmp_path):
     assert len(pointers) == 1 and read_pointer(pointers[0]) == raw
 
 
-def test_the_is_error_flag_decides_not_the_text(tmp_path):
-    raw = pytest_verbose(65)  # contains FAILED, but the tool result is not flagged is_error
-    result = prune_anthropic_tail(copy.deepcopy(_convo(raw, is_error=False)), [], offload=Offloader(tmp_path / "off"))
-    content = _result_block(result)["content"]
-    assert content != raw and find_pointers(content) and TEST_ORDER_NOTE not in content
+def test_a_failure_in_the_text_counts_without_the_is_error_flag(tmp_path):
+    # `pytest | tail` exits 0, so the result is not flagged; its text still says FAILED.
+    raw = pytest_verbose(65)
+    body = _convo(raw, is_error=False)
+    result = prune_anthropic_tail(copy.deepcopy(body), [], offload=Offloader(tmp_path / "off"))
+    assert _result_block(result) == body["messages"][2]["content"][0]
+    # Above the 4,000-token floor it is trimmed exactly like a flagged run.
+    big = pytest_verbose(600)
+    piped, flagged = (_result_block(prune_anthropic_tail(_convo(big, is_error=flag), [],
+                                                         offload=Offloader(tmp_path / "off")))["content"]
+                      for flag in (False, True))
+    assert piped == flagged and TEST_ORDER_NOTE in piped
 
 
 def test_large_failing_pytest_run_is_trimmed_with_an_execution_order_note(tmp_path):

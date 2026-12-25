@@ -41,8 +41,9 @@ TOOLS = [
 # ---- realistic tool output ------------------------------------------------
 
 
-def pytest_log(seed: int, n: int = 160) -> str:
-    """A noisy pytest run: every line carries a path, one test fails."""
+def pytest_log(seed: int, n: int = 600) -> str:
+    """A noisy pytest run: every line carries a path, one test fails. Large enough
+    that trimming saves the 4,000 tokens a failing run must save."""
     lines = [f"============================= test session starts (run {seed}) =============================",
              "platform linux -- Python 3.11.9, pytest-8.2.0, pluggy-1.5.0",
              f"collected {n} items", ""]
@@ -156,7 +157,7 @@ def test_three_turns_replay_prefix_and_prune_only_the_new_tail(tmp_path, style):
         pointers = find_pointers(new2["content"])
         assert len(pointers) == 1 and read_pointer(pointers[0]) == log2
         assert "FAILED tests/unit/test_parser.py::test_unicode_escape_2" in new2["content"]
-        assert "1 failed, 160 passed" in new2["content"]  # the summary line survives trimming
+        assert "1 failed, 600 passed" in new2["content"]  # the summary line survives trimming
         if style == "trailing":
             assert new2["cache_control"] == EPHEMERAL  # never stripped or moved
         assert "prefix kept=1 msg (byte-identical)" in lines[-1] and "offloaded=1" in lines[-1]

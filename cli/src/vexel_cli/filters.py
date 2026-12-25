@@ -9,9 +9,16 @@ trace frame, assertion diff and `file:line` pointer:
 * vitest / jest   drops passing tests (`✓`, `√`, `✔`) and `PASS <file>` lines
                   plus skipped / todo markers; keeps FAIL, `×` / `✗`, `●`
                   error blocks, diffs and the summary.
-* cargo           drops Compiling / Downloading / Updating / Fresh chatter,
+* go test         drops `=== RUN` / `--- PASS` / `--- SKIP` lines of tests that
+                  passed; keeps `--- FAIL: TestX`, panics, `file_test.go:12`
+                  lines, and the RUN line of a test that never finished.
+* unittest        drops `test_x (...) ... ok` / `skipped` lines; keeps
+                  `... FAIL`, `... ERROR` and the failure sections.
+* cargo, cargo test
+                  drops Compiling / Downloading / Updating / Fresh chatter,
                   progress bars and `test ... ok` lines; keeps `error[...]`,
-                  warnings (identical ones once) with their `-->` pointers.
+                  `test ... FAILED`, panics, and warnings (identical ones once)
+                  with their `-->` pointers.
 * tsc, npm, vite, webpack, next (build)
                   drops progress bars, install / resolution / transform
                   chatter and asset-size listings, and keeps one copy of an
@@ -22,16 +29,22 @@ the verbatim original stays one pointer away, and only when the filter saves
 at least `MIN_SAVING_SHARE` of the block and `MIN_SAVING_TOKENS` tokens:
 small error messages are always sent raw.
 
-Failing test runs get a much higher floor. When a tool result is flagged as
-an error (`is_error`) and is pytest or jest / vitest output (`TEST_ORDER_KINDS`),
-it is rewritten only if that saves at least `MIN_ERROR_TEST_SAVING_TOKENS`
-(4,000) tokens. Dropping the passing lines of a failing run also drops the
-execution order around the failure (which tests ran before it, in what
-order), and order-dependent failures (shared state, fixtures, test
-pollution) are diagnosed from exactly that. Below the floor the output is
-sent verbatim. Above it, the trimmed text says that the full execution order
-is in the offloaded file and can be searched with Grep. Passing runs and
-failing tsc / cargo / build logs keep the `MIN_SAVING_TOKENS` floor.
+Failing test runs (`TEST_ORDER_KINDS`: pytest, jest / vitest, go test,
+unittest, cargo test) get a much higher floor: they are rewritten only if that
+saves at least `MIN_ERROR_TEST_SAVING_TOKENS` (4,000) tokens. Dropping the
+passing lines of a failing run also drops the execution order around the
+failure (which tests ran before it, in what order), and order-dependent
+failures (shared state, fixtures, test pollution) are diagnosed from exactly
+that. Below the floor the output is sent verbatim. Above it, the trimmed text
+says that the full execution order is in the offloaded file and can be searched
+with Grep. A run counts as failing if the tool result is flagged `is_error` or
+if its text reports a failure (`failing_test_run`): `pytest | tail` exits 0.
+Passing runs and cargo build / tsc / npm logs keep the `MIN_SAVING_TOKENS`
+floor.
+
+Linter and type-checker output (mypy, eslint, ruff, flake8, `file:12: error:`)
+has no filter, but every finding in it is protected from the generic line
+budget (`has_findings`, `protector`).
 """
 
 from __future__ import annotations
@@ -44,10 +57,12 @@ from vexel_cli.core import ERROR_RE, _approx_tokens, _collapse_runs
 
 MIN_SAVING_SHARE = 0.15
 MIN_SAVING_TOKENS = 120
-# Failing pytest / jest runs: execution order matters for diagnosis, so trim
+# Failing test runs: execution order matters for diagnosis, so trim
 # only when it pays off a lot (see the module docstring).
 MIN_ERROR_TEST_SAVING_TOKENS = 4_000
-TEST_ORDER_KINDS = frozenset({"pytest", "jest"})
+TEST_ORDER_KINDS = frozenset({"pytest", "jest", "go", "unittest", "cargo_test"})
+# Output is classified by its first and last this many characters.
+_SAMPLE_CHARS = 200_000
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # `path/to/file.ext:12` / `file.ts(12,5)` / `File "x.py", line 3` / `--> src/main.rs:4:5`
@@ -58,8 +73,20 @@ WARNING = re.compile(r"(?i)\bwarn(?:ing)?s?\b|^\s*\(!\)")  # `(!)`: Vite / Rollu
 # Diagnostic regardless of wording: tracebacks, pytest `E   ` / `>   ` lines, diff markers.
 _DIAGNOSTIC = re.compile(
     r"^\s*(?:Traceback \(most recent call last\)|E\s{2,}|>\s{3,}|[-+]\s|Expected|Received|"
-    r"assert\b|AssertionError|panicked at|thread '.*' panicked|●|×|✗|✕|FAIL\b|FAILED\b|ERROR\b|error)"
+    r"assert\b|AssertionError|panicked at|thread '.*' panicked|●|×|✗|✕|FAIL\b|FAILED\b|ERROR\b|error"
+    r"|--- FAIL:|panic:|(?:expected|actual|got|want|left|right|error trace|messages)\s*:|---- .+ ----$)"
+    r"|\.\.\. (?:FAIL|FAILED|ERROR)\s*$"  # unittest / cargo test: `test_x (...) ... FAIL`
+    r"|^(?:\S+\.py\s+)?[.sxXFE]*[FE][.sxXFE]*\s+\[\s*\d+%\]\s*$"  # pytest progress line with an F / E
 )
+# One finding of a linter or type checker: mypy / gcc `a.py:3: error:`, eslint
+# `  3:5  warning  ...`, ruff / flake8 `a.py:3:5: F401`.
+_FINDING = re.compile(
+    r"^(?:[A-Za-z]:)?[^\s:][^:]*:\d+(?::\d+)?: (?:(?:fatal )?error|note|warning)\b"
+    r"|^\s+\d+:\d+\s+(?:error|warning)\s+\S|^\S+\.\w+:\d+:\d+: [A-Z]{1,4}\d{2,4}\b"
+    r"|^[A-Z]{1,4}\d{3,4} (?:\[\*\] )?\S|^✖ \d+ problems?\b|^Found \d+ errors?\b", re.M
+)
+# eslint names the file once, on its own line above that file's findings.
+_FINDING_FILE = re.compile(r"^(?:/|\./|[A-Za-z]:[\\/])?\S(?:.*[\\/])?[^\\/:]+\.\w{1,6}$")
 
 
 def _plain(line: str) -> str:
@@ -70,14 +97,43 @@ def is_diagnostic(line: str) -> bool:
     """Lines a filter may never drop: errors, failures, tracebacks, assertion
     diffs, file:line pointers."""
     text = _plain(line)
-    return bool(ERROR_RE.search(text) or _DIAGNOSTIC.search(text) or FILE_LINE.search(text))
+    return bool(
+        ERROR_RE.search(text) or _DIAGNOSTIC.search(text) or FILE_LINE.search(text) or _FINDING.search(text)
+    )
+
+
+def _sample(text: str) -> str:
+    if len(text) > 2 * _SAMPLE_CHARS:
+        text = text[:_SAMPLE_CHARS] + "\n" + text[-_SAMPLE_CHARS:]
+    return _ANSI.sub("", text)
+
+
+def has_findings(text: str) -> bool:
+    """Is this linter / type-checker output (mypy, eslint, ruff, ...)?"""
+    return bool(_FINDING.search(_sample(text)))
+
+
+def protector(findings: bool = False) -> Callable[[str], bool]:
+    """The lines no trim may drop: `is_diagnostic`, plus the file heading above
+    each group of eslint findings when the output has `findings`."""
+    if not findings:
+        return is_diagnostic
+    return lambda line: is_diagnostic(line) or bool(_FINDING_FILE.match(_plain(line)))
 
 
 # ---- detection -----------------------------------------------------------
 
 _PYTEST = re.compile(
     r"(?m)(?:^=+ test session starts =+|^\S+::\S+.*\b(?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
-    r"|^=+ .*\b(?:passed|failed|errors?)\b.* in [\d.]+s)"
+    r"|^\[gw\d+\] \[\s*\d+%\] [A-Z]+ |^(?:FAILED|ERROR) \S+\.py\b"
+    r"|^(?:=+ .*|\d+ )(?:passed|failed|errors?)\b.* in [\d.]+s)"
+)
+_GO = re.compile(
+    r"(?m)^(?:\s*--- (?:PASS|FAIL|SKIP): \S+ \([\d.]+s\)|=== RUN\s+\S+"
+    r"|(?:ok|FAIL)[ \t]+\S+[ \t]+(?:\(cached\)|[\d.]+s\b|\[\w+ failed\]))"
+)
+_UNITTEST = re.compile(
+    r"(?m)^(?:\w+ \([\w.]+\) \.\.\. (?:ok|FAIL|ERROR|skipped|expected failure)\b|Ran \d+ tests? in [\d.]+s)"
 )
 _JEST = re.compile(
     r"(?m)(?:^\s*(?:PASS|FAIL)\s+\S+\.(?:[jt]sx?|mjs|cjs|vue|svelte)\b|^\s*(?:Test Files|Tests|Test Suites):?\s"
@@ -85,6 +141,10 @@ _JEST = re.compile(
 )
 _CARGO = re.compile(r"(?m)^\s*(?:Compiling|Downloaded|Downloading|Updating|Checking|Finished|Fresh)\s+\S+.*"
                     r"|^error\[E\d{4}\]|^test result: ")
+_CARGO_TEST = re.compile(
+    r"(?m)^(?:running \d+ tests?$|test result: |test .+ \.\.\. (?:ok|FAILED|ignored)\b"
+    r"|\s*(?:PASS|FAIL) \[\s*[\d.]+s\] )"  # the last form: cargo nextest
+)
 _TSC = re.compile(r"(?m)(?:^\S+\.tsx?\(\d+,\d+\): error TS\d+|^\S+\.tsx?:\d+:\d+ - error TS\d+|error TS\d{4}:)")
 _BUILD = re.compile(
     r"(?im)(?:^>\s+\S+@\S+\s+\w+|^npm (?:warn|err|error|http|timing|sill|verb)\b|webpack|vite v?\d|"
@@ -93,12 +153,19 @@ _BUILD = re.compile(
 
 
 def detect(text: str) -> str | None:
-    """Which tool produced `text`: pytest, jest (vitest too), cargo, tsc, build, or None."""
-    sample = _ANSI.sub("", text[:200_000])
+    """Which tool produced `text`: pytest, go, unittest, cargo_test, cargo, tsc,
+    jest (vitest too), build, or None."""
+    sample = _sample(text)
     if _PYTEST.search(sample):
         return "pytest"
+    if _GO.search(sample):
+        return "go"
+    if _UNITTEST.search(sample):
+        return "unittest"
+    if _CARGO_TEST.search(sample):
+        return "cargo_test"
     if _CARGO.search(sample) and ("cargo" in sample or "rustc" in sample or "Compiling " in sample
-                                  or "error[E" in sample or "test result: " in sample):
+                                  or "error[E" in sample):
         return "cargo"
     if _TSC.search(sample):
         return "tsc"
@@ -109,17 +176,50 @@ def detect(text: str) -> str | None:
     return None
 
 
+# What a failing run prints, whichever part of it survived a pipe.
+_TEST_FAILURE = re.compile(
+    r"(?m)^(?:"
+    r"(?:FAILED|ERROR) \S+\.py\b|\S+::\S.*\s(?:FAILED|ERROR)\b|\[gw\d+\] \[\s*\d+%\] (?:FAILED|ERROR)\b"  # pytest
+    r"|(?:=+ )?(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s|=+ (?:FAILURES|ERRORS) =+"
+    r"|\s*FAIL\s+\S+\.(?:[jt]sx?|mjs|cjs|vue|svelte)\b"  # jest / vitest
+    r"|\s*(?:Test Files|Tests|Test Suites):?\s.*\b[1-9]\d* failed\b"
+    r"|\s*--- FAIL: |FAIL[ \t]+\S+[ \t]+(?:[\d.]+s\b|\[\w+ failed\])"  # go test
+    r"|(?:FAIL|ERROR): \w+ \(|FAILED \((?:failures|errors|unexpected successes)="  # unittest
+    r"|test .+ \.\.\. FAILED\b|test result: FAILED|error: (?:\d+ )?(?:test|doctest) failed"  # cargo test
+    r"|\s*FAIL \[\s*[\d.]+s\] )"
+)
+# Signs that are only conclusive once the tool is known.
+_KIND_FAILURE = {
+    "pytest": re.compile(r"(?m)^E {3,}\S"),
+    "jest": re.compile(r"(?m)^\s*(?:[×✗✕]\s+\S|● .+ › |● Test suite failed to run)"),
+    "go": re.compile(r"(?m)^(?:FAIL\s*$|panic: )"),
+    "unittest": re.compile(r"(?m)\.\.\. (?:FAIL|ERROR)\s*$"),
+    "cargo_test": re.compile(r"(?m)^(?:failures:|thread '.*' .*panicked at)"),
+}
+
+
+def failing_test_run(text: str, kind: str | None = None, *, is_error: bool = False) -> bool:
+    """Is this the output of a test run that failed? True if the text reports a
+    failed test, or if test output of a known `kind` is flagged `is_error`."""
+    if is_error and kind in TEST_ORDER_KINDS:
+        return True
+    sample = _sample(text)
+    extra = _KIND_FAILURE.get(kind or "")
+    return bool(_TEST_FAILURE.search(sample) or (extra is not None and extra.search(sample)))
+
+
 # ---- per-tool drop rules ---------------------------------------------------
 
-_PYTEST_PASS = re.compile(r"^\S+::\S+.*\s(?:PASSED|SKIPPED|XFAIL|XPASS)\b")
+_PYTEST_PASS = re.compile(
+    r"^\S+::\S+.*\s(?:PASSED|SKIPPED|XFAIL|XPASS)\b"
+    r"|^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\b"  # pytest-xdist
+)
 _PYTEST_PROGRESS = re.compile(r"^(?:\S+\.py\s+)?[.sx]+\s*(?:\[\s*\d+%\])?\s*$")
 _PYTEST_CHATTER = re.compile(r"^(?:collecting\b|collected \d+ items|<(?:Module|Function|Class|Package|Dir)\b)")
 
 
 def _drop_pytest(line: str) -> bool:
     text = _plain(line)
-    if _PYTEST_PASS.match(text):
-        return True  # a passing / skipped test, whatever its name says
     return bool(_PYTEST_PROGRESS.match(text) or _PYTEST_CHATTER.match(text))
 
 
@@ -134,13 +234,52 @@ def _drop_jest(line: str) -> bool:
 
 _CARGO_CHATTER = re.compile(
     r"^\s*(?:Compiling|Downloaded|Downloading|Updating|Checking|Fresh|Blocking|Locking|Adding|Unpacking|"
-    r"Packaging|Verifying|Building)\s+\S|^\s*Building \[[=> ]*\]|^test \S+ \.\.\. (?:ok|ignored)$|"
+    r"Packaging|Verifying|Building)\s+\S|^\s*Building \[[=> ]*\]|"
     r"^\s*Running (?:unittests|tests/)"
 )
 
 
 def _drop_cargo(line: str) -> bool:
     return bool(_CARGO_CHATTER.match(_plain(line)))
+
+
+_XDIST_DONE = re.compile(r"^\[gw\d+\] \[\s*\d+%\] (?:PASSED|SKIPPED|XFAIL|XPASS)\s+(\S.*?)\s*$")
+_CARGO_PASS = re.compile(r"^test .+ \.\.\. (?:ok|ignored\b.*)$|^\s*(?:PASS|SKIP) \[\s*[\d.]*s?\] ")
+_UNITTEST_PASS = re.compile(r"^.+ \.\.\. (?:ok|skipped\b.*|expected failure)$")
+_GO_DONE = re.compile(r"^\s*--- (?:PASS|SKIP): (\S+)")
+_GO_START = re.compile(r"^=== (?:RUN|PAUSE|CONT|NAME)\s+(\S+)")
+
+
+def _never(line: str) -> bool:
+    return False
+
+
+def _passing(kind: str, text: str) -> Callable[[str], bool]:
+    """Matches the lines that only report a passing / skipped test. They are
+    noise whatever the test is called (`test_error_handler PASSED`)."""
+    if kind == "go":
+        # A test that started but never passed keeps its start line: after a crash
+        # that line may be the only place its name appears.
+        done = {m.group(1) for m in map(_GO_DONE.match, map(_plain, text.splitlines())) if m}
+
+        def go(line: str) -> bool:
+            plain = _plain(line)
+            start = _GO_START.match(plain)
+            return start.group(1) in done if start else bool(_GO_DONE.match(plain))
+
+        return go
+    if kind == "pytest" and "[gw" in text:
+        # xdist prints a test's name when it is scheduled and again with its result.
+        # A scheduled test with no passing result keeps its line (a crashed worker).
+        ran = {m.group(1) for m in map(_XDIST_DONE.match, map(_plain, text.splitlines())) if m}
+
+        def xdist(line: str) -> bool:
+            plain = _plain(line)
+            return bool(_PYTEST_PASS.match(plain)) or plain.strip() in ran
+
+        return xdist
+    pattern = {"pytest": _PYTEST_PASS, "unittest": _UNITTEST_PASS, "cargo_test": _CARGO_PASS}.get(kind)
+    return (lambda line: bool(pattern.match(_plain(line)))) if pattern else _never
 
 
 _BUILD_CHATTER = re.compile(
@@ -167,6 +306,9 @@ def _drop_build(line: str) -> bool:
 _RULES: dict[str, Callable[[str], bool]] = {
     "pytest": _drop_pytest,
     "jest": _drop_jest,
+    "go": lambda line: _plain(line).startswith("?") and "[no test files]" in line,
+    "unittest": _never,
+    "cargo_test": _drop_cargo,
     "cargo": _drop_cargo,
     "tsc": _drop_build,
     "build": _drop_build,
@@ -174,7 +316,10 @@ _RULES: dict[str, Callable[[str], bool]] = {
 _NOISE = {
     "pytest": "passing/skipped/progress",
     "jest": "passing/skipped test",
-    "cargo": "compile/download/passing-test",
+    "go": "passing/skipped test",
+    "unittest": "passing/skipped test",
+    "cargo_test": "compile/passing-test",
+    "cargo": "compile/download",
     "tsc": "progress/build-chatter",
     "build": "progress/install/asset-listing",
 }
@@ -225,7 +370,7 @@ def filter_output(text: str, kind: str | None = None) -> FilterResult | None:
     kind = kind or detect(text)
     if kind is None or kind not in _RULES:
         return None
-    drop = _RULES[kind]
+    drop, passing = _RULES[kind], _passing(kind, text)
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     dropped = run = 0
@@ -237,7 +382,7 @@ def filter_output(text: str, kind: str | None = None) -> FilterResult | None:
             run = 0
 
     for line in lines:
-        if not is_diagnostic(line) and drop(line) or (kind == "pytest" and _PYTEST_PASS.match(_plain(line))):
+        if passing(line) or (drop(line) and not is_diagnostic(line)):
             dropped += 1
             run += 1
             continue
@@ -245,7 +390,7 @@ def filter_output(text: str, kind: str | None = None) -> FilterResult | None:
         out.append(line)
     flush()
     out, deduped = _collapse_runs(out)  # identical consecutive lines -> one line tagged [×N]
-    if kind in ("build", "tsc", "cargo"):
+    if kind in ("build", "tsc", "cargo", "cargo_test"):
         out, more = _dedup_warnings(out)
         deduped += more
     filtered = "".join(out)
