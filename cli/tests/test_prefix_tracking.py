@@ -250,9 +250,11 @@ def test_no_matched_prefix_is_ever_mutated_across_a_long_session(tmp_path):
 
     final = {i: _tool_result(m) for i, m in enumerate(previous) if any(b["type"] == "tool_result" for b in m["content"])}
     repeat = final[8]["content"]  # 4th tool turn repeats turn 1's log
-    assert repeat.startswith("[Vexel offloaded") and read_pointer(repeat) == pytest_log(1)
+    # Named, not turned into a generic pointer; it still says where the full text is.
+    assert repeat.startswith("[vexel: duplicate of earlier tool_result toolu_01 (Bash ")
+    assert Path(repeat.rpartition("full output: ")[2].rstrip("]")).read_bytes().decode() == pytest_log(1)
     nested = final[12]["content"]
-    assert nested[1] == image and len(nested[0]["text"]) < len(build_log(5))
+    assert nested[1] == image and nested[0]["text"] == build_log(5)  # Read output is never trimmed
 
 
 def test_duplicate_tool_result_is_stubbed_without_offload():
@@ -264,7 +266,7 @@ def test_duplicate_tool_result_is_stubbed_without_offload():
     convo.tool_turn(listing)
     result = tracker.prune(convo.body("trailing"))
     # The stub names the tool call whose identical output is still in the prefix.
-    assert _tool_result(result["messages"][-1])["content"] == "[vexel: duplicate of earlier tool_result toolu_01]"
+    assert _tool_result(result["messages"][-1])["content"] == "[vexel: duplicate of earlier tool_result toolu_01 (Bash step 1)]"
     assert _tool_result(result["messages"][2])["content"] == listing  # the original stays in the prefix
 
 

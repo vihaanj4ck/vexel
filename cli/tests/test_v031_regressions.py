@@ -137,7 +137,7 @@ def test_exact_duplicate_stub_names_the_source_tool_call():
     convo.tool(code_listing())
     convo.tool(code_listing())
     result = prune_anthropic_tail(convo.body(), [])
-    assert _tool_result(result["messages"][-1])["content"] == "[vexel: duplicate of earlier tool_result toolu_01]"
+    assert _tool_result(result["messages"][-1])["content"] == "[vexel: duplicate of earlier tool_result toolu_01 (Bash)]"
     assert _tool_result(result["messages"][2])["content"] == code_listing()
 
     chat = prune_messages([
@@ -148,7 +148,7 @@ def test_exact_duplicate_stub_names_the_source_tool_call():
                                                                "function": {"name": "cat", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "call_b", "content": code_listing()},
     ])
-    assert chat["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result call_a]"
+    assert chat["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result call_a (cat)]"
 
 
 # ---- C1 / C2: prefix-pure tail pruning ---------------------------------------
@@ -216,9 +216,9 @@ def test_tracker_never_rewrites_sent_history_across_restarts_ttl_and_tool_change
     assert len(results[0]) < len(noisy_log(1))                           # pruned, still pruned after restarts
     assert results[2] == code_listing(op=">=")                           # near-duplicate kept verbatim
     if with_offload:
-        assert read_pointer(results[3]) == noisy_log(1)                  # exact duplicate -> pointer
+        assert results[3].startswith("[vexel: duplicate of earlier tool_result toolu_01 (Bash); full output: ")
     else:
-        assert results[3] == "[vexel: duplicate of earlier tool_result toolu_01]"
+        assert results[3] == "[vexel: duplicate of earlier tool_result toolu_01 (Bash)]"
     assert not results[5].startswith("[vexel: duplicate")               # an is_error result is never a dedup source
 
 
@@ -536,7 +536,7 @@ def test_pruned_body_with_a_lone_surrogate_is_still_forwarded():
         resp = tc.post("/v1/chat/completions", content=raw, headers={"content-type": "application/json"})
     assert resp.status_code == 200
     sent = json.loads(rec.requests[0].content)
-    assert sent["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result a]"
+    assert sent["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result a (x)]"
     assert sent["messages"][2]["content"] == out
 
 

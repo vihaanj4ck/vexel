@@ -43,7 +43,7 @@ def _conversation(turns: int) -> list[dict]:
             "role": "assistant",
             "content": None,
             "tool_calls": [{"id": f"call_{n}", "type": "function",
-                            "function": {"name": "ls", "arguments": "{}"}}],
+                            "function": {"name": "Bash", "arguments": "{}"}}],
         })
         msgs.append({"role": "tool", "tool_call_id": f"call_{n}", "content": _listing(n)})
     return msgs
@@ -120,7 +120,7 @@ def test_duplicate_tool_result_with_call_id_is_stubbed_not_dropped():
     msgs[-1]["content"] = msgs[3]["content"]  # second tool result duplicates the first
     result = prune_messages(msgs)
     assert len(result["messages"]) == len(msgs)
-    assert result["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result call_0]"
+    assert result["messages"][-1]["content"] == "[vexel: duplicate of earlier tool_result call_0 (Bash)]"
     assert result["decisions"][-1]["reason"] == "duplicate_stubbed"
 
 

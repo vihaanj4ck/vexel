@@ -158,7 +158,10 @@ def test_b_prefix_is_replayed_byte_identical_when_pruner_version_bumps(tmp_path,
     assert result["mode"] == "tail" and result["recorded_pruner_version"] == "0.3.2"
     assert _bytes(result["messages"][: len(before)]) == _bytes(before)  # old pointers kept verbatim
     assert any(find_pointers(_tool_text(m)) for m in result["messages"][2: len(before): 2])
-    assert _tool_text(result["messages"][-1]) == "[vexel: duplicate of earlier tool_result toolu_01]"
+    # Names the earlier call, and the file that holds its full text because v0.3.2 trimmed it.
+    stub = _tool_text(result["messages"][-1])
+    assert stub.startswith("[vexel: duplicate of earlier tool_result toolu_01 (Bash npm run build #1); full output: ")
+    assert Path(stub.rpartition("full output: ")[2].rstrip("]")).read_bytes().decode() == noisy_log(1)
 
     record = json.loads((state / f"{conversation_key(convo.body())}.json").read_text(encoding="utf-8"))
     assert record["created_pruner_version"] == "0.3.2" and record["pruner_version"] == "9.0.0"
@@ -196,7 +199,7 @@ def test_c_mid_session_join_passes_history_through_with_zero_rewrites(tmp_path, 
     nxt = tracker.prune(convo.body())
     assert nxt["mode"] == "tail" and nxt["prefix_replayed"] == len(body["messages"])
     assert _bytes(nxt["messages"][: len(body["messages"])]) == _bytes(body["messages"])
-    assert _tool_text(nxt["messages"][-1]) == "[vexel: duplicate of earlier tool_result toolu_01]"
+    assert _tool_text(nxt["messages"][-1]) == "[vexel: duplicate of earlier tool_result toolu_01 (Bash npm run build #1)]"
 
 
 def test_c_join_through_the_proxy_forwards_the_exact_client_bytes():

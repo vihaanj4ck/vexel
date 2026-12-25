@@ -47,7 +47,7 @@ def _history(turns: int = 8, *, breakpoint_after: int | None = None, reps: int =
     for n in range(turns):
         messages.append({"role": "assistant", "content": [
             {"type": "text", "text": f"Listing batch {n}."},
-            {"type": "tool_use", "id": f"toolu_{n}", "name": "ls", "input": {"batch": n}},
+            {"type": "tool_use", "id": f"toolu_{n}", "name": "Bash", "input": {"batch": n}},
         ]})
         result = {"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": _listing(n, reps)}
         if n == breakpoint_after:
@@ -57,7 +57,7 @@ def _history(turns: int = 8, *, breakpoint_after: int | None = None, reps: int =
         "model": "claude-test",
         "max_tokens": 256,
         "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": EPHEMERAL}],
-        "tools": [{"name": "ls", "description": "list", "input_schema": {"type": "object"},
+        "tools": [{"name": "Bash", "description": "list", "input_schema": {"type": "object"},
                    "cache_control": EPHEMERAL}],
         "messages": messages,
     }
@@ -256,7 +256,7 @@ def test_errors_and_non_text_blocks_survive_unchanged():
 
 def test_duplicate_tool_results_are_stubbed_not_removed():
     body = _history(2)
-    body["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_x", "name": "ls", "input": {}}]})
+    body["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_x", "name": "Bash", "input": {}}]})
     body["messages"].append({"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "toolu_x", "content": _listing(0)}]})
     body["messages"].append({"role": "user", "content": "go on"})

@@ -31,7 +31,7 @@ def _body(stream: bool) -> dict:
     ]
     for n in range(6):
         messages.append({"role": "assistant", "content": None, "tool_calls": [
-            {"id": f"call_{n}", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]})
+            {"id": f"call_{n}", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]})
         # Listings repeat exactly (n % 3): repeats are stubbed, nothing else is rewritten.
         messages.append({"role": "tool", "tool_call_id": f"call_{n}", "content": _listing(n % 3)})
     return {"model": "gpt-test", "stream": stream, "messages": messages}

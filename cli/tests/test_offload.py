@@ -33,7 +33,7 @@ def _messages(turns: int = 7) -> list[dict]:
     ]
     for n in range(turns):
         msgs.append({"role": "assistant", "content": None, "tool_calls": [
-            {"id": f"call_{n}", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]})
+            {"id": f"call_{n}", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]})
         msgs.append({"role": "tool", "tool_call_id": f"call_{n}", "content": _listing(n)})
     return msgs
 
@@ -155,7 +155,7 @@ def test_offload_dir_defaults_off_and_reads_env(tmp_path, monkeypatch, capsys):
 def test_cli_prune_anthropic_body_honours_cache_control(tmp_path, monkeypatch, capsys):
     msgs: list[dict] = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
     for n in range(7):
-        msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"t{n}", "name": "ls", "input": {}}]})
+        msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {}}]})
         result = {"type": "tool_result", "tool_use_id": f"t{n}", "content": _listing(n)}
         if n == 3:
             result["cache_control"] = {"type": "ephemeral"}

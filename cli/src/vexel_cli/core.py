@@ -9,7 +9,16 @@ from __future__ import annotations
 import json
 import re
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
+
+from vexel_cli.tools import (
+    ToolCall,
+    anthropic_tool_calls,
+    chat_tool_calls,
+    describe,
+    is_shell,
+    references_offload,
+)
 
 # Version of the pruning rules. The proxy's PrefixTracker stores it next to every
 # recorded prefix: a prefix sent by an older pruner is still replayed exactly as
@@ -272,6 +281,31 @@ def duplicate_stub(source_id: Any = None, role: str = "tool") -> str:
     return DUPLICATE_STUB
 
 
+class _Source(NamedTuple):
+    """Where a tool result text first appeared: its call's id, the call itself,
+    and the pointer to the full text if that first copy was trimmed."""
+
+    id: Any = None
+    call: ToolCall | None = None
+    pointer: str | None = None
+
+
+def _source_stub(source: _Source, tokens: int, role: str = "tool") -> str:
+    """Stub for a repeat (`tokens` long) of `source`. Names the earlier call in
+    words too, and the file holding the full text if the first copy was
+    trimmed, unless that would make the stub more than half as long as the
+    block it replaces."""
+    plain = duplicate_stub(source.id, role)
+    if role == "assistant" or plain == DUPLICATE_STUB:
+        return plain
+    label = describe(source.call)
+    detail = f" ({label})" if label else ""
+    if source.pointer:
+        detail += f"; full output: {source.pointer.rpartition(' -> ')[2].rstrip(']')}"
+    full = f"{plain[:-1]}{detail}]"
+    return full if _approx_tokens(full) * 2 <= tokens else plain
+
+
 def _content_tokens(content: Any) -> int:
     """Approximate tokens for a string or OpenAI content-part list."""
     if isinstance(content, str):
@@ -324,9 +358,12 @@ class _Triager:
     * an exact repeat (>= `dedup_min_tokens`) is dropped or replaced by a
       shorter stub naming its source; a block that differs by a single
       character (`>` vs `>=`, `failures=3` vs `failures=2`, indentation) is new;
-    * with offloading on, a long unprotected tool result outside the recency
+    * with offloading on, a long unprotected shell result outside the recency
       tail becomes a pointer to its verbatim copy on disk (`offload_candidate`;
-      if the write fails the block is kept as is)."""
+      if the write fails the block is kept as is).
+
+    A result read back from the offload directory (`offload_read`) is never
+    changed at all."""
 
     def __init__(
         self, *, triage_end: int, recency_tail: int, dedup_min_tokens: int, offload_enabled: bool = False
@@ -335,33 +372,44 @@ class _Triager:
         self.recency_tail = recency_tail
         self.dedup_min_tokens = dedup_min_tokens
         self.offload_enabled = offload_enabled
-        self.seen: dict[str, Any] = {}  # exact text -> id of the tool call that first produced it
-        self.duplicate_of: Any = None  # source id of the last duplicate found
+        self.seen: dict[str, _Source] = {}  # exact text -> the tool call that first produced it
+        self.duplicate_of = _Source()  # source of the last duplicate found
 
     def decide(
-        self, idx: int, role: str, kind: str | None, content: str, *, can_drop: bool, source_id: Any = None
+        self,
+        idx: int,
+        role: str,
+        kind: str | None,
+        content: str,
+        *,
+        can_drop: bool,
+        source: _Source = _Source(),
+        offload_read: bool = False,
     ) -> tuple[str, str]:
         tokens = _approx_tokens(content)
         repeat = bool(content.strip()) and content in self.seen
         duplicate = repeat and tokens >= self.dedup_min_tokens
-        self.duplicate_of = self.seen.get(content) if duplicate else None
+        self.duplicate_of = self.seen[content] if duplicate else _Source()
         if content.strip() and not repeat:
-            self.seen[content] = source_id
+            self.seen[content] = source
         is_protected = _is_protected(role, kind, content)
         action, reason = "KEEP", "protected" if is_protected else "conservative_keep"
 
         if idx >= self.triage_end:
             reason = "epoch_pending"
+        elif offload_read:
+            reason = "offload_read"
         elif role in ("assistant", "tool"):
             if duplicate:
                 if can_drop:
                     action, reason = "DROP", "exact_duplicate"
-                elif _approx_tokens(duplicate_stub(self.duplicate_of, role)) < tokens:
+                elif _approx_tokens(_source_stub(self.duplicate_of, tokens, role)) < tokens:
                     action, reason = "COMPRESS", "duplicate_stubbed"
                 # else: the stub would not be shorter than the block itself
             elif (
                 self.offload_enabled
                 and role == "tool"
+                and is_shell(source.call)
                 and not is_protected
                 and idx < self.triage_end - self.recency_tail
                 and len(content.strip()) > 200
@@ -371,24 +419,23 @@ class _Triager:
 
     def render(self, action: str, reason: str, role: str, content: str) -> str:
         if reason == "duplicate_stubbed":
-            return duplicate_stub(self.duplicate_of, role)
+            return _source_stub(self.duplicate_of, _approx_tokens(content), role)
         return content  # offload candidates are swapped for a pointer by _apply_offload
 
 
 def _apply_offload(
     offload: Any, action: str, reason: str, rendered: str, content: str, tokens: int
 ) -> tuple[str, str, str, str | None]:
-    """If a DROP/COMPRESS block is large enough, persist the original and swap
-    in the pointer. A DROP becomes a COMPRESS-to-pointer so the original stays
-    recoverable. An offload candidate whose write fails (or that is too small)
-    is kept unchanged. Returns (action, reason, rendered, pointer_or_None)."""
-    if offload is None or action not in ("DROP", "COMPRESS"):
+    """Persist an offload candidate and swap in its pointer; if it is too small
+    or the write fails it is kept unchanged. Duplicates keep their stub (or stay
+    dropped): the text is already in the conversation, and naming its source
+    says more than a generic pointer. Returns (action, reason, rendered,
+    pointer_or_None)."""
+    if offload is None or reason != "offload_candidate":
         return action, reason, rendered, None
     pointer = offload.offload(content, tokens)
     if pointer is None:
-        if reason == "offload_candidate":
-            return "KEEP", "conservative_keep", content, None
-        return action, reason, rendered, None
+        return "KEEP", "conservative_keep", content, None
     return "COMPRESS", "offloaded", pointer, pointer
 
 
@@ -403,6 +450,16 @@ def _summarize(
         "cache_safe": prefix_ok and (epoch_threshold > 0 or not tail_mutated),
         "offloaded_blocks": sum(1 for d in decisions if d["reason"] == "offloaded"),
     }
+
+
+def _chat_call(msg: dict[str, Any], calls: dict[str, ToolCall]) -> ToolCall | None:
+    """The call behind a chat `tool` message (its own `name` if the call is absent)."""
+    if msg.get("role") != "tool":
+        return None
+    call_id = msg.get("tool_call_id")
+    call = calls.get(call_id) if isinstance(call_id, str) else None
+    name = msg.get("name")
+    return call or (ToolCall(name, None) if isinstance(name, str) else None)
 
 
 def prune_messages(
@@ -426,8 +483,9 @@ def prune_messages(
 
     Without `offload` the only changes are exact-duplicate stubs / drops; no
     block is ever truncated. With `offload` (an `Offloader`), long unprotected
-    tool results outside the recency tail are written to disk verbatim and
-    replaced by a one-line pointer.
+    shell results outside the recency tail are written to disk verbatim and
+    replaced by a one-line pointer. The tool is looked up by `tool_call_id`, or
+    taken from the message's own `name`.
     """
     output: list[dict[str, Any]] = []
     decisions: list[dict[str, Any]] = []
@@ -438,6 +496,8 @@ def prune_messages(
     triage_end = n_prefix + _epoch_triage_count(messages[n_prefix:], epoch_token_threshold)
     triager = _Triager(triage_end=triage_end, recency_tail=recency_tail, dedup_min_tokens=dedup_min_tokens,
                        offload_enabled=offload is not None)
+    calls = chat_tool_calls(messages)
+    offload_dir = getattr(offload, "directory", None)
 
     for idx, msg in enumerate(messages):
         role = msg.get("role", "")
@@ -459,13 +519,17 @@ def prune_messages(
             reason = "tool_call"
         else:
             call_id = msg.get("tool_call_id")
+            call = _chat_call(msg, calls)
             action, reason = triager.decide(
-                idx, role, kind, content, can_drop=role != "assistant" and not call_id, source_id=call_id
+                idx, role, kind, content, can_drop=role != "assistant" and not call_id,
+                source=_Source(call_id, call), offload_read=references_offload(call, offload_dir),
             )
             result_content = triager.render(action, reason, role, content)
             action, reason, result_content, pointer = _apply_offload(
                 offload, action, reason, result_content, content, original_tokens
             )
+            if pointer:
+                triager.seen[content] = _Source(call_id, call, pointer)
 
         result_tokens = _content_tokens(result_content) if action != "DROP" else 0
         after_tokens += result_tokens
@@ -629,6 +693,17 @@ def _tool_use_id(msg: dict[str, Any], block: int) -> Any:
     return None
 
 
+def _tool_source(msg: dict[str, Any], block: int, calls: dict[str, ToolCall]) -> _Source:
+    call_id = _tool_use_id(msg, block)
+    return _Source(call_id, calls.get(call_id) if isinstance(call_id, str) else None)
+
+
+def _sent_pointer(raw: str, sent: str) -> str | None:
+    """The offload pointer Vexel appended to `raw` when it trimmed it to `sent`."""
+    last = sent.rstrip("\n").rpartition("\n")[2]
+    return last if sent != raw and last.startswith("[Vexel offloaded ") else None
+
+
 def _with_text(msg: dict[str, Any], block: int, sub: int | None, new_text: str) -> None:
     """Replace one text unit inside `msg` (already a private shallow copy)."""
     if isinstance(msg["content"], str):
@@ -663,7 +738,7 @@ def prune_anthropic(
       Anthropic's cache-read discount survives (see `cache_breakpoint`).
     * Messages are never removed (Anthropic needs a valid user/assistant
       alternation and tool_use/tool_result pairing): exact duplicates become
-      stubs, and with `offload` long tool results become pointers to their
+      stubs, and with `offload` long shell results become pointers to their
       on-disk original. Nothing is truncated, and `tool_use`, `thinking` and
       non-text blocks pass through unchanged.
 
@@ -687,6 +762,8 @@ def prune_anthropic(
     triage_end = n_frozen + _epoch_count_from_sizes(sizes, epoch_token_threshold)
     triager = _Triager(triage_end=triage_end, recency_tail=recency_tail, dedup_min_tokens=dedup_min_tokens,
                        offload_enabled=offload is not None)
+    calls = anthropic_tool_calls(messages)
+    offload_dir = getattr(offload, "directory", None)
 
     system_tokens = _anthropic_system_tokens(body.get("system"))
     before_tokens = after_tokens = system_tokens
@@ -705,10 +782,15 @@ def prune_anthropic(
             if bp is not None and (i, block) <= bp:
                 action, reason, rendered = "KEEP", "cache_breakpoint_prefix", text
             else:
-                source = _tool_use_id(msg, block) if role == "tool" else None
-                action, reason = triager.decide(i, role, kind, text, can_drop=False, source_id=source)
+                source = _tool_source(msg, block, calls) if role == "tool" else _Source()
+                action, reason = triager.decide(
+                    i, role, kind, text, can_drop=False, source=source,
+                    offload_read=references_offload(source.call, offload_dir),
+                )
                 rendered = triager.render(action, reason, role, text)
                 action, reason, rendered, pointer = _apply_offload(offload, action, reason, rendered, text, tokens)
+                if pointer:
+                    triager.seen[text] = source._replace(pointer=pointer)
                 if rendered != text:
                     if out_msg is msg:
                         out_msg = dict(msg)
@@ -870,9 +952,12 @@ def prune_anthropic_tail(
     request and Anthropic's cache lookup hits. Messages after it are new and
     uncached, and are pruned once, here, whatever `cache_control` they carry:
 
-    * a non-error `tool_result` text that repeats an earlier non-error tool
-      result byte for byte becomes a stub naming the earlier `tool_use_id`
-      (or an offload pointer);
+    * a non-error `tool_result` text (of any tool) that repeats an earlier
+      non-error tool result byte for byte becomes a stub naming the earlier
+      `tool_use_id` and call;
+    * a result read back from the offload directory is never changed;
+    * everything below applies to shell tools only (`tools.is_shell`); `Read`,
+      `Grep`, `WebFetch`, `Glob`, MCP and unknown tools are sent whole;
     * a large non-error `tool_result` text (>= `tail_min_tokens`) is log-pruned
       with `prune_text`: repeated lines and stack frames collapse, with
       markers. Trimming to `tail_max_lines` (keeping error / exit-code / path
@@ -898,7 +983,9 @@ def prune_anthropic_tail(
     system_tokens = _anthropic_system_tokens(body.get("system"))
     before_tokens = after_tokens = system_tokens
     tail_before = tail_after = 0
-    seen: dict[str, Any] = {}  # exact non-error tool result text -> first tool_use_id
+    seen: dict[str, _Source] = {}  # exact non-error tool result text -> the call that first returned it
+    calls = anthropic_tool_calls(messages)
+    offload_dir = getattr(offload, "directory", None)
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []
 
@@ -914,7 +1001,8 @@ def prune_anthropic_tail(
                 before_tokens += tokens
                 after_tokens += result_tokens
                 if role == "tool" and kind != "error" and text.strip():  # exactly as the tail branch
-                    seen.setdefault(text, _tool_use_id(msg, block))
+                    source = _tool_source(msg, block, calls)
+                    seen.setdefault(text, source._replace(pointer=_sent_pointer(text, out_unit[4])))
                 decisions.append({
                     "role": role, "action": "KEEP", "reason": "prefix_replay",
                     "original_tokens": tokens, "resulting_tokens": result_tokens,
@@ -927,14 +1015,16 @@ def prune_anthropic_tail(
         for block, sub, role, kind, text in units:
             tokens = _approx_tokens(text)
             action, reason, rendered, pointer, used_filter = "KEEP", "tail_keep", text, None, None
-            if role == "tool" and kind != "error" and text.strip():
+            source = _tool_source(msg, block, calls) if role == "tool" else _Source()
+            if role == "tool" and references_offload(source.call, offload_dir):
+                reason = "offload_read"
+                if kind != "error" and text.strip():
+                    seen.setdefault(text, source)
+            elif role == "tool" and kind != "error" and text.strip():
                 min_after = tokens * (1 - TAIL_MIN_SAVING)
                 if tokens >= dedup_min_tokens and text in seen:
-                    stub = duplicate_stub(seen[text])
-                    action, reason, rendered, pointer = _apply_offload(
-                        offload, "COMPRESS", "duplicate_stubbed", stub, text, tokens
-                    )
-                elif tokens >= tail_min_tokens:
+                    action, reason, rendered = "COMPRESS", "duplicate_stubbed", _source_stub(seen[text], tokens)
+                elif tokens >= tail_min_tokens and is_shell(source.call):
                     if offload is not None:
                         # Lossy, kept only if the verbatim original is written first.
                         rewrite = _offload_rewrite(text, tokens, offload, error=False, max_lines=tail_max_lines,
@@ -946,8 +1036,8 @@ def prune_anthropic_tail(
                         lossless = prune_text(text, max_lines=_NO_LINE_LIMIT)
                         if lossless["after_tokens"] <= min_after:
                             action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
-                seen.setdefault(text, _tool_use_id(msg, block))
-            elif role == "tool" and kind == "error" and offload is not None and text.strip():
+                seen.setdefault(text, source._replace(pointer=pointer))
+            elif role == "tool" and kind == "error" and offload is not None and text.strip() and is_shell(source.call):
                 # is_error: only with a recoverable original; otherwise sent as received.
                 rewrite = _offload_rewrite(text, tokens, offload, error=True, max_lines=tail_max_lines,
                                            is_error=True)  # the block's own is_error flag
@@ -1027,8 +1117,10 @@ def prune_chat_tail(
     messages are pruned, once:
 
     * an exact repeat of an earlier tool output (>= `dedup_min_tokens`) becomes
-      a stub naming the earlier `tool_call_id` (or an offload pointer);
-    * a large tool output (>= `tail_min_tokens`) is trimmed only after its
+      a stub naming the earlier `tool_call_id` and call;
+    * output read back from the offload directory is never changed, and output
+      of anything but a shell tool (`tools.is_shell`) is never trimmed;
+    * a large shell output (>= `tail_min_tokens`) is trimmed only after its
       original is offloaded (command-aware filter, or a trim to
       `tail_max_lines`; output that contains error lines keeps all of them);
       without offloading only near-lossless collapsing runs, and output with
@@ -1039,7 +1131,9 @@ def prune_chat_tail(
     """
     n_replay = min(len(replay), len(messages))
     before_tokens = after_tokens = tail_before = tail_after = 0
-    seen: dict[str, Any] = {}
+    seen: dict[str, _Source] = {}
+    calls = chat_tool_calls(messages)
+    offload_dir = getattr(offload, "directory", None)
     decisions: list[dict[str, Any]] = []
     output: list[dict[str, Any]] = []
 
@@ -1048,7 +1142,7 @@ def prune_chat_tail(
         fixed = _chat_fixed_tokens(msg)
         before_tokens += fixed
         after_tokens += fixed
-        call_id = msg.get("tool_call_id")
+        source = _Source(msg.get("tool_call_id"), _chat_call(msg, calls))
         if i < n_replay:
             out_msg = apply_patch(msg, replay[i])
             for (block, _, role, _, text), out_unit in zip(units, _anthropic_units(out_msg)):
@@ -1056,7 +1150,7 @@ def prune_chat_tail(
                 before_tokens += tokens
                 after_tokens += result_tokens
                 if role == "tool" and text.strip():
-                    seen.setdefault(text, call_id)
+                    seen.setdefault(text, source._replace(pointer=_sent_pointer(text, out_unit[4])))
                 decisions.append({
                     "role": role, "action": "KEEP", "reason": "prefix_replay",
                     "original_tokens": tokens, "resulting_tokens": result_tokens,
@@ -1069,24 +1163,26 @@ def prune_chat_tail(
         for block, sub, role, _, text in units:
             tokens = _approx_tokens(text)
             action, reason, rendered, pointer, used_filter = "KEEP", "tail_keep", text, None, None
-            if role == "tool" and text.strip():
-                error = _has_error(text)
+            if role == "tool" and references_offload(source.call, offload_dir):
+                reason = "offload_read"
+                if text.strip():
+                    seen.setdefault(text, source)
+            elif role == "tool" and text.strip():
+                error, shell = _has_error(text), is_shell(source.call)
                 if tokens >= dedup_min_tokens and text in seen:
-                    action, reason, rendered, pointer = _apply_offload(
-                        offload, "COMPRESS", "duplicate_stubbed", duplicate_stub(seen[text]), text, tokens
-                    )
-                elif offload is not None and (error or tokens >= tail_min_tokens):
+                    action, reason, rendered = "COMPRESS", "duplicate_stubbed", _source_stub(seen[text], tokens)
+                elif shell and offload is not None and (error or tokens >= tail_min_tokens):
                     # Chat `tool` messages carry no error flag: the error-text check stands in for it.
                     rewrite = _offload_rewrite(text, tokens, offload, error=error, max_lines=tail_max_lines,
                                                is_error=error)
                     if rewrite is not None:
                         rendered, pointer, used_filter = rewrite
                         action, reason = "COMPRESS", "offloaded"
-                if pointer is None and action == "KEEP" and not error and tokens >= tail_min_tokens:
+                if shell and pointer is None and action == "KEEP" and not error and tokens >= tail_min_tokens:
                     lossless = prune_text(text, max_lines=_NO_LINE_LIMIT)
                     if lossless["after_tokens"] <= tokens * (1 - TAIL_MIN_SAVING):
                         action, reason, rendered = "COMPRESS", "tail_log_prune", lossless["pruned"]
-                seen.setdefault(text, call_id)
+                seen.setdefault(text, source._replace(pointer=pointer))
             if rendered != text:
                 if out_msg is msg:
                     out_msg = dict(msg)
