@@ -44,6 +44,7 @@ def project(tmp_path, monkeypatch):
     """Offload files of 0, 10, 20 and 40 days, and files that are not Vexel's."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("VEXEL_OFFLOAD_TTL_DAYS", raising=False)
+    monkeypatch.setenv("VEXEL_STATE_DIR", str(tmp_path / "state"))
     off = tmp_path / ".vexel" / "offload"
     for i, days in enumerate((0, 10, 20, 40)):
         put(off, name(i), days)
@@ -147,8 +148,26 @@ def test_linked_directories_are_not_followed(tmp_path, monkeypatch, capsys, link
     with pytest.raises(SystemExit):
         cli.main(["clean", "--all", "--dir", str(project)])
     assert "is a link" in capsys.readouterr().err and precious.exists()
-    if linked.endswith("offload"):  # the proxy resolves its directory: this one is the user's own
-        assert collect(Offloader(project / linked), 1).files == 0 and precious.exists()
+    assert collect(Offloader(project / ".vexel" / "offload"), 1).files == 0 and precious.exists()
+
+
+@pytest.mark.parametrize("linked", [".vexel", ".vexel/offload"])
+def test_a_link_to_another_offload_directory_is_not_collected(tmp_path, monkeypatch, linked):
+    """The place it leads to has the right name, so only the link itself gives it away."""
+    shared, project = tmp_path / "shared", tmp_path / "p"
+    old = put(shared / ".vexel" / "offload", name(1), 400)
+    (project / linked).parent.mkdir(parents=True)
+    link(shared / linked, project / linked)
+    monkeypatch.chdir(project)
+    for directory in (project / ".vexel" / "offload", Path(".vexel") / "offload"):
+        assert collect(Offloader(directory), 1).files == 0 and old.exists()
+    assert collect(Offloader(old.parent), 1).files == 1  # not through the link
+
+
+def test_a_link_to_an_offload_directory_is_not_collected(tmp_path):
+    old = put(tmp_path / ".vexel" / "offload", name(1), 400)
+    link(old.parent, tmp_path / "mine")
+    assert collect(Offloader(tmp_path / "mine"), 1).files == 0 and old.exists()
 
 
 def test_linked_files_are_not_touched(project):
@@ -227,6 +246,53 @@ def test_files_a_live_conversation_points_to_are_kept(project):
     for record in state.iterdir():
         age(record, 31)  # not used for as long either
     assert collect(Offloader(path.parent), 30, state).files == 1 and not path.exists()
+
+
+def test_clean_keeps_what_a_live_conversation_points_to(project, monkeypatch, capsys):
+    path = conversation(project, project / "state")
+    for argv, said in ((["--dry-run"], "Would remove 2 "), (["--older-than", "0"], "Removed 4 ")):
+        cli.main(["clean", *argv])
+        out = capsys.readouterr().out.strip()
+        assert path.exists() and out.startswith(said) and out.endswith("; 1 kept for a recent conversation")
+    cli.main(["clean"])
+    assert capsys.readouterr().out.strip() == (
+        "No offload files older than 14 days in .vexel/offload; 1 kept for a recent conversation")
+    cli.main(["clean", "--all", "--dry-run"])
+    assert capsys.readouterr().out.startswith("Would remove 1 ")
+    for record in (project / "state").iterdir():
+        age(record, 15)  # a conversation nobody has used lately
+    cli.main(["clean"])
+    assert not path.exists()
+
+
+def test_clean_finds_the_conversations(project, monkeypatch, capsys):
+    path = conversation(project, project / "elsewhere")
+    cli.main(["clean", "--prefix-state-dir", str(project / "elsewhere")])
+    assert path.exists()
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(project))
+    monkeypatch.setenv("VEXEL_STATE_DIR", "~/elsewhere")  # as the proxy understands it
+    cli.main(["clean"])
+    assert path.exists() and collect(Offloader(path.parent), 14, "~/elsewhere").files == 0
+    cli.main(["clean", "--all"])
+    assert not path.exists()
+
+
+def test_clean_removes_nothing_when_conversations_cannot_be_read(project, monkeypatch, capsys):
+    conversation(project, project / "state")
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError("in use")))
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["clean"])
+    assert stop.value.code == 1 and "nothing was removed" in capsys.readouterr().err and left(project) == [0, 1, 2, 3]
+    cli.main(["clean", "--all"])
+    assert left(project) == []
+
+
+@pytest.mark.parametrize("argv", [["clean", "--help"], ["proxy", "--help"], ["claude", "--vexel-help"]])
+def test_help_names_the_ttl(argv, capsys):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(argv)
+    assert not stop.value.code and "VEXEL_OFFLOAD_TTL_DAYS" in capsys.readouterr().out
 
 
 def test_nothing_is_collected_when_references_cannot_be_checked(project, monkeypatch):

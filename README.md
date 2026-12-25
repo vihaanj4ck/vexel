@@ -62,7 +62,8 @@ vexel claude                 # any claude arguments work: vexel claude --continu
 
 - **Usage** and **Cache** are the API's own numbers, summed over the session.
 - **Agents** splits the same numbers between the main thread and the subagents. The line appears only if there were subagents; `GET /vexel/stats` lists each of them.
-- **Compactions** counts how often the conversation was compacted, by trigger (`auto`, `manual`, `reactive`), if it was.
+- **Compactions** counts how often the conversation was compacted, by trigger (`auto`, `manual`, `reactive`), if it was. One counts when the compacted history is first used, so a compaction you cancel is not counted.
+- **Requests** lists failed requests, and separately message threads that had expired: the client then sends the whole conversation again, so nothing failed.
 - **Saved** is what Vexel kept out of the prompts that were actually sent. A block trimmed on one turn is still missing from every later prompt, so it counts once as cache write when it is new and once as cache read for each later request that carries it. After a cache break it counts as cache write again. Nothing is extrapolated to prompts that were never sent. Block sizes come from Vexel's approximate counter, hence `~`.
 - **Offloads** is how many originals were saved to disk, and how often the agent went back to read one, with about how many tokens that returned. Read-backs cost an extra turn, so many of them, or read-back tokens close to what was saved, mean trimming is hurting more than it helps: use `--no-offload`.
 
@@ -110,7 +111,7 @@ The proxy logs a `CACHE BREAK` line when one happens, serves the same numbers as
 
 By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off. Tail pruning is then near-lossless, and error results are never touched. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only).
 
-Offloaded originals do not pile up: when a proxy starts, it deletes those in `.vexel/offload` that have not been used for 30 days and that no recent conversation points to (`VEXEL_OFFLOAD_TTL_DAYS`; `0` turns this off). To clean up yourself, run `vexel clean` in the project directory. It removes the ones older than 14 days; `vexel clean --dry-run` only says what would go.
+Offloaded originals do not pile up: when a proxy starts, it deletes those in `.vexel/offload` that have not been used for 30 days and that no recent conversation points to (`VEXEL_OFFLOAD_TTL_DAYS`; `0` turns this off). To clean up yourself, run `vexel clean` in the project directory. It removes the ones older than 14 days that no recent conversation points to (`--all`: every one); `vexel clean --dry-run` only says what would go.
 
 ### 5. Use it with an OpenAI-compatible SDK or Ollama
 
@@ -179,7 +180,7 @@ The `PrefixTracker` handles this:
 - **Survives restarts.** Records are written atomically to `~/.vexel/sessions` (private files, kept 30 days, at most 4096). A restarted proxy reloads them and replays the same bytes it sent before. Each record stores the pruner version and offload settings it was made with, so upgrading Vexel or changing `--offload-dir` never rewrites history that was already sent.
 - **Never rewrites mid-session.** If the proxy sees a conversation it has no record of that already has history (started before the proxy, resumed after more than 30 days, or `--prefix-state-dir ''` plus a restart), it passes that history through **untouched** and records it raw. It logs `prefix join: N msg of untracked history passed through untouched` and prunes only later turns.
 - **Follows Message Threads.** With Anthropic's [Message Threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) beta a request carries only the new messages and the API holds the rest. Vexel remembers what each thread holds, so shell output is still trimmed, `Read` results are still sent whole, and earlier trims still count as saved. If the thread expires and the client sends the full conversation again, it goes out exactly as the thread had it. A thread that began before the proxy did is passed through untouched.
-- **Leaves Resumable Messages alone.** A request with a `resumption` field ([beta](https://platform.claude.com/docs/en/build-with-claude/resumption)) is forwarded byte for byte. Its usage is counted, and a resumed turn is never reported as a cache break.
+- **Follows Resumable Messages.** A request that only enables them (`resumption: {"type": "enabled"}`, [beta](https://platform.claude.com/docs/en/build-with-claude/resumption)) is trimmed and replayed like any other. One that resumes a paused response (it carries a `token`) must repeat the paused request, so Vexel sends the earlier messages as it sent them then and trims nothing new. A resumed turn is never reported as a cache break.
 - **Tracking off.** `--prefix-cache 0` turns tracking off. Requests that set no `cache_control` at all are pruned statelessly, except on a message thread.
 
 ### `/v1/chat/completions` (OpenAI-compatible)
@@ -376,7 +377,7 @@ Other OpenAI-compatible tools may work by overriding their base URL, but they ar
 | `vexel statusline` | One status line for Claude Code: cache hit rate, breaks, cache tokens read / written, tokens saved (`--snippet` prints the settings.json entry, `--url`) |
 | `vexel proxy` | Local proxy for Anthropic `/v1/messages` and OpenAI-compatible routes, with `GET /health` and `GET /vexel/stats` (`--upstream`, `--target`, `--port`, `--offload-dir`, `--no-offload`, `--prefix-state-dir`, `--prefix-cache`, `--prefix-ttl`, `--epoch-threshold`, `--stateless-chat`) |
 | `vexel stats` | Cumulative savings from `prune` / `wrap`, plus the proxy sessions' token usage (main thread and subagents), cache hit rate, breaks, compactions and read-backs |
-| `vexel clean` | Delete old offloaded originals of a project (`--older-than DAYS`, default 14; `--all`, `--dry-run`, `--dir`) |
+| `vexel clean` | Delete old offloaded originals of a project that no recent conversation points to (`--older-than DAYS`, default 14; `--all`, `--dry-run`, `--dir`, `--prefix-state-dir`) |
 | `vexel prune` | Prune text, a message array or a chat / Anthropic request body offline (`--mode`, `--max-lines`, `--offload-dir`, `--epoch-threshold`, `--recency-tail`) |
 | `vexel wrap -- <cmd>` | Run a command and prune its output, keeping error lines (`--max-lines`, `--offload-dir`) |
 | `vexel install` | Install the Vexel skill for Claude Code and/or Cursor (`--target`, `--global`, `--force`) |
@@ -438,7 +439,7 @@ Set `NEXT_PUBLIC_VEXEL_API_URL` to your FastAPI backend URL (e.g., `http://local
 
 `.github/workflows/ci.yml` runs on every push and pull request to `main`:
 
-- **CLI tests** (`cli/tests`, Linux, Windows and macOS, Python 3.10–3.13): 735 passed, 2 skipped locally for v0.5.0 (Windows, Python 3.11);
+- **CLI tests** (`cli/tests`, Linux, Windows and macOS, Python 3.10–3.13): 770 passed, 2 skipped locally for v0.5.0 (Windows, Python 3.11);
 - **backend tests** (`backend/tests`): 675 passed, 5 skipped;
 - the offline benchmarks, including the agent benchmark's dry-run checks;
 - the Next.js production build.

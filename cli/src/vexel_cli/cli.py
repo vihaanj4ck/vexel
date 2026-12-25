@@ -15,11 +15,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from vexel_cli import __version__
 from vexel_cli.core import is_anthropic_body, prune_anthropic, prune_messages, prune_text
-from vexel_cli.offload import CLEAN_DAYS, PROJECT_OFFLOAD_DIR, Offloader
+from vexel_cli.offload import CLEAN_DAYS, GC_TTL_DAYS, PROJECT_OFFLOAD_DIR, Offloader
 from vexel_cli.prefix_cache import DEFAULT_STATE_DIR
 from vexel_cli.storage import read_json_object, update_json
 from vexel_cli.system import child_command
@@ -447,17 +448,23 @@ def _days(value: str) -> float:
 
 
 def cmd_clean(args: argparse.Namespace) -> None:
-    from vexel_cli.offload import clean, describe, offload_dir_of
+    from vexel_cli.offload import clean, describe, offload_dir_of, referenced
 
     try:
         if not Path(args.dir).expanduser().is_dir():
             raise ValueError(f"{args.dir} is not a directory")
         directory = offload_dir_of(args.dir)
+        keep: set[str] | None = set()
+        if not args.all:  # what a conversation used lately points to, however short --older-than is
+            keep = referenced(args.prefix_state_dir, time.time() - max(args.older_than, CLEAN_DAYS) * 86_400)
+        if keep is None:
+            raise ValueError(f"cannot read the saved conversations in {args.prefix_state_dir} to see which files they "
+                             "need; nothing was removed (--all does not check)")
     except ValueError as exc:
         sys.stderr.write(f"vexel clean: {exc}\n")
         sys.exit(1)
     days = None if args.all else args.older_than
-    print(describe(clean(directory, days, dry_run=args.dry_run), days, directory, dry_run=args.dry_run))
+    print(describe(clean(directory, days, dry_run=args.dry_run, keep=keep), days, directory, dry_run=args.dry_run))
 
 
 # ── vexel claude / vexel statusline ──────────────────────────────────────
@@ -507,7 +514,9 @@ def main(argv: list[str] | None = None) -> None:
         "Where large pruned blocks (>= 200 tokens) are written verbatim before being trimmed, leaving a "
         f"one-line pointer. Default: $VEXEL_OFFLOAD_DIR or {PROJECT_OFFLOAD_DIR} under the working directory "
         "(inside the project, so agents can read pointers without an out-of-workspace prompt). "
-        "'' or --no-offload disables offloading"
+        "'' or --no-offload disables offloading. On start, originals in .vexel/offload not used for "
+        f"$VEXEL_OFFLOAD_TTL_DAYS days (default: {GC_TTL_DAYS:g}; 0: never) and not needed by a recent conversation "
+        "are deleted"
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -597,17 +606,23 @@ def main(argv: list[str] | None = None) -> None:
 
     p_clean = sub.add_parser(
         "clean",
-        help="Delete old offloaded originals of a project (.vexel/offload); a pointer to a deleted file can no "
-             "longer be read back",
+        help="Delete old offloaded originals of a project (.vexel/offload), except those a recent conversation "
+             "points to; a pointer to a deleted file can no longer be read back",
+        epilog="A proxy does this by itself when it starts, for files not used for $VEXEL_OFFLOAD_TTL_DAYS days "
+               f"(default: {GC_TTL_DAYS:g}; 0: never).",
     )
     which = p_clean.add_mutually_exclusive_group()
     which.add_argument("--older-than", type=_days, default=CLEAN_DAYS, metavar="DAYS",
                        help="Only files not used for this many days; 0: every file up to now "
                             f"(default: {CLEAN_DAYS:g})")
-    which.add_argument("--all", action="store_true", help="Every offload file, whatever its age")
+    which.add_argument("--all", action="store_true", help="Every offload file, whatever its age, "
+                       "even if a recent conversation points to it")
     p_clean.add_argument("--dry-run", action="store_true", help="Only say how many files and bytes would go")
     p_clean.add_argument("--dir", default=".", metavar="PATH",
                          help="The project directory (default: the current one)")
+    p_clean.add_argument("--prefix-state-dir", default=os.environ.get("VEXEL_STATE_DIR", str(DEFAULT_STATE_DIR)),
+                         metavar="DIR", help="Where the proxy saves conversations "
+                                             f"(default: $VEXEL_STATE_DIR or {DEFAULT_STATE_DIR})")
 
     args = parser.parse_args(argv)
 

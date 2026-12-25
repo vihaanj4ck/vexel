@@ -32,7 +32,8 @@ unchanged history), and only the newly appended, uncached tail is pruned.
   the conversation's record. When the thread ends, the client sends the whole
   history again, with Claude's replies in the client's own form, so there the
   results are recognized one by one and replayed as they were sent.
-* A request with `resumption` is sent as received, and recorded that way.
+* A request that resumes a paused response (`resumption` with a token) replays
+  what is on record and leaves every other message as received.
 * Memory is bounded: at most `max_conversations` (LRU) with a TTL, and at most
   `max_entries` recorded messages per conversation. Nothing here is imported
   by `backend/`.
@@ -55,6 +56,7 @@ from vexel_cli.core import (
     PRUNER_VERSION,
     Patch,
     TailContext,
+    _is_trimmed_text,
     _prefix_length,
     cache_breakpoint,
     chat_has_history,
@@ -67,7 +69,10 @@ from vexel_cli.core import (
 from vexel_cli.offload import offload_fingerprint
 from vexel_cli.savings import trimmed_blocks
 from vexel_cli.storage import write_atomic
-from vexel_cli.threads import ThreadBook, ThreadState, has_resumption, previous_message_id, thread_type
+from vexel_cli.threads import (
+    ThreadBook, ThreadState, has_resumption, previous_message_id, resumes_a_turn, thread_type,
+)
+from vexel_cli.tools import reads_offload
 
 DEFAULT_MAX_CONVERSATIONS = 128
 DEFAULT_TTL_SECONDS = 3600.0  # in memory; Anthropic's longest cache TTL is 1 hour
@@ -78,6 +83,7 @@ DEFAULT_MAX_STATE_FILES = 4096  # a month of sessions, each subagent being a con
 STATE_FORMAT = 1
 _SWEEP_EVERY = 64  # writes between two cleanups of the state directory
 _TMP_GRACE_SECONDS = 3600.0
+_MAX_UNATTRIBUTED = 4096
 _RESULT = "result:"  # prefix of the record entries that belong to one tool result, not to a chain
 _STUB_SOURCE = re.compile(r"\[vexel: duplicate of earlier tool_result ([^\s\]]+)")
 
@@ -154,6 +160,13 @@ def _tool_results(msg: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
 
 def _result_key(block: dict[str, Any]) -> str:
     return _RESULT + _digest([block.get("tool_use_id"), block.get("content"), bool(block.get("is_error"))])
+
+
+def _result_text(block: dict[str, Any]) -> str:
+    content = block.get("content")
+    if isinstance(content, list):
+        return "".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return content if isinstance(content, str) else ""
 
 
 def sent_on_thread(messages: list[dict[str, Any]], earlier: set[Any], records: list[dict[str, Patch]]) -> list[Patch]:
@@ -247,6 +260,8 @@ class PrefixTracker:
         self._writes = 0
         self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
         self.threads = ThreadBook()
+        # Results that came in on a thread this proxy did not know, so without their call.
+        self._unattributed: OrderedDict[str, None] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self._conversations)
@@ -475,6 +490,36 @@ class PrefixTracker:
         if isinstance(state, ThreadState):
             self.threads.add(state, reply, self._clock())
 
+    def _mark_read_backs(self, result: dict[str, Any], messages: list[dict[str, Any]], first_new: int,
+                         context: TailContext, offload: Any) -> None:
+        """Mark the read-backs among the messages from `first_new` on: they are sent as
+        received, like a replayed prefix, but were not in a request before. A result
+        whose call is unknown is one if its text is that of an offload file; if not, it is
+        looked at again once a request carries the call."""
+        for decision in result["decisions"]:
+            if decision["reason"] != "prefix_replay" or decision["role"] != "tool":
+                continue
+            index = decision["message_index"]
+            if index < first_new and not self._unattributed:
+                continue
+            block = messages[index]["content"][decision["block_index"]]
+            key, call, text = _result_key(block), context.calls.get(block.get("tool_use_id")), _result_text(block)
+            if index < first_new and key not in self._unattributed:
+                continue
+            if call is not None:
+                self._unattributed.pop(key, None)
+                found = reads_offload(call, getattr(offload, "directory", None)) or _is_trimmed_text(
+                    context.trimmed, text, call)
+            else:
+                holds = getattr(offload, "holds", None)
+                found = holds is not None and holds(text)
+                if not found:
+                    self._unattributed[key] = None
+                    while len(self._unattributed) > _MAX_UNATTRIBUTED:
+                        self._unattributed.popitem(last=False)
+            if found:
+                decision["read_back"] = block.get("tool_use_id")
+
     def _prune_continue(self, body: dict[str, Any], session: str | None, offload: Any,
                         dedup_min_tokens: int) -> dict[str, Any]:
         """The new messages of a thread. The API holds what came before them, so they
@@ -486,13 +531,15 @@ class PrefixTracker:
         context = parent.context.copy() if parent is not None else TailContext()
         replay: list[Patch] = []
         conv = self._lookup(key, self._clock())
-        if conv is not None and not has_resumption(body):  # the same request again, after a lost response
+        if conv is not None:  # the same request again, after a lost response
             replay = sent_on_thread(messages, {source.id for source in context.seen.values()}, [conv.patches])
-        if parent is None or has_resumption(body):
-            replay += [()] * (len(messages) - len(replay))
+        recorded = len(replay)
+        if parent is None or resumes_a_turn(body):
+            replay += [()] * (len(messages) - recorded)
         result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens,
                                       context=context)
         self._record_results(key, messages, result["messages"], offload)
+        self._mark_read_backs(result, messages, recorded, context, offload)
 
         held = parent.messages if parent is not None else 0
         for decision in result["decisions"]:
@@ -537,17 +584,18 @@ class PrefixTracker:
           forwarded untouched and recorded as sent, so retroactive pruning can
           never rewrite turns the upstream already has.
 
-        A request with `resumption` is forwarded and recorded as received
-        (`mode="resumption"`). On a message thread only the new messages are in the
+        A request that resumes a paused response replays what is on record and
+        forwards the rest as received (`mode="resumption"`); one that only enables
+        resumption is handled like any cached request. On a message thread only the new messages are in the
         request (`mode="thread"`); the API keeps the history whether or not it is
         cached, so a thread is always tracked. `session`: any name for the client's
         session, to find what was sent on a thread the proxy did not know.
         """
         messages = body["messages"]
-        thread, untouched = thread_type(body), has_resumption(body)
+        thread, resumed = thread_type(body), resumes_a_turn(body)
         if thread == "continue":
             return self._prune_continue(body, session, offload, dedup_min_tokens)
-        if not messages or not (thread or untouched or uses_message_caching(body)):
+        if not messages or not (thread or has_resumption(body) or uses_message_caching(body)):
             result = prune_anthropic(
                 body, epoch_token_threshold=epoch_token_threshold, recency_tail=recency_tail,
                 offload=offload, dedup_min_tokens=dedup_min_tokens,
@@ -559,16 +607,19 @@ class PrefixTracker:
         conv = self._conversations.get(key)
         context = TailContext()
         join = not replay and has_history(messages)
-        if join or untouched:
-            # Mid-session join: every message is replayed as an unchanged patch.
-            replay = [()] * len(messages)
+        recorded = len(replay)
+        if join or resumed:
+            # Mid-session join: every message is replayed as an unchanged patch. A paused
+            # turn: so is every message that is not on record.
+            replay = replay + [()] * (len(messages) - recorded)
         result = prune_anthropic_tail(body, replay, offload=offload, dedup_min_tokens=dedup_min_tokens,
                                       context=context)
+        self._mark_read_backs(result, messages, len(messages) if join else recorded, context, offload)
         if thread:
             result["thread"] = ThreadState(key, len(messages), context, tuple(b[:3] for b in trimmed_blocks(result)),
                                            cache_breakpoint(body))
-        if untouched:
-            result.update(mode="resumption", prefix_replayed=0)
+        if resumed:
+            result.update(mode="resumption", prefix_replayed=recorded)
         elif join:
             result.update(mode="join", prefix_replayed=0, joined_messages=len(messages))
         elif replay:

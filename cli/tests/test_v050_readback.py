@@ -123,6 +123,62 @@ def test_on_every_route(agent, args):
         assert agent.read == (1, SIZE)
 
 
+# Without a session, a new first message is a new conversation.
+@pytest.mark.parametrize("session, first", [(None, "go"), ("s-1", "go"), ("s-1", "[summary]")])
+def test_a_read_back_that_survives_a_compaction_counts_once(tmp_path, session, first):
+    agent = Agent(tmp_path)
+    if session:
+        agent.http.headers["x-claude-code-session-id"] = session
+    agent.tool(LOG, command="make")
+    agent.tool(LOG, command="cat $F")
+    assert agent.read == (1, SIZE)
+    agent.messages = [{"role": "user", "content": first}, {"role": "assistant", "content": "[summary]"},
+                      {"role": "user", "content": "go on"}, *agent.messages[1:]]
+    agent.send()
+    assert agent.read == (1, SIZE)
+    agent.tool(LOG, "Read", file_path=".vexel/offload/0123456789ab.txt")  # another one
+    assert agent.read == (2, 2 * SIZE)
+
+
+READ = {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": ".vexel/offload/0123456789ab.txt"}}
+
+
+def post(agent: Agent, messages: list, **fields) -> None:
+    agent.http.post("/v1/messages", json={"model": "x", "cache_control": {"type": "ephemeral"}, "messages": messages,
+                                          **fields})
+
+
+@pytest.mark.parametrize("token", [{}, {"token": "Er0B"}])
+def test_read_backs_on_resumable_requests_count(tmp_path, token):
+    agent = Agent(tmp_path)
+    agent.tool(LOG, command="make")
+    history = [*agent.messages, {"role": "assistant", "content": [READ]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": LOG}]}]
+    for _ in range(3):
+        post(agent, history, resumption={"type": "enabled", **token})
+        assert agent.read == (1, SIZE)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_read_backs_on_an_unknown_thread_count_once(tmp_path, whole):
+    """The call is in a reply this proxy did not see. The text of a whole file is known all
+    the same; a part of one is recognized when the client sends the conversation again."""
+    agent = Agent(tmp_path)
+    agent.tool(LOG, command="make")
+    output = LOG if whole else LOG[:3_000]
+    new = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": output},
+                                       {"type": "tool_result", "tool_use_id": "o", "content": "other " * 900}]}
+    counted = (1, _approx_tokens(output))
+    for _ in range(2):
+        post(agent, [new], thread={"type": "continue", "previous_message_id": "msg_unknown"})
+        assert agent.bodies[-1]["messages"] == [new]
+        assert agent.read == (counted if whole else (0, 0))
+    other = {"type": "tool_use", "id": "o", "name": "Read", "input": {"file_path": "a.py"}}
+    for _ in range(2):
+        post(agent, [*agent.messages, {"role": "assistant", "content": [READ, other]}, new], thread={"type": "create"})
+        assert agent.read == counted
+
+
 def test_a_restarted_proxy_does_not_count_the_history_again(tmp_path):
     first = Agent(tmp_path, prefix_tracker=PrefixTracker(state_dir=tmp_path / "s"))
     first.tool(LOG, command="make")

@@ -65,6 +65,10 @@ vexel options (must come before any claude argument):
   --claude-bin PATH     Claude Code executable (default: $VEXEL_CLAUDE_BIN or `claude` on PATH)
   --quiet-receipt       do not print the session receipt on exit
   --vexel-help          show this help (`--help` is passed to claude)
+
+environment:
+  VEXEL_OFFLOAD_TTL_DAYS  on start, delete originals in .vexel/offload not used for this many
+                          days and not needed by a recent conversation (default: 30; 0: never)
 """
 
 # flag -> takes a value
@@ -417,6 +421,8 @@ def format_receipt(snap: dict[str, Any], *, log_path: Path | str | None = None, 
     others = len(snap.get("models") or {}) - 1
     model_text = model + (f" (+{others} more)" if others > 0 else "")
     errors = f", {snap['errors']} failed" if snap.get("errors") else ""
+    if snap.get("expired_threads"):
+        errors += f", {_plural(snap['expired_threads'], 'expired thread')}"
     hit = snap.get("cache_hit_rate")
     hit_text = f"{hit * 100:.1f}% hit rate" if hit is not None else "no usage reported"
     lines = [

@@ -18,8 +18,9 @@ never written through.
 
 Files are removed by `vexel clean`, and by a proxy when it starts: those in a
 `.vexel/offload` directory that nothing has used for `VEXEL_OFFLOAD_TTL_DAYS` days
-(30; 0: never) and that no conversation used since then points to. Both only ever delete
-regular files named like an offload file, and follow no links.
+(30; 0: never). Both keep files that a recently used conversation points to (`vexel
+clean --all` does not), only ever delete regular files named like an offload file, and
+follow no links: neither a file nor a `.vexel` or `offload` directory that is one.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Collection, Iterator
 
 OFFLOAD_MIN_TOKENS = 200
 # `vexel proxy`'s default offload directory, relative to the working directory.
@@ -56,6 +57,10 @@ def _stderr(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _file_name(data: bytes) -> str:
+    return f"{hashlib.sha256(data).hexdigest()[:12]}.txt"
+
+
 class Offloader:
     def __init__(
         self,
@@ -63,7 +68,8 @@ class Offloader:
         min_tokens: int = OFFLOAD_MIN_TOKENS,
         warn: Callable[[str], None] | None = None,
     ) -> None:
-        self.directory = Path(directory).expanduser().resolve()
+        self.given = Path(directory).expanduser().absolute()  # links not resolved: see `collect`
+        self.directory = self.given.resolve()
         self.min_tokens = min_tokens
         self.count = 0
         self.tokens = 0
@@ -107,7 +113,7 @@ class Offloader:
         if tokens < self.min_tokens:
             return None
         data = text.encode("utf-8", errors="replace")
-        path = self.directory / f"{hashlib.sha256(data).hexdigest()[:12]}.txt"
+        path = self.directory / _file_name(data)
         try:
             with self.lock:
                 self._prepare()
@@ -124,6 +130,12 @@ class Offloader:
         self.count += 1
         self.tokens += tokens
         return f"[Vexel offloaded {tokens} tokens -> {path}]"
+
+    def holds(self, text: str) -> bool:
+        """True if `text` (or the same with another end of line at its end) was offloaded."""
+        bare = text.rstrip()
+        return bool(bare) and any((self.directory / _file_name(t.encode("utf-8", errors="replace"))).is_file()
+                                  for t in {text, bare, bare + "\n"})
 
     def fingerprint(self) -> str:
         """What determines the pointers this offloader writes."""
@@ -172,6 +184,7 @@ class Cleaned:
     files: int = 0
     bytes: int = 0
     failed: int = 0  # in use, or not ours to delete
+    kept: int = 0  # old enough, but a recent conversation points to it
 
 
 def is_link(path: str | os.PathLike[str]) -> bool:
@@ -184,15 +197,20 @@ def is_link(path: str | os.PathLike[str]) -> bool:
         stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
 
 
+def _linked_part(path: Path) -> Path | None:
+    """The `.vexel` or `offload` directory of `<project>/.vexel/offload`, if it is a link."""
+    return next((part for part in (path.parent, path) if is_link(part)), None)
+
+
 def offload_dir_of(directory: str | os.PathLike[str]) -> Path:
     """The offload directory of a project (or `directory`, if it is one itself).
     Raises ValueError if it is reached through a link: its files are elsewhere."""
     path = Path(directory).expanduser()
     if path.absolute().parts[-2:] != PROJECT_OFFLOAD_DIR.parts:
         path = path / PROJECT_OFFLOAD_DIR
-    for part in (path.parent, path):
-        if is_link(part):
-            raise ValueError(f"{part} is a link; nothing was removed")
+    linked = _linked_part(path)
+    if linked is not None:
+        raise ValueError(f"{linked} is a link; nothing was removed")
     return path
 
 
@@ -208,12 +226,16 @@ def _offload_files(directory: Path, cutoff: float | None) -> Iterator[tuple[Path
                     yield Path(entry.path), info.st_size
 
 
-def clean(directory: Path, older_than_days: float | None = CLEAN_DAYS, *, dry_run: bool = False) -> Cleaned:
+def clean(directory: Path, older_than_days: float | None = CLEAN_DAYS, *, dry_run: bool = False,
+          keep: Collection[str] = ()) -> Cleaned:
     """Remove the offload files in `directory` not used for that many days (None:
-    all of them). Anything else in there is left alone."""
+    all of them), except those named in `keep`. Anything else in there is left alone."""
     done = Cleaned()
     cutoff = None if older_than_days is None else time.time() - older_than_days * _DAY
     for path, size in list(_offload_files(directory, cutoff)):
+        if path.name in keep:
+            done.kept += 1
+            continue
         try:
             if not dry_run:
                 path.unlink()
@@ -227,7 +249,8 @@ def clean(directory: Path, older_than_days: float | None = CLEAN_DAYS, *, dry_ru
     return done
 
 
-def _referenced(state_dir: str | os.PathLike[str] | None, cutoff: float, deadline: float) -> set[str] | None:
+def referenced(state_dir: str | os.PathLike[str] | None, cutoff: float,
+               deadline: float = math.inf) -> set[str] | None:
     """Names of the offload files that conversations used since `cutoff` point to, or
     None if that could not be found out (in time)."""
     names: set[str] = set()
@@ -235,7 +258,7 @@ def _referenced(state_dir: str | os.PathLike[str] | None, cutoff: float, deadlin
         return names
     pattern = re.compile(_NAME.pattern.encode())
     try:
-        with os.scandir(state_dir) as entries:
+        with os.scandir(Path(state_dir).expanduser()) as entries:
             for entry in entries:
                 if time.monotonic() > deadline:
                     return None
@@ -269,11 +292,13 @@ def collect(offload: Offloader, days: float, state_dir: str | os.PathLike[str] |
     those offloaded by this process or named in a conversation used since then. Never raises OSError."""
     done = Cleaned()
     deadline = time.monotonic() + GC_SECONDS
-    if days <= 0 or offload.directory.parts[-2:] != PROJECT_OFFLOAD_DIR.parts:
-        return done  # a directory the user chose: only `vexel clean` or the user empties it
+    if days <= 0 or any(p.parts[-2:] != PROJECT_OFFLOAD_DIR.parts for p in (offload.given, offload.directory)):
+        return done  # a directory the user chose: only the user empties it
+    if _linked_part(offload.given) is not None:
+        return done
     cutoff = time.time() - days * _DAY
     old = [entry for entry, _ in zip(_offload_files(offload.directory, cutoff), range(GC_MAX_FILES))]
-    keep = _referenced(state_dir, cutoff, deadline) if old else None
+    keep = referenced(state_dir, cutoff, deadline) if old else None
     if keep is None:
         return done
     for path, size in old:
@@ -326,6 +351,8 @@ def describe(done: Cleaned, days: float | None, directory: Path, *, dry_run: boo
         directory = directory.absolute().relative_to(Path.cwd())
     age = "" if days is None else f" older than {days:g} day{'' if days == 1 else 's'}"
     failed = f"; {done.failed} could not be removed" if done.failed else ""
+    if done.kept:
+        failed += f"; {done.kept} kept for a recent conversation"
     if not done.files:
         return f"No offload files{age} in {directory.as_posix()}{failed}"
     files = f"{done.files} offload file{'' if done.files == 1 else 's'} ({_size(done.bytes)}){age}"

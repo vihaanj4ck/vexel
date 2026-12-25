@@ -42,7 +42,7 @@ Claude Code is found as `claude` on `PATH` (on Windows, `claude.exe`, or an npm 
 ```
 
 - **Usage**, **Cache**: the API's own numbers. *Wasted* tokens are those a cache break forced to be written to the cache again.
-- **Agents** (only if there were subagents): the same numbers for the main thread and for all subagents together. **Compactions** (only if there were any): how many, and what triggered them.
+- **Agents** (only if there were subagents): the same numbers for the main thread and for all subagents together. **Compactions** (only if there were any): how many, and what triggered them. A compaction counts when the compacted history is first used, not if you cancel it.
 - **Saved**: what Vexel kept out of the prompts that were really sent, an estimate from its approximate counter. A trimmed block counts as cache write on the turn it is new (or rewritten after a break), and as cache read on every later request that carries it. A request that never happened is never counted.
 - **Offloads**: originals saved to disk, and how often the agent read one back (with `Read`, a shell command such as `cat`, or another call that returned exactly the same text), with the approximate number of tokens those reads returned. Each read-back counts once, however many later requests carry it.
 
@@ -126,10 +126,15 @@ Claude Code re-sends the whole conversation each turn with a `cache_control` bre
 
 - A tool result on a `continue` is matched to the call in the reply before it, so shell output is trimmed and `Read` output is not, as in any other request.
 - Trimmed blocks the thread still holds keep counting as saved, by whether the API read or wrote that part.
-- After `404 thread_not_found` the client sends the full conversation in a new `create`. The results in it are sent as the thread had them, also after a proxy restart.
-- A `continue` of a response Vexel has not seen (the proxy was restarted in between) is passed through untouched. Calls made after that are handled as usual.
+- A `404 thread_not_found` is counted as an expired thread (`expired_threads`), not as an error. After it the client sends the full conversation in a new `create`. The results in it are sent as the thread had them, also after a proxy restart.
+- A `continue` of a response Vexel has not seen (the proxy was restarted in between) is passed through untouched. Its read-backs are counted if the result is a whole offloaded original, or else once the client sends the full conversation again. Calls made after that are handled as usual.
 
-A request with a `resumption` field ([Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption)) is forwarded byte for byte, whatever it contains, and remembered as sent that way. Its usage counts; a resumed turn is never a cache break.
+With [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption), what matters is whether a request carries a token:
+
+- `resumption: {"type": "enabled"}` without a `token` only allows the response to pause. The request is tracked, trimmed and replayed like any other, so a tool loop can enable it on every turn, or start to in the middle of a conversation.
+- With a `token` the request goes on with a paused response, and the API answers `resumption_request_changed` if its messages differ from the paused request's. Vexel replays every message it has on record as it was sent, also in a new thread after the old one expired, and leaves the others untouched. JSON keys keep the client's order. The log reads `resumed turn: N msg as sent before, nothing trimmed`.
+
+A resumed turn is never a cache break. With `--prefix-cache 0` nothing is remembered, so any request with a `resumption` field is passed through untouched.
 
 Each request logs one line, with Anthropic's reported cache usage:
 
@@ -184,14 +189,15 @@ When `vexel claude` or `vexel proxy` starts, it deletes old originals in the bac
 ## `vexel clean`
 
 ```bash
-vexel clean                     # delete offloaded originals older than 14 days in ./.vexel/offload
+vexel clean                     # delete offloaded originals older than 14 days in ./.vexel/offload,
+                                # except those a recent conversation points to
 vexel clean --older-than 3      # ... older than 3 days (0: every file up to now)
-vexel clean --all               # ... all of them
+vexel clean --all               # ... all of them, needed or not
 vexel clean --dry-run           # only say how many files and bytes would go
 vexel clean --dir ~/my-project  # another project
 ```
 
-It prints one line: `Removed 18 offload files (4.2 MB) older than 14 days from .vexel/offload`. A file's age is the time since that text was last offloaded. Unlike the automatic clean-up, it does not check whether a conversation still points to a file, and a deleted original can no longer be read back, so do not use `--all` while an agent is working. Both delete only regular files named `<12 hex digits>.txt`, never follow links, and refuse a `.vexel` or `offload` directory that is itself a link.
+It prints one line: `Removed 18 offload files (4.2 MB) older than 14 days from .vexel/offload`. A file's age is the time since that text was last offloaded. Like the automatic clean-up, it keeps files that a saved conversation points to, if that was used in the last 14 days (or `--older-than` days, if more), and says how many. It looks for conversations in `--prefix-state-dir` (default `$VEXEL_STATE_DIR` or `~/.vexel/sessions`): give it the directory your proxy uses. `--all` skips this check, and a deleted original can no longer be read back, so do not use it while an agent is working. Both delete only regular files named `<12 hex digits>.txt`, never follow links, and refuse a `.vexel` or `offload` directory that is itself a link.
 
 ## `vexel prune`
 

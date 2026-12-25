@@ -12,8 +12,11 @@ book is small, in memory only, and keeps a thread's last two responses. A
 `continue` of an id it does not know (the proxy was restarted) is forwarded
 untouched.
 
-A request with a `resumption` field must reach the API exactly as the client
-wrote it, so it is never changed.
+Resumable Messages: a request that only enables them (`resumption: {"type":
+"enabled"}`) is a turn like any other. One that carries a token goes on with a
+paused response, and the API refuses it (`resumption_request_changed`) unless its
+messages are the ones the paused request had. So it is sent the way those were
+sent, and nothing in it is trimmed for the first time.
 """
 
 from __future__ import annotations
@@ -63,6 +66,14 @@ def reply_message(data: Any) -> dict[str, Any] | None:
     if not (isinstance(data, dict) and isinstance(data.get("id"), str) and isinstance(data.get("content"), list)):
         return None
     return {"id": data["id"], "role": "assistant", "content": data["content"]}
+
+
+def thread_expired(data: Any) -> bool:
+    """True for the error that says the API no longer has a thread. Clients answer it
+    by sending the whole conversation."""
+    error = data.get("error") if isinstance(data, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, dict) and details.get("error_code") == "thread_not_found"
 
 
 class StreamedReply:

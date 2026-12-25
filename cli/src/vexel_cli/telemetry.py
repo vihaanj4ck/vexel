@@ -15,7 +15,8 @@ Claude Code names the subagent a request belongs to, so every counter is also ke
 for the main thread and for each subagent. It can also say (`x-claude-code-compaction`
 and `x-claude-code-context-compacted`) that a request writes the summary of a
 compaction, or is the first one after it: the history was replaced on purpose, so
-nothing cached before it is expected to be read again.
+nothing cached before it is expected to be read again. A compaction counts once the new
+history is used; a summary that is thrown away is only a request.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from typing import Any, Callable, Mapping
 
 from vexel_cli.core import cache_breakpoint
 from vexel_cli.forensics import (
-    BreakEvent, CacheForensics, Fingerprint, fingerprint, format_break, with_reply,
+    BreakEvent, CacheForensics, Fingerprint, _digest, fingerprint, format_break, with_reply,
 )
 from vexel_cli.savings import SAVED_KEYS, SavingsLedger
 from vexel_cli.storage import update_json
@@ -95,6 +96,7 @@ class Totals:
     def __init__(self) -> None:
         self.requests = 0
         self.errors = 0
+        self.expired_threads = 0  # a 404 the client answers with the whole conversation: not an error
         self.models: Counter[str] = Counter()
         self.usage = dict.fromkeys(USAGE_KEYS, 0)
         self.breaks = 0
@@ -142,6 +144,7 @@ class Totals:
         return {
             "requests": self.requests,
             "errors": self.errors,
+            "expired_threads": self.expired_threads,
             "models": dict(self.models.most_common()),
             "primary_model": self.models.most_common(1)[0][0] if self.models else None,
             "tokens": dict(u),
@@ -242,11 +245,11 @@ class ProxyStats:
         self.total = Totals()
         self.sessions: OrderedDict[str, Totals] = OrderedDict()
         self.ledger = SavingsLedger()
-        self._read_back: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # calls already counted
+        self._read_back: OrderedDict[tuple[Any, ...], None] = OrderedDict()  # results already counted
         self._threads: OrderedDict[str, tuple[Fingerprint, str | None]] = OrderedDict()  # response id -> held, parent
         self._threaded: OrderedDict[tuple[str | None, str | None], None] = OrderedDict()  # who has used threads
-        # (session, agent) whose compaction was counted -> its next successful request starts afresh
-        self._compacting: OrderedDict[tuple[str | None, str | None], bool] = OrderedDict()
+        # (session, agent) -> the trigger of a compaction its next successful request completes
+        self._compacting: OrderedDict[tuple[str | None, str | None], str] = OrderedDict()
         self._lock = threading.Lock()
 
     # ---- recording -------------------------------------------------------
@@ -327,10 +330,13 @@ class ProxyStats:
                     breakpoint=(result.get("cache_breakpoint") if thread == "continue" else cache_breakpoint(body))
                     if anthropic else None,
                 )
-            reads, readback_tokens = self._new_read_backs(result, result.get("conversation") or conversation)
+            reads, readback_tokens = self._new_read_backs(
+                result, body, session or result.get("conversation") or conversation)
             for bucket in self._buckets(session):
                 bucket.requests += 1
-                if not ok:
+                if result.get("thread_expired"):
+                    bucket.expired_threads += 1
+                elif not ok:
                     bucket.errors += 1
                 if model:
                     bucket.models[model] += 1
@@ -357,24 +363,23 @@ class ProxyStats:
                     ok: bool) -> tuple[str | None, bool]:
         """(the trigger of a compaction to count, whether this request starts afresh after one).
 
-        A compaction is counted once: with its summary, or, if that was written in
-        the background and not announced, with the first request after it. Only the main
-        thread announces that request; a subagent starts afresh with its next one."""
+        A compaction counts with the first successful request that uses the compacted
+        history. The main thread announces that request (a retry of it may not be
+        announced again); a subagent does not, so there it is the next one after the summary."""
         who = (session, agent)
         summary, after = _trigger(headers, "compaction"), _trigger(headers, "context-compacted")
-        count = None
         if summary:
-            if ok and who not in self._compacting:
-                count, self._compacting[who] = summary, agent is not None
-        elif after or self._compacting.get(who):
-            count = after if who not in self._compacting else None
+            if ok and agent is not None:
+                self._compacting[who] = summary
+        elif after or who in self._compacting:
+            trigger = after or self._compacting[who]
             if ok:
                 self._compacting.pop(who, None)
-                return count, True
-            self._compacting[who] = True  # the retry is the first request that counts
+                return trigger, True
+            self._compacting[who] = trigger
         while len(self._compacting) > MAX_AGENTS:
             self._compacting.popitem(last=False)
-        return count, False
+        return None, False
 
     def _remember_thread(self, reply: dict[str, Any], fp: Fingerprint, parent: str | None) -> None:
         self._threads[reply["id"]] = (with_reply(fp, reply), parent)
@@ -384,17 +389,21 @@ class ProxyStats:
         while len(self._threads) > MAX_THREADS:
             self._threads.popitem(last=False)
 
-    def _new_read_backs(self, result: dict[str, Any], conversation: str | None) -> tuple[int, int]:
+    def _new_read_backs(self, result: dict[str, Any], body: dict[str, Any], owner: str | None) -> tuple[int, int]:
         """(calls in this request that returned offloaded output, its tokens), without
-        those counted before (stateless pruning decides about the same call on every
-        turn)."""
+        those counted before: stateless pruning decides about the same call on every
+        turn, and a compaction can keep recent messages at another position. `owner`:
+        the session, or the conversation of a client that names none."""
         new: dict[tuple[Any, ...], int] = {}  # a result can have several text blocks
         for d in result.get("decisions") or []:
             call_id = d.get("read_back")
-            key = (conversation, call_id, d.get("message_index"))  # some servers reuse ids
-            if not isinstance(call_id, str) or key in self._read_back:
+            if not isinstance(call_id, str):
                 continue
-            new[key] = new.get(key, 0) + int(d.get("resulting_tokens", 0))
+            key = (owner, call_id, *_result_identity(
+                body.get("messages") or [], int(d.get("message_index", 0)) - int(result.get("held_messages") or 0),
+                call_id))
+            if key not in self._read_back:
+                new[key] = new.get(key, 0) + int(d.get("resulting_tokens", 0))
         for key in new:
             self._read_back[key] = None
             while len(self._read_back) > MAX_READ_BACK_IDS:
@@ -501,12 +510,29 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
     proxy["recent_sessions"] = recent[-MAX_RECENT_SESSIONS:]
 
 
+def _result_identity(messages: list[Any], index: int, call_id: str) -> tuple[str | None, int]:
+    """What tells the result of `call_id` in message `index` from others with that id (some
+    servers reuse ids), wherever it is in the history: a hash of it, and how many
+    results before it are the same."""
+    def results(message: Any) -> list[dict[str, Any]]:
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = [message, *(content if isinstance(content, list) else ())]
+        return [b for b in blocks if isinstance(b, dict) and call_id in (b.get("tool_use_id"), b.get("tool_call_id"))]
+
+    found = results(messages[index]) if 0 <= index < len(messages) else []
+    if not found:
+        return None, 0
+    digest = _digest(found[0])
+    return digest, sum(_digest(b) == digest for m in messages[:index] for b in results(m))
+
+
 def _pruned(result: dict[str, Any]) -> tuple[int, int, int]:
     """(tokens newly trimmed by this request, blocks offloaded, blocks filtered).
     Stateless pruning keeps no record, so there it is everything not sent."""
     decisions = result.get("decisions") or []
     offloaded = sum(1 for d in decisions if d.get("reason") == "offloaded")
     filtered = sum(1 for d in decisions if d.get("filter"))
-    before, after = ("tail_before_tokens", "tail_after_tokens") if result.get("mode") in ("tail", "new", "thread") else (
+    before, after = ("tail_before_tokens", "tail_after_tokens") if result.get("mode") in (
+        "tail", "new", "thread", "resumption") else (
         "before_tokens", "after_tokens")
     return max(0, int(result.get(before, 0)) - int(result.get(after, 0))), offloaded, filtered

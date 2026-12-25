@@ -141,7 +141,7 @@ def test_the_proxy_reads_the_headers_and_serves_the_breakdown():
     http = TestClient(create_app(None, upstream="https://a.test", log=lambda line: None,
                                  client=httpx.AsyncClient(transport=httpx.MockTransport(upstream))))
     for extra in ({}, {"X-Claude-Code-Agent-Id": "a", "X-Claude-Code-Parent-Agent-Id": "p"},
-                  {"X-Claude-Code-Compaction": "MANUAL"}):
+                  {"X-Claude-Code-Context-Compacted": "MANUAL"}):
         http.post("/v1/messages", json={"model": "x", "messages": history("m", 1)},
                   headers={"X-Claude-Code-Session-Id": "s", "X-Claude-Code-Prompt-Id": "q", **extra})
     data = http.get("/vexel/stats?session=s").json()
@@ -221,8 +221,9 @@ def test_each_compaction_is_counted_once():
     send(stats, [SUMMARY], summary="auto")
     send(stats, [SUMMARY], summary="auto")  # retried
     send(stats, after_compaction(0), after="auto", status=529)
-    assert stats.snapshot()["compactions"]["count"] == 1
+    assert stats.snapshot()["compactions"]["count"] == 0  # nothing has used the new history yet
     send(stats, after_compaction(0), after="auto")
+    assert stats.snapshot()["compactions"]["count"] == 1
     send(stats, after_compaction(1))
     send(stats, after_compaction(3), after="manual", status=500)  # summary written in the background
     send(stats, after_compaction(3))  # retried without the header
@@ -231,6 +232,18 @@ def test_each_compaction_is_counted_once():
     send(stats, after_compaction(3), after="surprise")
     assert stats.snapshot()["compactions"] == {"count": 4, "by_trigger": {"auto": 2, "manual": 1, "other": 1}}
     assert "  Compactions  4 (2 auto, 1 manual, 1 other)" in receipt(stats)
+
+
+def test_an_abandoned_compaction_does_not_hide_the_next():
+    stats = ProxyStats()
+    send(stats, history("main", 1), write=50_000)
+    send(stats, [*history("main", 1), SUMMARY], summary="manual", read=50_000)  # then Esc
+    # The old history goes on, and is still expected in the cache.
+    assert "upstream_eviction" in send(stats, history("main", 2), read=0, write=60_000)[0]
+    assert stats.snapshot()["compactions"]["count"] == 0
+    send(stats, [*history("main", 2), SUMMARY], summary="auto", read=60_000)
+    assert send(stats, after_compaction(0), after="auto", write=9_000) == []
+    assert stats.snapshot()["compactions"] == {"count": 1, "by_trigger": {"auto": 1}}
 
 
 # ---- the stats store ------------------------------------------------------------------------------

@@ -54,7 +54,7 @@ from vexel_cli.prefix_cache import (
     conversation_key,
 )
 from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats, client_session
-from vexel_cli.threads import StreamedReply, has_resumption, reply_message, thread_type
+from vexel_cli.threads import StreamedReply, has_resumption, reply_message, thread_expired, thread_type
 from vexel_cli.usage import fmt_tokens
 
 DEFAULT_EPOCH_THRESHOLD = 500
@@ -291,11 +291,13 @@ def format_log_line(
     elif mode == "thread":
         extras += "thread not seen before: passed through untouched  "
     elif mode == "resumption":
-        extras += "resumption: passed through untouched  "
+        extras += f"resumed turn: {result['prefix_replayed']} msg as sent before, nothing trimmed  "
     elif mode == "new":
         extras += "prefix new  "
     elif mode == "join":
         extras += f"prefix join: {result['joined_messages']} msg of untracked history passed through untouched  "
+    if result.get("thread_expired"):
+        extras += "thread expired  "
     if result.get("offloaded_blocks"):
         extras += f"offloaded={result['offloaded_blocks']}  "
     if usage:
@@ -418,6 +420,9 @@ def create_app(
                     http.build_request("POST", url, content=payload, headers=headers),
                     stream=True,
                 )
+                if resp.status_code == 404 and thread_type(sent) == "continue":
+                    await resp.aread()  # a short error, not a stream: see what it says
+                    stream = False
             else:
                 resp = await http.post(url, content=payload, headers=headers)
         except httpx.HTTPError as exc:
@@ -432,6 +437,9 @@ def create_app(
                     data = resp.json()
                     usage, model = extract_usage(data), extract_model(data)
                     reply = reply_message(data) if threaded else None
+            elif resp.status_code == 404 and threaded:
+                with contextlib.suppress(ValueError):
+                    result["thread_expired"] = thread_expired(resp.json())
             if reply is not None:
                 with contextlib.suppress(Exception):
                     answered(reply)

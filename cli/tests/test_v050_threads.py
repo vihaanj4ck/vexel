@@ -20,6 +20,7 @@ pytest.importorskip("starlette")
 from starlette.testclient import TestClient  # noqa: E402
 
 from vexel_cli.core import _approx_tokens  # noqa: E402
+from vexel_cli.launcher import format_receipt  # noqa: E402
 from vexel_cli.offload import Offloader, find_pointers, read_pointer  # noqa: E402
 from vexel_cli.prefix_cache import PrefixTracker, strip_cache_control  # noqa: E402
 from vexel_cli.proxy import create_app  # noqa: E402
@@ -227,7 +228,9 @@ def test_the_whole_life_of_a_thread(client):
     assert client.vexel["saved_cache_read_tokens"] >= 3 * saved
     assert client.breaks == {}
     snap = client.stats.snapshot()
-    assert snap["requests"] == 7 and snap["errors"] == 1  # the 404
+    assert (snap["requests"], snap["errors"], snap["expired_threads"]) == (7, 0, 1)
+    assert "  Requests   7, 1 expired thread  |  claude-opus-5-6" in format_receipt(snap)
+    assert "thread expired" in client.log[4] and client.log[4].endswith("-> 404")
 
 
 def test_a_replay_reads_everything_the_thread_had_cached(client):
@@ -395,35 +398,114 @@ def test_the_book_is_bounded_and_keeps_the_last_two_of_a_thread():
 # ---- Resumable Messages --------------------------------------------------------------------------
 
 
-def test_requests_with_resumption_are_never_changed(client):
-    history = [text("go"), {"role": "assistant", "content": [call("t1", "Bash", command="make")]},
-               result("t1", noisy("a"))]
-    client.post(history, None, resumption={"type": "enabled"})
-    assert client.api.raw[-1] == client.sent
-    paused = [*history, {"role": "assistant", "content": [{"type": "text", "text": "part one"}]}]
-    client.api.cache.clear()  # the turn took longer than the cache lives
-    client.post(paused, None, resumption={"type": "enabled", "token": "Er0B"})
-    assert client.api.raw[-1] == client.sent
+ON = {"resumption": {"type": "enabled"}}
+RESUME = {"resumption": {"type": "enabled", "token": "Er0B"}}
+PAUSED = {"role": "assistant", "content": [{"type": "text", "text": "part one"}]}
+
+
+def reply(*blocks: dict) -> dict:
+    return {"role": "assistant", "content": list(blocks)}
+
+
+def step(n: int) -> list[dict]:
+    return [reply(call(f"t{n}", "Bash", command=f"make {n}")), result(f"t{n}", noisy(str(n)))]
+
+
+def parsed(raw: bytes) -> str:
+    """The request with its keys in the order they were sent, without what a resuming request may change."""
+    body = json.loads(raw)
+    return json.dumps({k: v for k, v in body.items() if k not in ("messages", "resumption", "thread")})
+
+
+def test_a_tool_loop_that_always_enables_resumption_is_trimmed_like_any_other(tmp_path):
+    seen = []
+    for n, extra in enumerate(({}, ON)):
+        client = Client(tmp_path / str(n), state=False)
+        history = [text("go")]
+        for turn in range(5):
+            client.post(history, None, **extra)
+            history += step(turn)
+        client.post(history, None, **extra)
+        sent = [p["messages"] for p in client.api.prompts]
+        assert all(b[:len(a)] == a for a, b in zip(sent, sent[1:]))  # history is only ever added to
+        assert all(map(find_pointers, outputs(client.api.prompts[-1]))) and client.breaks == {}
+        seen.append(client.vexel["tokens_pruned"])
+    assert seen[0] == seen[1] > 5_000
+
+
+def test_enabling_resumption_later_does_not_change_the_history(client):
+    history = [text("go")]
+    client.post(history, None)
+    history += step(1)
+    client.post(history, None)
+    before = client.api.prompts[-1]["messages"]
+    assert find_pointers(outputs(client.api.prompts[-1])[0])
+    for extra in (ON, {}, ON):
+        history += [reply({"type": "text", "text": "ok"}), text("go on")]
+        client.post(history, None, **extra)
+        assert client.api.prompts[-1]["messages"][:3] == before
     assert client.breaks == {}
-    # Later turns do not trim what was sent whole.
-    client.post([*paused, text("next")], None)
-    assert outputs(client.api.prompts[-1]) == [noisy("a")] and client.breaks == {}
-    tokens = client.stats.snapshot()["tokens"]
-    assert client.stats.snapshot()["requests"] == 3 and tokens["output"] == 27 and tokens["input"] == 6
+
+
+def test_a_resumed_turn_repeats_the_paused_request(client):
+    history = [text("go")]
+    client.post(history, None, **ON)
+    history += step(1)
+    client.post(history, None, **ON)
+    paused, raw = client.api.prompts[-1]["messages"], client.api.raw[-1]
+    pruned = client.vexel["tokens_pruned"]
+    client.start()  # also after a restart
+    client.api.cache.clear()  # the turn took longer than the cache lives
+    client.post([*history, PAUSED], None, **RESUME)
+    assert client.api.prompts[-1]["messages"] == [*paused, PAUSED] and find_pointers(outputs(client.api.prompts[-1])[0])
+    assert parsed(client.api.raw[-1]) == parsed(raw)  # key order included
+    assert client.vexel["tokens_pruned"] == 0 < pruned and client.breaks == {}
+    assert "resumed turn: 3 msg as sent before" in client.log[-1]
+    client.post([*history, PAUSED, text("next")], None, **ON)
+    assert client.api.prompts[-1]["messages"][:4] == [*paused, PAUSED]
+
+
+def test_a_resumed_turn_trims_nothing_that_is_not_on_record(client):
+    history = [text("go"), *step(1)]
+    client.post(history[:1], None, **ON)
+    client.post([*history, PAUSED], None, **RESUME)  # the paused request did not go through this proxy
+    assert client.api.raw[-1] == client.sent
+    client.post([*history, PAUSED, text("next")], None, **ON)
+    assert outputs(client.api.prompts[-1]) == [noisy("1")]
 
 
 def test_resumption_on_a_thread(client):
-    on = {"resumption": {"type": "enabled"}}
-    client.turn(text("go"), reply=[call("t1", "Bash", command="make")], **on)
-    client.turn(result("t1", noisy("a")), **on)
-    assert client.api.raw[-1] == client.sent
-    client.api.cache.clear()
-    client.turn(resumption={"type": "enabled", "token": "Er0B"})
-    assert client.api.raw[-1] == client.sent and client.breaks == {}
+    client.turn(text("go"), reply=[call("t1", "Bash", command="make")], **ON)
+    client.turn(result("t1", noisy("a")), **ON)
     held = outputs(client.api.prompts[-1])
+    assert find_pointers(held[0]) and read_pointer(find_pointers(held[0])[0]) == noisy("a")
+    client.api.cache.clear()
+    client.turn(**RESUME)
+    assert client.api.raw[-1] == client.sent and client.breaks == {}  # no messages: nothing to change
     client.api.expire()
-    client.turn(text("x"))
-    assert outputs(client.api.prompts[-1]) == held == [noisy("a")] and client.breaks == {}
+    client.turn(text("x"), **ON)
+    assert outputs(client.api.prompts[-1]) == held and client.breaks == {}
+
+
+@pytest.mark.parametrize("earlier", [{}, ON])
+def test_a_paused_turn_is_resumed_in_a_new_thread(client, earlier):
+    client.turn(text("go"), reply=[call("t1", "Bash", command="make")], **earlier)
+    client.turn(result("t1", noisy("a")), **earlier)
+    client.turn(text("a long guide"), reply=PAUSED["content"], **ON)
+    paused = client.api.prompts[-1]["messages"]
+    assert find_pointers(outputs(client.api.prompts[-1])[0])
+    client.api.expire()
+    client.turn(**RESUME)  # 404, then the conversation with the same token
+    assert json.loads(client.api.raw[-1])["thread"] == {"type": "create"}
+    sent = client.api.prompts[-1]["messages"]
+    assert outputs({"messages": sent}) == outputs({"messages": paused}) and len(sent) == len(paused) + 1
+    assert client.breaks == {}
+
+
+def test_without_prefix_tracking_resumption_is_passed_through(tmp_path):
+    client = Client(tmp_path, prefix_tracker=False)
+    client.post([text("go"), *step(1)], None, **ON)
+    assert client.api.raw[-1] == client.sent
 
 
 # ---- other routes, errors --------------------------------------------------------------------------
@@ -449,3 +531,15 @@ def test_errors_reach_the_client_as_the_api_sent_them(client):
     assert answer.status_code == 404 and answer.headers["x-should-retry"] == "false"
     assert answer.headers["request-id"] == "req_1"
     assert answer.content == Api._error(404, "thread_not_found").content
+
+
+@pytest.mark.parametrize("status, code, thread, failed", [
+    (404, "thread_not_found", "continue", 0), (404, "not_found_error", "continue", 1),
+    (404, "thread_not_found", None, 1), (400, "thread_already_continued", "continue", 1),
+])
+def test_only_an_expired_thread_is_not_a_failure(client, monkeypatch, status, code, thread, failed):
+    monkeypatch.setattr(Api, "__call__", lambda self, request: self._error(status, code))
+    answer = client.post([text("x")], thread and {"type": thread, "previous_message_id": "msg_1"})
+    snap = client.stats.snapshot()
+    assert (snap["errors"], snap["expired_threads"]) == (failed, 1 - failed)
+    assert answer.status_code == status and answer.content == Api._error(status, code).content
