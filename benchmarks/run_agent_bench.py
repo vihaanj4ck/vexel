@@ -20,8 +20,8 @@ Arms
                       cache_control breakpoint on the newest message, the proxy's
                       PrefixTracker replays every prefix it already sent and
                       prunes only the new tail
-  stateless-messages  (dry-run only) the same traffic with prefix tracking off,
-                      i.e. v0.2 behaviour: the breakpoint freezes everything
+  stateless-messages  (dry-run only) the same traffic with prefix tracking off
+                      (`--prefix-cache 0`): forwarded unchanged
 Vexel arms offload originals to a temporary directory unless --no-offload.
 
 live     Real multi-turn completions against any OpenAI-compatible endpoint.
@@ -258,13 +258,11 @@ class Arm:
         decoded[-1]["content"][-1]["cache_control"] = dict(EPHEMERAL)
         body = {"system": [{"type": "text", "text": system, "cache_control": dict(EPHEMERAL)}],
                 "messages": decoded}
-        options = {"epoch_token_threshold": DEFAULT_EPOCH_THRESHOLD, "recency_tail": RECENCY_TAIL,
-                   "offload": self.offload}
         t0 = time.perf_counter()
         if self.tracker is not None:
-            result = self.tracker.prune(body, **options)
+            result = self.tracker.prune(body, offload=self.offload)
         else:
-            result = core.prune_anthropic(body, **options)
+            result = core.passthrough_anthropic(body)
         elapsed = (time.perf_counter() - t0) * 1000
         return to_chat(system, result["messages"]), elapsed, result["offloaded_blocks"]
 

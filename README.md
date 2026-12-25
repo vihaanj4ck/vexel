@@ -67,7 +67,12 @@ vexel claude                 # any claude arguments work: vexel claude --continu
 - **Saved** is what Vexel kept out of the prompts that were actually sent. A block trimmed on one turn is still missing from every later prompt, so it counts once as cache write when it is new and once as cache read for each later request that carries it. After a cache break it counts as cache write again. Nothing is extrapolated to prompts that were never sent. Block sizes come from Vexel's approximate counter, hence `~`.
 - **Offloads** is how many originals were saved to disk, and how often the agent went back to read one, with about how many tokens that returned. Read-backs cost an extra turn, so many of them, or read-back tokens close to what was saved, mean trimming is hurting more than it helps: use `--no-offload`.
 
-**Always resume a Vexel session through Vexel:** `vexel claude --resume` (or `--continue`). Vexel then replays the history byte for byte as it was sent before. Plain `claude --resume` sends the untrimmed originals instead, which no longer match what is cached, so everything from the first trimmed block on is written to the cache again. Prefix records are kept for 30 days.
+**Always resume a Vexel session through Vexel:** `vexel claude --resume` (or `--continue`). Vexel then replays the history byte for byte as it was sent before. Plain `claude --resume` sends the untrimmed originals instead. If Vexel had trimmed anything in that session, this has two consequences:
+
+- Everything from the first trimmed block on no longer matches the cache and is written to it again.
+- **On Claude Opus 5.6 and Sonnet 5.6 the API can refuse the request with HTTP 400.** These models sign each `thinking` block over the system prompt, the tools and all messages before it, so the history must be exactly what was sent before. Start a new session if that happens.
+
+The same applies if Vexel's own record of the session is lost: `~/.vexel/sessions` was deleted, could not be written, or is older than 30 days, or `--prefix-state-dir ''` was used and the proxy restarted. Vexel then cannot know what it trimmed. It logs a warning and forwards the history as it receives it. With `--prefix-cache 0` nothing is ever trimmed, so a session can move freely between `claude` and `vexel claude`.
 
 Vexel options go before Claude Code's: `--no-offload`, `--port N` (default: a free port), `--upstream URL`, `--offload-dir DIR`, `--prefix-state-dir DIR`, `--log-file PATH`, `--claude-bin PATH` and `--quiet-receipt`. Use `--` to pass an argument with the same name to Claude Code. `vexel claude --vexel-help` lists them. Claude Code is found on `PATH` (`claude`, `claude.cmd` or `claude.exe`) or through `$VEXEL_CLAUDE_BIN`. If an `ANTHROPIC_BASE_URL` gateway is already set, Vexel forwards to it.
 
@@ -109,7 +114,7 @@ Set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` for Claude Code as well: only then does
 
 The proxy logs a `CACHE BREAK` line when one happens, serves the same numbers as `vexel claude` at `http://127.0.0.1:4000/vexel/stats`, and adds its session to `vexel stats` when it stops.
 
-By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off. Tail pruning is then near-lossless, and error results are never touched. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only).
+By default, large trimmed tool results are saved to `<cwd>/.vexel/offload` (a directory Vexel creates gets its own `.gitignore`), inside the workspace so the agent can read a pointer back without an out-of-workspace permission prompt. Use `--no-offload` (or `--offload-dir ""`) to turn offloading off. Tail pruning is then near-lossless, and error results are never touched. Prefix records go to `~/.vexel/sessions` (`--prefix-state-dir`; `''` keeps them in memory only, so a session with trimmed output may not survive a proxy restart: see [above](#2-run-claude-code-through-vexel-one-command)).
 
 Offloaded originals do not pile up: when a proxy starts, it deletes those in `.vexel/offload` that have not been used for 30 days and that no recent conversation points to (`VEXEL_OFFLOAD_TTL_DAYS`; `0` turns this off). To clean up yourself, run `vexel clean` in the project directory. It removes the ones older than 14 days that no recent conversation points to (`--all`: every one); `vexel clean --dry-run` only says what would go.
 
@@ -172,16 +177,18 @@ v0.4.0 and v0.4.1 printed API-equivalent dollars from a built-in price list. v0.
 
 ### Prefix-pure tail pruning on `/v1/messages` (Claude Code)
 
-Claude Code re-sends the whole conversation every turn with a `cache_control` breakpoint on the newest message. Anthropic bills the part that matches an earlier request as a cache read (0.05× the input price on Sonnet 5.5 and Opus 5.5) and the rest as a cache write (1.25× for the 5-minute TTL, 2× for 1 hour). Rewriting old messages would turn cheap reads into writes, and on current models it would also detach `thinking` blocks from the history they were produced in.
+Claude Code re-sends the whole conversation every turn with a `cache_control` breakpoint on the newest message. Anthropic bills the part that matches an earlier request as a cache read (0.05× the input price on Sonnet 5.5 and Opus 5.5) and the rest as a cache write (1.25× for the 5-minute TTL, 2× for 1 hour). Rewriting old messages would turn cheap reads into writes. On Claude Opus 5.6 and Sonnet 5.6 it would also make the API refuse the request (HTTP 400), because each `thinking` block is signed over everything before it. So Vexel never changes a message the API has answered, whether or not the client uses prompt caching.
 
 The `PrefixTracker` handles this:
 
 - **Replays what it sent.** For each conversation (keyed by its first message) it records exactly what it sent. On the next turn it replays that prefix byte-identical and prunes only the newly appended messages, once. The pruned tail is what Anthropic then caches, so later reads are smaller too.
 - **Survives restarts.** Records are written atomically to `~/.vexel/sessions` (private files, kept 30 days, at most 4096). A restarted proxy reloads them and replays the same bytes it sent before. Each record stores the pruner version and offload settings it was made with, so upgrading Vexel or changing `--offload-dir` never rewrites history that was already sent.
-- **Never rewrites mid-session.** If the proxy sees a conversation it has no record of that already has history (started before the proxy, resumed after more than 30 days, or `--prefix-state-dir ''` plus a restart), it passes that history through **untouched** and records it raw. It logs `prefix join: N msg of untracked history passed through untouched` and prunes only later turns.
+- **Never rewrites mid-session.** If the proxy sees a conversation it has no record of that already has history (started before the proxy, resumed after more than 30 days, or `--prefix-state-dir ''` plus a restart), it passes that history through **untouched** and records it raw. It logs a warning and `prefix join: N msg of untracked history passed through untouched`, and prunes only later turns.
+- **Leaves turns it did not send alone.** Every message up to the last reply has been sent by someone. If some of them are not on record (a few turns with plain `claude --continue`), they go out as received, and only what follows the last reply is pruned.
+- **Counts what it sends.** `/v1/messages/count_tokens` gets the history as `/v1/messages` sent it. New messages in it are not trimmed, and nothing is recorded.
 - **Follows Message Threads.** With Anthropic's [Message Threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) beta a request carries only the new messages and the API holds the rest. Vexel remembers what each thread holds, so shell output is still trimmed, `Read` results are still sent whole, and earlier trims still count as saved. If the thread expires and the client sends the full conversation again, it goes out exactly as the thread had it. A thread that began before the proxy did is passed through untouched.
 - **Follows Resumable Messages.** A request that only enables them (`resumption: {"type": "enabled"}`, [beta](https://platform.claude.com/docs/en/build-with-claude/resumption)) is trimmed and replayed like any other. One that resumes a paused response (it carries a `token`) must repeat the paused request, so Vexel sends the earlier messages as it sent them then and trims nothing new. A resumed turn is never reported as a cache break.
-- **Tracking off.** `--prefix-cache 0` turns tracking off. Requests that set no `cache_control` at all are pruned statelessly, except on a message thread.
+- **Tracking off.** `--prefix-cache 0` turns tracking off: `/v1/messages` requests are then forwarded unchanged. Requests that set no `cache_control` are tracked like any other. (Until v0.5.1 both were pruned statelessly, which could rewrite history that had already been sent.)
 
 ### `/v1/chat/completions` (OpenAI-compatible)
 
@@ -255,7 +262,7 @@ Claude Code (Sonnet) ran unattended through `vexel proxy` (v0.3.1, `--prefix-ttl
 - **Baseline:** the unpruned history.
 - **vexel-chat:** the `/v1/chat/completions` route (tail-only prefix tracking since v0.4.0).
 - **vexel-messages:** the Claude Code `/v1/messages` route, with tail-only prefix tracking.
-- **stateless-messages:** the same traffic with tracking off.
+- **stateless-messages:** the same traffic with tracking off (`--prefix-cache 0`), which forwards it unchanged.
 
 Offloading is on, failing commands are sent with `is_error: true` (as Claude Code does), and every arm uses the same approximate token counter. "Cache-weighted cost" bills the part of each request identical to the previous one at 0.05× and the rest as a cache write at 1.25× (5-minute TTL) or 2× (1-hour TTL), in base-input-token equivalents. The dry-run fails if any arm rewrites an already-sent prefix, loses one of the 10 facts, or leaves an offload pointer that does not read back the original.
 

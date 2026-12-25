@@ -203,11 +203,10 @@ def test_d_a_block_that_left_the_history_stops_earning(session, how):
 
 
 def test_e_uncached_turns_count_as_plain_input(tmp_path):
-    session = Session(tmp_path, epoch_threshold=0)
+    session = Session(tmp_path)
     session.upstream.caching = False
+    session.send(cached=False)
     session.tool(noisy(1))
-    for n in range(2, 7):
-        session.tool(f"short {n}")
     credited = session.send(cached=False)
     assert credited == {"uncached_in": session.trimmed(0, noisy(1))}
     assert session.send(cached=False) == credited  # the same prompt sent again saves again
@@ -322,7 +321,7 @@ def test_what_counts_as_a_read_back(name, args, expected):
     assert reads_offload(ToolCall(name, args)) is expected
 
 
-def test_f_stateless_pruning_does_not_recount_the_same_call(tmp_path):
+def test_f_without_tracking_the_same_call_is_not_recounted(tmp_path):
     session = Session(tmp_path, prefix_tracker=False)
     session.tool("text", name="Read", file_path=".vexel/offload/0123456789ab.txt")
     for cached in (False, True, False):  # frozen by a breakpoint or not

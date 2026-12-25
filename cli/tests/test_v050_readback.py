@@ -118,7 +118,7 @@ def test_on_every_route(agent, args):
     for _ in range(4):
         agent.tool("ok", command="true")
     if not agent.chat and args["command"] == "cat $F" and agent.stats.snapshot()["vexel"]["offload_files"] == 0:
-        assert agent.read == (0, 0)  # a breakpoint freezes everything: nothing trimmed, nothing to read back
+        assert agent.read == (0, 0)  # without tracking nothing is trimmed, so there is nothing to read back
     else:
         assert agent.read == (1, SIZE)
 

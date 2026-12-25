@@ -47,11 +47,6 @@ def previous_message_id(body: dict[str, Any]) -> str | None:
     return previous if isinstance(previous, str) and previous else None
 
 
-def has_resumption(body: dict[str, Any]) -> bool:
-    """True for every request that enables Resumable Messages, with a token or not."""
-    return body.get("resumption") is not None
-
-
 def resumes_a_turn(body: dict[str, Any]) -> bool:
     """True if the request goes on with a paused response (it carries its token)."""
     resumption = body.get("resumption")

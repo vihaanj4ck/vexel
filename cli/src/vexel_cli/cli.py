@@ -564,19 +564,21 @@ def main(argv: list[str] | None = None) -> None:
     p_proxy.add_argument("--port", type=int, default=4000, help="Local port (default: 4000)")
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_proxy.add_argument("--epoch-threshold", type=int, default=500,
-                         help="Tail tokens per compaction epoch (default: 500)")
+                         help="Tail tokens per compaction epoch, with --stateless-chat (default: 500)")
     p_proxy.add_argument("--prefix-cache", type=int, default=128, metavar="N",
                          help="Anthropic tail-only prefix tracking: remember what was sent for up to N conversations "
-                              "(in memory, LRU) so cached prefixes are replayed exactly and only new messages are "
-                              "pruned. 0 disables it (default: 128)")
+                              "(in memory, LRU) so what was sent is replayed exactly and only new messages are "
+                              "pruned. 0 disables it: /v1/messages is then forwarded unchanged (default: 128)")
     p_proxy.add_argument("--prefix-ttl", type=float, default=3600.0, metavar="SECONDS",
                          help="Drop a tracked conversation from memory after this many idle seconds; a saved "
                               "record is reloaded from --prefix-state-dir when it comes back (default: 3600)")
     p_proxy.add_argument("--prefix-state-dir", default=os.environ.get("VEXEL_STATE_DIR", str(DEFAULT_STATE_DIR)),
                          metavar="DIR",
                          help="Save tracked prefixes here (atomic writes, kept 30 days, at most 4096 files) so a "
-                              "restarted proxy replays exactly what it sent before. '' keeps them in memory only; "
-                              "then history from before a restart is passed through unpruned "
+                              "restarted proxy replays exactly what it sent before. '' keeps them in memory only. "
+                              "If a record is lost, or a trimmed session goes on without Vexel, its history no longer "
+                              "is what was sent: the prompt cache misses, and Claude Opus 5.6 / Sonnet 5.6 can refuse "
+                              "the session with HTTP 400 (preserved thinking) "
                               f"(default: $VEXEL_STATE_DIR or {DEFAULT_STATE_DIR})")
     p_proxy.add_argument("--stateless-chat", action="store_true",
                          help="/v1/chat/completions: v0.3's stateless pruning (may rewrite already-sent history once "

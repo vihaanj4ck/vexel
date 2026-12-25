@@ -752,12 +752,19 @@ def _sent_pointer(raw: str, sent: str) -> str | None:
 
 
 def _with_text(msg: dict[str, Any], block: int, sub: int | None, new_text: str) -> None:
-    """Replace one text unit inside `msg` (already a private shallow copy)."""
+    """Replace one text unit inside `msg` (already a private shallow copy). A recorded
+    rewrite may come from the other form of the content (a string, or the one text block
+    it stands for), so the position is read against the form `msg` has now."""
     if isinstance(msg["content"], str):
         msg["content"] = new_text
         return
     blocks = list(msg["content"])
     target = dict(blocks[block])
+    if target.get("type") == "tool_result":
+        if isinstance(target.get("content"), str):
+            sub = None
+        elif sub is None:
+            sub = 0
     if sub is not None:
         inner = list(target["content"])
         inner[sub] = {**inner[sub], "text": new_text}
@@ -1002,6 +1009,20 @@ class TailContext:
 
     def copy(self) -> TailContext:
         return TailContext(dict(self.seen), dict(self.trimmed), dict(self.calls))
+
+
+def passthrough_anthropic(body: dict[str, Any], *, offload_dir: Any = None) -> dict[str, Any]:
+    """`body` unchanged, with the same telemetry shape as `prune_anthropic_tail`: what the
+    proxy does with /v1/messages when nothing is remembered that would make a change safe."""
+    context = TailContext()
+    result = prune_anthropic_tail(body, [()] * len(body["messages"]), context=context)
+    for decision in result["decisions"]:
+        if decision["role"] == "tool":
+            call_id = _tool_use_id(body["messages"][decision["message_index"]], decision["block_index"])
+            if isinstance(call_id, str) and reads_offload(context.calls.get(call_id), offload_dir):
+                decision["read_back"] = call_id
+    result.update(body=body, messages=body["messages"], mode="passthrough", prefix_replayed=0)
+    return result
 
 
 def prune_anthropic_tail(

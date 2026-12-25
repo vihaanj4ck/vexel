@@ -174,27 +174,20 @@ def test_chat_completions_without_target_is_a_clear_404(proxy):
 # ---- cache_control awareness --------------------------------------------
 
 
-def test_cached_prefix_is_forwarded_byte_for_byte_and_only_the_tail_is_pruned(tmp_path):
-    # Stateless prune_anthropic (prefix tracking off): freeze up to the breakpoint.
-    upstream, lines = Upstream(), []
+def test_cached_prefix_is_byte_for_byte_and_only_the_tail_is_pruned(tmp_path):
+    # `prune_anthropic` (what `vexel prune` runs on a request body): freeze up to the breakpoint.
     body = _history(12, breakpoint_after=4, reps=80)  # tail longer than the recency window
     original = copy.deepcopy(body)
     bp_msg = 2 * 4 + 2  # the user turn that carries cache_control
+    sent = prune_anthropic(body, epoch_token_threshold=100, recency_tail=4, offload=Offloader(tmp_path / "off"))["body"]
 
-    with _client(upstream, lines, prefix_tracker=False, offload=Offloader(tmp_path / "off")) as tc:
-        assert tc.post("/v1/messages", json=body, headers=HEADERS).status_code == 200
-    sent = upstream.sent
-
-    assert len(sent["messages"]) == len(original["messages"])  # nothing removed
-    # Everything at or before the breakpoint is identical (json-equal and re-serialised equal).
+    assert body == original and len(sent["messages"]) == len(original["messages"])  # nothing removed
+    # Everything at or before the breakpoint is identical, key order included.
     frozen = sent["messages"][: bp_msg + 1]
-    assert frozen == original["messages"][: bp_msg + 1]
-    assert json.dumps(frozen, sort_keys=True) == json.dumps(original["messages"][: bp_msg + 1], sort_keys=True)
+    assert json.dumps(frozen) == json.dumps(original["messages"][: bp_msg + 1])
     assert frozen[-1]["content"][0]["cache_control"] == EPHEMERAL
     # After it, older tool results became offload pointers.
-    tail_before = json.dumps(original["messages"][bp_msg + 1:])
-    tail_after = json.dumps(sent["messages"][bp_msg + 1:])
-    assert len(tail_after) < len(tail_before)
+    assert len(json.dumps(sent["messages"][bp_msg + 1:])) < len(json.dumps(original["messages"][bp_msg + 1:]))
     # tool_use blocks (protocol) are never rewritten.
     for sent_msg, orig_msg in zip(sent["messages"], original["messages"]):
         uses = [b for b in orig_msg["content"] if b["type"] == "tool_use"]
@@ -342,25 +335,21 @@ def test_openai_stream_usage_chunk_is_logged_without_altering_bytes():
 
 def test_proxy_offloads_large_pruned_blocks_and_originals_are_recoverable(tmp_path):
     upstream, lines = Upstream(), []
-    body = _history(8, reps=80)
-    original = copy.deepcopy(body)
+    body = _history(4)
+    logs = ["".join(f"compiled chunk_{n}_{i} in {i % 7} ms\n" for i in range(400)) for n in range(4)]
+    for n, log in enumerate(logs):
+        body["messages"][2 * n + 2]["content"][0]["content"] = log
     with _client(upstream, lines, offload=Offloader(tmp_path / "off")) as tc:
-        assert tc.post("/v1/messages", json=body, headers=HEADERS).status_code == 200
+        for upto in range(1, len(body["messages"]) + 1, 2):  # the agent's turns, one by one
+            turn = {**body, "messages": body["messages"][:upto]}
+            assert tc.post("/v1/messages", json=turn, headers=HEADERS).status_code == 200
 
-    sent = upstream.sent
-    pointers = [
-        b["content"]
-        for m in sent["messages"]
-        for b in m["content"]
-        if b["type"] == "tool_result" and b["content"].startswith("[Vexel offloaded")
-    ]
-    assert pointers, "expected at least one offloaded tool result"
-    originals = {_listing(n, 80) for n in range(8)}
-    for pointer in pointers:
-        assert len(pointer.splitlines()) == 1 and "tokens ->" in pointer
-        assert read_pointer(pointer) in originals  # round-trips to the exact original
-    assert "offloaded=" in lines[0]
-    assert len(json.dumps(sent)) < len(json.dumps(original))
+    texts = [b["content"] for m in upstream.sent["messages"] for b in m["content"] if b["type"] == "tool_result"]
+    pointers = [text.splitlines()[-1] for text in texts]
+    assert all(p.startswith("[Vexel offloaded") and "tokens ->" in p for p in pointers)
+    assert [read_pointer(p) for p in pointers] == logs  # round-trips to the exact original
+    assert "offloaded=" in lines[-1]
+    assert len(json.dumps(upstream.sent)) < len(json.dumps(body)) / 2
     files = sorted(p.name for p in (tmp_path / "off").iterdir())
     assert files[0] == ".gitignore" and all(name.endswith(".txt") for name in files[1:])
 

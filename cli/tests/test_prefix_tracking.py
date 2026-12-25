@@ -197,6 +197,7 @@ def test_without_offload_only_near_lossless_pruning_runs_on_the_tail():
     convo = Conversation()
     tracker.prune(convo.body("trailing"))
     convo.tool_turn(build_log(1))  # heavily repeated lines
+    tracker.prune(convo.body("trailing"), offload=None)
     convo.tool_turn(pytest_log(1))  # every line unique
     result = tracker.prune(convo.body("trailing"), offload=None)
     assert result["mode"] == "tail"
@@ -288,17 +289,22 @@ def test_rewind_replays_only_the_shared_prefix():
     assert result["mode"] == "tail" and result["prefix_replayed"] == 1 and result["tail_messages"] == 2
 
 
-def test_requests_without_message_caching_are_stateless_and_untracked():
-    tracker = PrefixTracker()
-    convo = Conversation()
-    convo.tool_turn(pytest_log(1))
-    for _ in range(2):
-        result = tracker.prune(convo.body("none"), epoch_token_threshold=100, recency_tail=4)
-        assert result["mode"] == "stateless"
-    assert len(tracker) == 0
+def test_requests_without_message_caching_are_tracked_like_any_other(tmp_path):
+    """They have `thinking` blocks too. Until v0.5.1 their history was pruned anew on every turn."""
+    sent = {}
+    for style in ("none", "auto"):
+        tracker, offload, convo = PrefixTracker(), Offloader(tmp_path / "off"), Conversation()
+        modes = [tracker.prune(convo.body(style), offload=offload)["mode"]]
+        for output in (pytest_log(1), build_log(2), pytest_log(1), "short"):
+            convo.tool_turn(output)
+            result = tracker.prune(convo.body(style), offload=offload)
+            modes.append(result["mode"])
+        assert modes == ["new", "tail", "tail", "tail", "tail"] and len(tracker) == 1
+        sent[style] = result["messages"]
+    assert sent["none"] == sent["auto"] != convo.messages
 
 
-def test_tracking_disabled_keeps_the_old_freeze_everything_behaviour():
+def test_tracking_disabled_forwards_every_request_unchanged():
     upstream, lines = Upstream(), []
     convo = Conversation()
     with _proxy(upstream, lines, prefix_tracker=False) as tc:
@@ -306,8 +312,11 @@ def test_tracking_disabled_keeps_the_old_freeze_everything_behaviour():
         convo.tool_turn(pytest_log(2))
         body = convo.body("trailing")
         tc.post("/v1/messages", json=body, headers=HEADERS)
-    assert upstream.bodies[-1]["messages"] == body["messages"]
-    assert "prefix" not in lines[-1]
+        assert upstream.bodies[-1] == body
+        uncached = convo.body("none")
+        tc.post("/v1/messages", json=uncached, headers=HEADERS)
+    assert upstream.bodies[-1] == uncached
+    assert "tracking off: forwarded unchanged" in lines[-1] and "prefix" not in lines[-1]
 
 
 # ---- bounded memory -----------------------------------------------------

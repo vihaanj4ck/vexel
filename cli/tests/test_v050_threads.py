@@ -264,8 +264,7 @@ def test_a_stub_is_not_replayed_once_its_source_left_the_history(client):
     del client.history[1:3]  # t1 and its result
     client.api.expire()
     client.turn(text("x"))
-    (only,) = outputs(client.api.prompts[-1])
-    assert "duplicate" not in only and read_pointer(find_pointers(only)[0]) == noisy("a")
+    assert outputs(client.api.prompts[-1]) == [noisy("a")]  # answered long ago: not trimmed now either
 
 
 def test_the_same_continue_sent_twice_is_the_same_request(client):

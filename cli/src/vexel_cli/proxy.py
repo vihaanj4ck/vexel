@@ -5,11 +5,13 @@ Routes:
                              (with prefix tracking, tail-only like /v1/messages: a
                              prefix sent before is replayed byte-identical)
   POST /v1/messages          native Anthropic, forwarded to `--upstream`
-                             (cache_control-aware: the cached prefix is never touched;
-                             with prefix tracking, a prefix sent on an earlier turn is
-                             replayed exactly and only the new tail is pruned; history
-                             the tracker never saw is passed through untouched).
+                             (a prefix sent on an earlier turn is replayed exactly and
+                             only the new tail is pruned; history the tracker never saw
+                             is passed through untouched; without prefix tracking every
+                             request is forwarded unchanged).
                              Message threads and Resumable Messages: see threads.py
+  POST /v1/messages/count_tokens
+                             the same history as /v1/messages sent, nothing else changed
   everything else under /v1  relayed unchanged and streamed as it arrives
                              (Anthropic-looking requests go to `--upstream`, the rest
                              to `--target`)
@@ -45,7 +47,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from vexel_cli import __version__
-from vexel_cli.core import prune_anthropic, prune_messages
+from vexel_cli.core import passthrough_anthropic, prune_messages
 from vexel_cli.prefix_cache import (
     DEFAULT_MAX_CONVERSATIONS,
     DEFAULT_TTL_SECONDS,
@@ -54,7 +56,7 @@ from vexel_cli.prefix_cache import (
     conversation_key,
 )
 from vexel_cli.telemetry import TELEMETRY_HEADERS, ProxyStats, client_session
-from vexel_cli.threads import StreamedReply, has_resumption, reply_message, thread_expired, thread_type
+from vexel_cli.threads import StreamedReply, reply_message, thread_expired, thread_type
 from vexel_cli.usage import fmt_tokens
 
 DEFAULT_EPOCH_THRESHOLD = 500
@@ -283,6 +285,10 @@ def format_log_line(
             f"tail {result['tail_messages']} msg {result['tail_before_tokens']:,} -> "
             f"{result['tail_after_tokens']:,} tok  "
         )
+        if result.get("unrecorded_messages"):
+            extras += f"{result['unrecorded_messages']} msg not on record passed through untouched  "
+    elif mode == "passthrough":
+        extras += "tracking off: forwarded unchanged  "
     elif mode == "thread" and result["thread_known"]:
         extras += (
             f"thread {result['held_messages']} msg held by the API  "
@@ -341,7 +347,8 @@ def create_app(
     stats: ProxyStats | None | bool = True,
 ) -> Starlette:
     """`prefix_tracker`: True (default) for a fresh in-memory `PrefixTracker`,
-    a tracker instance to share one, or False / None for stateless pruning.
+    a tracker instance to share one, or False / None for none: then /v1/messages is
+    forwarded unchanged and /v1/chat/completions is pruned statelessly.
     `chat_prefix_tracking`: also use it for /v1/chat/completions (tail-only;
     False restores v0.3's stateless chat pruning). `stats`: True for a fresh
     `ProxyStats`, an instance to share one, False / None to keep none."""
@@ -477,16 +484,13 @@ def create_app(
         messages = body.get("messages")
         if not (isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
             return body, dict(_EMPTY_RESULT), 0.0
-        if anthropic and tracker is None and (has_resumption(body) or thread_type(body) == "continue"):
-            return body, dict(_EMPTY_RESULT), 0.0  # nothing is remembered that would make a change safe
         start = time.perf_counter()
         try:
             if anthropic:
-                options = {"epoch_token_threshold": epoch_threshold, "recency_tail": RECENCY_TAIL, "offload": offload}
                 if tracker is not None:
-                    result = tracker.prune(body, session=session, **options)
+                    result = tracker.prune(body, session=session, offload=offload)
                 else:
-                    result = prune_anthropic(body, **options)
+                    result = passthrough_anthropic(body, offload_dir=getattr(offload, "directory", None))
                 pruned = result["body"]
             elif tracker is not None and chat_prefix_tracking:
                 result = tracker.prune_chat(messages, offload=offload)
@@ -497,8 +501,15 @@ def create_app(
                 )
                 pruned = {**body, "messages": result["messages"]}
         except Exception:  # noqa: BLE001 - never block a request on a pruning bug
-            return body, dict(_EMPTY_RESULT), 0.0
+            return (replay(body, session) if anthropic else body), dict(_EMPTY_RESULT), 0.0
         return pruned, result, (time.perf_counter() - start) * 1000
+
+    def replay(body: Any, session: str | None) -> Any:
+        """`body` with the history as /v1/messages sent it; unchanged if there is no record."""
+        if tracker is not None:
+            with contextlib.suppress(Exception):
+                return tracker.replay(body, session)
+        return body
 
     def origin_of(request: Request) -> dict[str, Any]:
         """When a request arrived and the few headers its accounting needs."""
@@ -530,12 +541,27 @@ def create_app(
         stream = bool(body.get("stream"))
         return await forward(url, payload, stream, _anthropic_headers(request), result, prune_ms, True, sent, origin)
 
+    async def count_tokens(request: Request) -> Response:
+        """The history must be what /v1/messages sent: its `thinking` blocks are checked
+        here too, and the count is of the prompt that will be used. Not a turn, so nothing
+        is trimmed, recorded or counted."""
+        raw = await request.body()
+        with contextlib.suppress(ValueError, RecursionError):
+            body = json.loads(raw)
+            if isinstance(body, dict):
+                sent = replay(body, json.dumps(client_session(body, origin_of(request)["headers"])))
+                if sent is not body:
+                    raw = _encode_json(sent)
+        return await relay(request, "messages/count_tokens", raw)
+
     async def passthrough(request: Request) -> Response:
-        """Other /v1 routes (e.g. /v1/models, /v1/messages/count_tokens, OpenAI
+        return await relay(request, request.path_params["path"], await request.body())
+
+    async def relay(request: Request, path: str, payload: bytes) -> Response:
+        """Other /v1 routes (e.g. /v1/models, /v1/messages/batches, OpenAI
         /v1/responses) are relayed without pruning. The response is streamed
         chunk by chunk as it arrives, never buffered, so streamed completions
         on these routes (Codex CLI's /v1/responses) reach the client live."""
-        path = request.path_params["path"]
         anthropic = path == "messages" or path.startswith("messages/") or "anthropic-version" in request.headers
         if anthropic:
             url, headers = f"{anthropic_base}/v1/{path}", _anthropic_headers(request)
@@ -545,8 +571,7 @@ def create_app(
             url, headers = f"{base}/{path}", _upstream_headers(request)
         try:
             resp = await http.send(
-                http.build_request(request.method, _with_query(url, request), content=await request.body(),
-                                   headers=headers),
+                http.build_request(request.method, _with_query(url, request), content=payload, headers=headers),
                 stream=True,
             )
         except httpx.HTTPError as exc:
@@ -581,6 +606,7 @@ def create_app(
             Route("/vexel/stats", vexel_stats, methods=["GET"]),
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/messages", anthropic_messages, methods=["POST"]),
+            Route("/v1/messages/count_tokens", count_tokens, methods=["POST"]),
             Route("/v1/{path:path}", passthrough, methods=["GET", "POST", "DELETE"]),
         ],
         lifespan=lifespan,

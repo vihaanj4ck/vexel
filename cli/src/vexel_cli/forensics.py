@@ -78,14 +78,16 @@ def cause_label(cause: str) -> str:
     return CAUSE_LABELS.get(cause) or cause.removesuffix("_changed").replace("_", " ")
 
 
-def _strip(value: Any) -> Any:
+def canonical(value: Any) -> Any:
+    """`value` as the API sees it: no `cache_control` markers, and the content of a message
+    or tool result as a list of blocks even if it was sent as a string."""
     if isinstance(value, dict):
-        out = {k: _strip(v) for k, v in value.items() if k != "cache_control"}
+        out = {k: canonical(v) for k, v in value.items() if k != "cache_control"}
         if "content" in out and ("role" in out or out.get("type") == "tool_result"):
             out["content"] = _blocks(out["content"])
         return out
     if isinstance(value, list):
-        return [_strip(v) for v in value]
+        return [canonical(v) for v in value]
     return value
 
 
@@ -94,7 +96,7 @@ def _blocks(content: Any) -> Any:
 
 
 def _digest(value: Any) -> str:
-    blob = json.dumps(_strip(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    blob = json.dumps(canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
 
 

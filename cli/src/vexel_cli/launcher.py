@@ -60,7 +60,9 @@ vexel options (must come before any claude argument):
   --offload-dir DIR     where trimmed originals are saved (default: .vexel/offload)
   --no-offload          do not offload (tail pruning stays near-lossless; is_error
                         results are never changed)
-  --prefix-state-dir D  where prefix records are kept (default: ~/.vexel/sessions)
+  --prefix-state-dir D  where prefix records are kept (default: ~/.vexel/sessions). A session
+                        with trimmed output needs its record: without it, or without Vexel,
+                        Claude Opus 5.6 / Sonnet 5.6 can refuse it with HTTP 400
   --log-file PATH       proxy log (default: ~/.vexel/logs/claude-<time>-<pid>.log)
   --claude-bin PATH     Claude Code executable (default: $VEXEL_CLAUDE_BIN or `claude` on PATH)
   --quiet-receipt       do not print the session receipt on exit
