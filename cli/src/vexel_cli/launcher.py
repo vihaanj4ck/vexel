@@ -48,7 +48,8 @@ Run Claude Code through a private Vexel proxy in this terminal. Everything Vexel
 does not recognize (or everything after `--`) is passed to `claude` unchanged:
 
   vexel claude                      # interactive session
-  vexel claude --continue           # resume the last session
+  vexel claude --continue           # continue the last session
+  vexel claude --resume             # pick a session; always resume Vexel sessions this way
   vexel claude -p "fix the tests"   # headless
   vexel claude --no-offload -- --model claude-opus-5-5
 

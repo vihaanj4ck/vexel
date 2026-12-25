@@ -19,6 +19,7 @@ from agent_tasks import TASKS  # noqa: E402
 
 ARM_KEYS = {
     "requests", "input_tokens", "input_tokens_approx", "token_reduction_pct", "cache_weighted_cost",
+    "cache_read_tokens", "cache_write_tokens",
     "cost_reduction_pct", "prefix_rewrites", "median_prune_latency_ms", "offloaded_blocks",
     "offload_recoveries", "pointers_found", "pointers_verified", "evidence", "evidence_retained",
     "evidence_visible", "evidence_via_pointer", "evidence_total",
@@ -72,12 +73,19 @@ def test_fixed_prefix_projection_charges_one_cache_write_then_reads():
     assert cost_1h == pytest.approx(700 + 10_000 * bench.CACHE_WRITE_1H + 3 * 10_000 * bench.CACHE_READ)
 
 
-def test_cost_model_uses_current_anthropic_pricing():
+def test_token_buckets_add_up_and_carry_no_dollars(dry_report):
+    _, report = dry_report
     assert (bench.CACHE_READ, bench.CACHE_WRITE, bench.CACHE_WRITE_1H) == (0.05, 1.25, 2.0)
-    assert bench.PRICING["claude-sonnet-5-5"] == {"label": "Sonnet 5.5", "input": 2.0, "output": 10.0}
-    assert bench.PRICING["claude-opus-5-5"] == {"label": "Opus 5.5", "input": 4.0, "output": 20.0}
-    # 1M cache-weighted input units + 100k output tokens on Sonnet 5.5: $2 + $1.
-    assert bench.usd(1_000_000, 100_000, "claude-sonnet-5-5") == pytest.approx(3.0)
+    requests = sum(t["arms"][bench.BASELINE]["requests"] for t in report["tasks"])
+    for summary in report["summary"]["arms"].values():
+        read, write = summary["cache_read_tokens"], summary["cache_write_tokens"]
+        assert read + write == summary["input_tokens"]
+        assert summary["cache_weighted_cost"] == pytest.approx(read * 0.05 + write * 1.25, abs=len(TASKS))
+        net = summary["fixed_prefix_projection"]
+        assert net["cache_write_tokens"] == write + 15_000 * len(TASKS)
+        assert net["cache_read_tokens"] == read + 15_000 * (requests - len(TASKS))
+        assert net["cache_read_tokens"] + net["cache_write_tokens"] == net["input_tokens"]
+    assert "usd" not in json.dumps(report)
 
 
 def test_failing_commands_are_sent_with_is_error(dry_report):
@@ -89,8 +97,6 @@ def test_failing_commands_are_sent_with_is_error(dry_report):
         for step in task.steps:
             if step.tool in ("read_file", "ls", "grep"):
                 assert not step.is_error
-    for model, figures in report["summary"]["arms"][bench.BASELINE]["usd"].items():
-        assert model in bench.PRICING and figures["usd_1h"] > figures["usd_5m"] > 0
 
 
 def test_dry_run_reports_net_savings_with_the_fixed_prefix_and_evidence_split(dry_report):

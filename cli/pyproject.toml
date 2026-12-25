@@ -4,13 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vexel-cli"
-version = "0.4.1"
-description = "Local Claude Code cost & cache-break forensics plus safe, cache-aware tail pruning — no account, no cloud gateway"
+version = "0.4.2"
+description = "Local Claude Code token & cache-break forensics plus safe, cache-aware tail pruning — no account, no cloud gateway"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["httpx>=0.27", "starlette>=0.37", "uvicorn>=0.29"]
+keywords = ["claude-code", "claude", "anthropic", "prompt-caching", "context-pruning", "llm-proxy", "tokens"]
+# No "License ::" classifier: PEP 639 forbids it next to `license`.
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Software Development",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/vihaanj4ck/vexel"
+Documentation = "https://github.com/vihaanj4ck/vexel/blob/main/cli/README.md"
+Repository = "https://github.com/vihaanj4ck/vexel"
+Issues = "https://github.com/vihaanj4ck/vexel/issues"
+Benchmarks = "https://github.com/vihaanj4ck/vexel#benchmarks"
 
 [project.optional-dependencies]
 # Kept so older `vexel-cli[proxy]` install commands keep working; proxy deps are now core.
