@@ -1,7 +1,11 @@
 import json
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
+from typing import Callable, TypeVar
+
 from backend.config import Settings
 from backend.models import ContextItem, Decision, Optimization
 from backend.provider import (
@@ -25,13 +29,81 @@ SECRET = re.compile(
 PATH = re.compile(
     r"(?:^|\s)(?:[./~][\w./-]+|[\w.-]+/[\w./-]+\.(?:py|js|ts|json|yaml|yml))(?=\s|:|$)"
 )
-# Plain words case-insensitively, plus CamelCase exception names (KeyError,
-# AssertionError, RuntimeException) whose "Error" has no word boundary before
-# it. Kept in step with the CLI package's ERROR_RE.
-ERROR = re.compile(
-    r"(?i:\b(?:traceback|exception|error|failed|failure|crash|assertion|stack trace)\b)"
-    r"|[A-Za-z_]\w*(?:Error|Exception)\b"
+# What marks a line as an error or failure. From here to `is_error_text`, a copy of
+# the code in the CLI package's core.py (the backend is deployed without that package):
+# test_v051_redos.py fails if the two differ. Every pattern must run in linear time.
+# The words, in lower case: matching a lower-cased text is several times faster than (?i).
+ERROR_WORDS_RE = re.compile(
+    r"\b(?:traceback|exception|error|failed|failure|crash(?:ed)?|assertion|stack trace|fatal|panic(?:ked)?|aborted"
+    # shell and system
+    r"|segmentation fault|segfault|core dumped|out of memory|cannot allocate memory|no space left on device"
+    r"|no such file or directory|command not found|is not recognized as|denied|undefined (?:reference|symbol)"
+    r"|connection (?:refused|reset)|address already in use"
+    r"|timed[ -]?out|deadline exceeded|time-?out (?:after|expired|exceeded|reached|waiting|of \d)"
+    r"|(?:exceeded|connection|connect|read|request|gateway|operation|wait) time-?out(?! ?[:=] ?\d)"
+    # counts and codes: `2 errors generated`, `Failures: 1`, `exited with code 137`
+    r"|[1-9]\d* (?:errors|failures|failing)|(?:failures|errors)[:=] ?[1-9]\d*"
+    r"|exit(?:ed)?(?: with)?(?: exit)? (?:code|status):? [1-9]\d*|non-zero code"
+    # containers
+    r"|crashloopbackoff|imagepullbackoff|errimagepull|oomkilled)\b"
 )
+# What only counts as it is written, or is not made of words.
+ERROR_RE = re.compile(
+    r"\bmake(?:\[\d+\])?: \*\*\*|\bnpm ERR!|\bERR_[A-Z]|\bE(?:TIMEDOUT|CONNREFUSED|CONNRESET|NOENT|ACCES|ADDRINUSE)\b"
+    r"|\bKilled\b|\b(?:CRITICAL|SEVERE|FAILURES|ERRORS)\b|\[(?:remote )?rejected\]"
+    r"|^[ \t]*not ok\b|^\d+\) \S+::\S"  # TAP; a failure listed by PHPUnit
+    # CamelCase exception names (KeyError, RuntimeException) have no word boundary
+    # before "Error"; one character before it is enough (and linear).
+    r"|[^\W\d]\d*(?:Error|Exception)\b", re.M
+)
+# Every match of the two contains one of these. Most lines of a log contain none, and
+# looking for them is about ten times faster than running the patterns.
+_ERROR_STEMS = (
+    "error", "fail", "exception", "traceback", "assertion", "crash", "fatal", "panic", "abort", "stack trace", "kill",
+    "segmentation", "segfault", "core dumped", "memory", "no space", "no such", "not found", "not recognized", "denied",
+    "undefined", "refused", "reset", "in use", "timed", "time out", "time-out", "timeout", "deadline", "exit", "non-zero",
+    "backoff", "errimage", "make", "npm err", "err_", "enoent", "eacces", "econn", "eaddr", "critical", "severe",
+    "rejected", "not ok", "::",
+)
+# Terminal colours, hyperlinks and charset switches. `\x1b[31mERROR` has no word boundary
+# before "ERROR", so patterns only ever see text without them. What is sent keeps them.
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Z])")
+# Longer lines (minified bundles, base64, one-line JSON) are matched on their first
+# and last this many characters only, so no line can stall the proxy's event loop.
+LINE_EDGE_CHARS = 2_000
+
+
+def clip_line(line: str) -> str:
+    """What the patterns see of a line: no terminal codes, and only the two ends of a very
+    long one. For matching only: what is sent is never changed by this."""
+    if "\x1b" in line:
+        line = ANSI_RE.sub("", line)
+    if len(line) <= 2 * LINE_EDGE_CHARS:
+        return line
+    return f"{line[:LINE_EDGE_CHARS]} … {line[-LINE_EDGE_CHARS:]}"
+
+
+def clip_lines(text: str) -> str:
+    """`clip_line` applied to every line of `text`."""
+    if len(text) <= 2 * LINE_EDGE_CHARS:
+        return clip_line(text)
+    lines = text.split("\n")
+    if "\x1b" not in text and max(map(len, lines)) <= 2 * LINE_EDGE_CHARS:
+        return text
+    return "\n".join(map(clip_line, lines))
+
+
+def is_error_text(text: str) -> bool:
+    """Does `text`, as `clip_line` returns it, say that something failed?"""
+    if len(text) < 5:  # shorter than any match: most often a blank line
+        return False
+    lower = text.lower()
+    for stem in _ERROR_STEMS:
+        if stem in lower:
+            return bool(ERROR_WORDS_RE.search(lower) or ERROR_RE.search(text))
+    return False
+
+
 CONSTRAINT = re.compile(
     r"(?i)\b(?:must|never|do not|requirement|constraint|invariant|expected|acceptance)\b"
 )
@@ -42,6 +114,29 @@ _TOOL_SIGNATURE_MIN_CHARS = 120
 _ASSISTANT_COMPRESS_BLOCK_TOKENS = 400
 
 
+T = TypeVar("T")
+_request_results: ContextVar[dict | None] = ContextVar("request_results", default=None)
+
+
+def once_per_request(function: Callable[[str], T]) -> Callable[[str], T]:
+    """Within `optimize`, computes `function` once per text: it asks for the same item's
+    tokens, redacted text and flags many times, and for all items' again per item. The
+    results go away with the request, so no caller's text stays in memory."""
+
+    @wraps(function)
+    def remembered(text: str) -> T:
+        results = _request_results.get()
+        if results is None:
+            return function(text)
+        key = (function, text)
+        if key not in results:
+            results[key] = function(text)
+        return results[key]
+
+    return remembered
+
+
+@once_per_request
 def redact(text: str) -> str:
     return SECRET.sub(
         lambda m: f"{m.group(1)}[REDACTED]" if m.group(1) else "[REDACTED]",
@@ -49,24 +144,36 @@ def redact(text: str) -> str:
     )
 
 
+@once_per_request
 def tokens(text: str) -> int:
     if _encoder is not None:
         return len(_encoder.encode(text, disallowed_special=()))
     return len(re.findall(r"\w+|[^\w\s]", text))
 
 
+@once_per_request
 def normalize(text: str) -> str:
     return " ".join(WORDS.findall(redact(text).lower()))
 
 
+@once_per_request
+def _text_flags(text: str) -> tuple[bool, bool, bool]:
+    """Does the text state a constraint, report an error, name a path?"""
+    clean = redact(text)
+    return (
+        bool(CONSTRAINT.search(clean)),
+        is_error_text(clip_lines(clean)),
+        bool(PATH.search(clean)),
+    )
+
+
 def features(item: ContextItem) -> dict[str, bool]:
-    text = redact(item.content)
+    constraint, error, path = _text_flags(item.content)
     return {
         "privileged": item.role in ("system", "developer", "user"),
-        "constraint": item.kind == "constraint"
-        or bool(CONSTRAINT.search(text)),
-        "error": item.kind == "error" or bool(ERROR.search(text)),
-        "path": bool(PATH.search(text)) or item.kind == "file",
+        "constraint": item.kind == "constraint" or constraint,
+        "error": item.kind == "error" or error,
+        "path": path or item.kind == "file",
     }
 
 
@@ -87,18 +194,68 @@ def importance(item: ContextItem, latest_step: int, duplicate: bool) -> float:
     return round(min(1.0, max(0.0, score)), 3)
 
 
+@once_per_request
 def compress(text: str) -> str:
     clean = redact(text)
     sentences = re.split(r"(?<=[.!?])\s+", clean)
     return sentences[0][:400].strip() if sentences else clean[:400]
 
 
-_CODE_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 _PY_FRAME = re.compile(r'File "([^"]+)", line (\d+)')
-_FILE_LINE = re.compile(r"([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)(?::(\d+))?")
-_EXCEPTION = re.compile(
-    r"\b((?:[A-Za-z_][\w.]*)?(?:Error|Exception|Exit|Interrupt|Fault))\b[:(]\s*([^\n]*)"
-)
+# Only the end of a location or exception name is searched for, and the start is then
+# looked up backwards: a pattern for the whole would begin again at every character of a
+# long run of name characters, in quadratic time.
+_LINE_NUMBER = re.compile(r"\.[A-Za-z]{1,5}:(\d+)(?::(\d+))?")
+_EXCEPTION_END = re.compile(r"(?:Error|Exception|Exit|Interrupt|Fault)([:(])\s*")
+_EXCEPTION_NAME = re.compile(r"(?:^|(?<=\.))[A-Za-z_].*")
+
+
+def _run_start(text: str, end: int, floor: int, extra: str) -> int:
+    """Start of the run of letters, digits and `extra` that ends at `end`."""
+    while end > floor and (text[end - 1].isalnum() or text[end - 1] in extra):
+        end -= 1
+    return end
+
+
+def _file_lines(text: str) -> list[str]:
+    """Every `path.ext:line` or `path.ext:line:column`."""
+    found: list[str] = []
+    done = 0
+    for match in _LINE_NUMBER.finditer(text):
+        start = _run_start(text, match.start(), done, "_./\\-")
+        if start < match.start():
+            done = match.end()
+            found.append(text[start:done])
+    return found
+
+
+def _exceptions(text: str) -> list[tuple[str, str]]:
+    """Name and message (the rest of the line) of every `SomeError: message`."""
+    found: list[tuple[str, str]] = []
+    pos = 0
+    while match := _EXCEPTION_END.search(text, pos):
+        run = text[_run_start(text, match.start(1), pos, "_."):match.start(1)]
+        pos = match.end()
+        if name := _EXCEPTION_NAME.search(run):
+            newline = text.find("\n", pos)
+            end = newline if newline >= 0 else len(text)
+            found.append((name[0], text[pos:end]))
+            pos = end
+    return found
+
+
+def _code_blocks(text: str) -> list[str]:
+    """Bodies of the closed ``` blocks."""
+    bodies: list[str] = []
+    end = 0
+    while (start := text.find("```", end)) >= 0:
+        body = text.find("\n", start + 3) + 1
+        end = text.find("```", body) if body else -1
+        if end < 0:
+            break
+        bodies.append(text[body:end])
+        end += 3
+    return bodies
 
 
 def structural_anchors(text: str) -> list[str]:
@@ -110,15 +267,15 @@ def structural_anchors(text: str) -> list[str]:
     anchors: list[str] = []
     for path, line in _PY_FRAME.findall(text):
         anchors.append(f"{path}:{line}")
-    for path, line, col in _FILE_LINE.findall(text):
-        anchors.append(f"{path}:{line}:{col}" if col else f"{path}:{line}")
-    for kind, message in _EXCEPTION.findall(text):
+    anchors.extend(_file_lines(text))
+    for kind, message in _exceptions(text):
         anchors.append(f"{kind}:{' '.join(message.split())}")
-    for body in _CODE_BLOCK.findall(text):
+    for body in _code_blocks(text):
         anchors.append("code:" + " ".join(body.split()))
     return list(dict.fromkeys(anchors))
 
 
+@once_per_request
 def tool_signature(text: str) -> str:
     """Stable signature for long tool logs; masks retry counters and timings
     but keeps stack-trace / code structural anchors verbatim."""
@@ -299,6 +456,20 @@ def keep_all(
 
 
 def optimize(
+    items: list[ContextItem],
+    config: Settings,
+    budget: AnalyzerBudget | None = None,
+    provider: LLMProvider | None = None,
+    api_key: str | None = None,
+) -> Optimization:
+    scope = _request_results.set({})
+    try:
+        return _optimize(items, config, budget, provider, api_key)
+    finally:
+        _request_results.reset(scope)
+
+
+def _optimize(
     items: list[ContextItem],
     config: Settings,
     budget: AnalyzerBudget | None = None,

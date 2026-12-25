@@ -17,7 +17,7 @@ from backend import provider as provider_mod
 from backend import provider_catalog as catalog
 from backend.config import Settings
 from backend.models import ContextItem
-from backend.optimizer import ERROR, features, protected
+from backend.optimizer import features, is_error_text, protected
 from backend.provider import OpenAICompatibleProvider, ProviderFailure, main_llm_provider
 from backend.security import (
     RateLimiter,
@@ -38,13 +38,13 @@ _REAL_CLIENT = httpx.Client
     "ValueError: invalid literal", "builtins.RuntimeError: boom", "IllegalStateException: closed",
 ])
 def test_camelcase_exception_names_mark_items_as_errors(line):
-    assert ERROR.search(line)
+    assert is_error_text(line)
     item = ContextItem(id="t", role="tool", content=f"Ran it. {line}. More output here.")
     assert features(item)["error"] and protected(item)
 
 
 def test_error_regex_does_not_overmatch():
-    assert not ERROR.search("terror and mirrors, an errorless run")
+    assert not is_error_text("terror and mirrors, an errorless run")
 
 
 # ---- S2: IPv6 denylist and bracketed Host ------------------------------------

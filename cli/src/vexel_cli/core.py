@@ -96,7 +96,10 @@ def clip_lines(text: str) -> str:
     """`clip_line` applied to every line of `text`."""
     if len(text) <= 2 * LINE_EDGE_CHARS:
         return clip_line(text)
-    return "\n".join(map(clip_line, text.split("\n")))
+    lines = text.split("\n")
+    if "\x1b" not in text and max(map(len, lines)) <= 2 * LINE_EDGE_CHARS:
+        return text
+    return "\n".join(map(clip_line, lines))
 
 
 # Pure per-string helpers are memoized: a proxy re-sends the same history

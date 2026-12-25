@@ -10,6 +10,11 @@ from backend.security import (
 )
 
 
+# All text of one /v1/prune request, in UTF-8. Holds 80 full items of plain ASCII, and
+# does not grow with VEXEL_MAX_REQUEST_BYTES: the endpoint needs no key or session.
+MAX_PRUNE_TEXT_BYTES = 1_000_000
+
+
 class ContextItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
@@ -98,6 +103,8 @@ class PruneRequest(BaseModel):
     def unique_ids(cls, items: list[ContextItem]) -> list[ContextItem]:
         if len({item.id for item in items}) != len(items):
             raise ValueError("Context item IDs must be unique")
+        if sum(len(i.content.encode("utf-8", "replace")) for i in items) > MAX_PRUNE_TEXT_BYTES:
+            raise ValueError(f"Items exceed {MAX_PRUNE_TEXT_BYTES} bytes of text")
         return items
 
 
