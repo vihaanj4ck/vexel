@@ -441,7 +441,9 @@ def format_receipt(snap: dict[str, Any], *, log_path: Path | str | None = None, 
         ("saved_cache_write_tokens", "cache-write"), ("saved_cache_read_tokens", "cache-read"),
         ("saved_uncached_in_tokens", "uncached-input")) if vx.get(key)]
     lines.append(f"  Saved      {'  +  '.join(saved)}  (est.)" if saved else "  Saved      nothing was trimmed")
-    lines.append(f"  Offloads   {_plural(vx.get('offload_files', 0), 'file')}  |  {vx.get('offload_reads', 0)} read back")
+    reads = vx.get("offload_reads", 0)
+    lines.append(f"  Offloads   {_plural(vx.get('offload_files', 0), 'file')}  |  {reads} read back"
+                 + (f" (~{fmt_tokens(vx.get('offload_readback_tokens', 0))} tok)" if reads else ""))
     if log_path:
         lines.append(f"  Log        {log_path}")
     lines.append(rule)

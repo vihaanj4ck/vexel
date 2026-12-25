@@ -381,7 +381,8 @@ def _print_proxy_stats(p: dict) -> None:
     print(f"  Cache:        {hit} hit rate, {int(num('cache_breaks'))} break(s), "
           f"{fmt_tokens(num('wasted_write_tokens'))} wasted cache-write tokens")
     print(f"  Trimmed:      {fmt_tokens(num('tokens_pruned'))} tail tokens, {int(num('offload_files'))} offloaded, "
-          f"{int(num('offload_reads'))} read back")
+          f"{int(num('offload_reads'))} read back"
+          + (f" (~{fmt_tokens(num('offload_readback_tokens'))} tokens)" if num("offload_readback_tokens") else ""))
     print(f"  Saved:        ~{fmt_tokens(num('saved_cache_write_tokens'))} cache-write, "
           f"~{fmt_tokens(num('saved_cache_read_tokens'))} cache-read, "
           f"~{fmt_tokens(num('saved_uncached_in_tokens'))} uncached-input (est.)")

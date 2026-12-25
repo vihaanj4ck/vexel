@@ -322,6 +322,11 @@ def _is_trimmed_text(trimmed: dict[str, ToolCall | None], text: str, call: ToolC
     return key in trimmed and not same_call(trimmed[key], call)
 
 
+def _is_read_back(reason: str, call: ToolCall | None, offload_dir: Any) -> bool:
+    """Did this tool result, new in the request, return offloaded output to the model?"""
+    return reason == "offload_content" or (reason == "offload_read" and reads_offload(call, offload_dir))
+
+
 def _source_stub(source: _Source, tokens: int, role: str = "tool") -> str:
     """Stub for a repeat (`tokens` long) of `source`. Names the earlier call in
     words too, and the file holding the full text if the first copy was
@@ -588,7 +593,7 @@ def prune_messages(
         }
         if pointer:
             decision["pointer"] = pointer
-        if reason == "offload_read" and reads_offload(call, offload_dir):
+        if _is_read_back(reason, call, offload_dir):
             decision["read_back"] = msg.get("tool_call_id")
         decisions.append(decision)
 
@@ -852,7 +857,8 @@ def prune_anthropic(
             }
             if pointer:
                 decision["pointer"] = pointer
-            if role == "tool" and reads_offload(source.call, offload_dir):
+            if role == "tool" and (_is_read_back(reason, source.call, offload_dir)
+                                   or reads_offload(source.call, offload_dir)):
                 decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)
@@ -1139,7 +1145,7 @@ def prune_anthropic_tail(
                 decision["pointer"] = pointer
             if used_filter:
                 decision["filter"] = used_filter
-            if reason == "offload_read" and reads_offload(source.call, offload_dir):
+            if _is_read_back(reason, source.call, offload_dir):
                 decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)
@@ -1288,7 +1294,7 @@ def prune_chat_tail(
                 decision["pointer"] = pointer
             if used_filter:
                 decision["filter"] = used_filter
-            if reason == "offload_read" and reads_offload(source.call, offload_dir):
+            if _is_read_back(reason, source.call, offload_dir):
                 decision["read_back"] = source.id
             decisions.append(decision)
         output.append(out_msg)

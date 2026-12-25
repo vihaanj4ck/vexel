@@ -106,6 +106,7 @@ class Totals:
         self.offloaded_blocks = 0
         self.filtered_blocks = 0
         self.offload_reads = 0
+        self.offload_readback_tokens = 0
         self.saved = dict.fromkeys(SAVED_KEYS, 0)
         self.main, self.subagents = Share(), Share()
         self.subagent_count = self.prompt_count = 0
@@ -169,6 +170,7 @@ class Totals:
                 "filtered_blocks": self.filtered_blocks,
                 "offload_files": self.offloaded_blocks,
                 "offload_reads": self.offload_reads,
+                "offload_readback_tokens": self.offload_readback_tokens,
                 **{f"saved_{k}_tokens": v for k, v in self.saved.items()},
                 "token_counter": "approximate",
             },
@@ -325,7 +327,7 @@ class ProxyStats:
                     breakpoint=(result.get("cache_breakpoint") if thread == "continue" else cache_breakpoint(body))
                     if anthropic else None,
                 )
-            reads = self._new_read_backs(result, result.get("conversation") or conversation)
+            reads, readback_tokens = self._new_read_backs(result, result.get("conversation") or conversation)
             for bucket in self._buckets(session):
                 bucket.requests += 1
                 if not ok:
@@ -336,6 +338,7 @@ class ProxyStats:
                 bucket.offloaded_blocks += offloaded
                 bucket.filtered_blocks += filtered
                 bucket.offload_reads += reads
+                bucket.offload_readback_tokens += readback_tokens
                 if norm is not None:
                     for k in USAGE_KEYS:
                         bucket.usage[k] += norm[k]
@@ -381,20 +384,22 @@ class ProxyStats:
         while len(self._threads) > MAX_THREADS:
             self._threads.popitem(last=False)
 
-    def _new_read_backs(self, result: dict[str, Any], conversation: str | None) -> int:
-        """Calls in this request that read an offloaded file and were not counted
-        before (stateless pruning decides about the same call on every turn)."""
-        new = 0
+    def _new_read_backs(self, result: dict[str, Any], conversation: str | None) -> tuple[int, int]:
+        """(calls in this request that returned offloaded output, its tokens), without
+        those counted before (stateless pruning decides about the same call on every
+        turn)."""
+        new: dict[tuple[Any, ...], int] = {}  # a result can have several text blocks
         for d in result.get("decisions") or []:
             call_id = d.get("read_back")
             key = (conversation, call_id, d.get("message_index"))  # some servers reuse ids
             if not isinstance(call_id, str) or key in self._read_back:
                 continue
+            new[key] = new.get(key, 0) + int(d.get("resulting_tokens", 0))
+        for key in new:
             self._read_back[key] = None
-            new += 1
             while len(self._read_back) > MAX_READ_BACK_IDS:
                 self._read_back.popitem(last=False)
-        return new
+        return len(new), sum(new.values())
 
     # ---- reading ---------------------------------------------------------
 
@@ -465,7 +470,8 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
     add("cache_breaks", snap["cache_breaks"]["count"])
     add("wasted_write_tokens", snap["cache_breaks"]["wasted_write_tokens"])
     add("tokens_pruned", snap["vexel"]["tokens_pruned"])
-    for key in (*(f"saved_{k}_tokens" for k in SAVED_KEYS), "offload_files", "offload_reads"):
+    for key in (*(f"saved_{k}_tokens" for k in SAVED_KEYS), "offload_files", "offload_reads",
+                "offload_readback_tokens"):
         add(key, snap["vexel"][key])
     agents, compactions = snap["agents"], snap["compactions"]
     stored = _section(proxy, "agents")
@@ -488,6 +494,7 @@ def merge_session(proxy: dict[str, Any], snap: dict[str, Any], *, ended_at: floa
         "tokens_pruned": snap["vexel"]["tokens_pruned"],
         **{f"saved_{k}_tokens": snap["vexel"][f"saved_{k}_tokens"] for k in SAVED_KEYS},
         "offload_reads": snap["vexel"]["offload_reads"],
+        "offload_readback_tokens": snap["vexel"]["offload_readback_tokens"],
         "subagents": agents["subagents"]["count"],
         "compactions": compactions["count"],
     })
